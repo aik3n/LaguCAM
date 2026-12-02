@@ -81,6 +81,6 @@ Se ha observado anteriormente que `cargo test --locked --all-targets` puede fall
 
 ## 7. Cómo trabajar desde otro ordenador o chat
 
-La copia local es `$HOME\Desktop\LaguCAM` en PowerShell 7. No usar rutas que incluyan un nombre de usuario concreto. El usuario ejecuta parches autocontenidos `.ps1` con `-CheckOnly`, validación y reversión, y gestiona Git. Las copias de rescate de parches deben permanecer **fuera del repositorio** para evitar versionarlas por accidente.
+La copia local es `$HOME\Desktop\LaguCAM` en PowerShell 7. Los parches descargados se guardan en `$HOME\Desktop`, fuera del repositorio; los comandos de ejecución usan esa ubicación por defecto. No usar rutas que incluyan un nombre de usuario concreto. El usuario ejecuta parches autocontenidos `.ps1` con `-CheckOnly`, validación y reversión, y gestiona Git. Las copias de rescate de parches deben permanecer **fuera del repositorio** para evitar versionarlas por accidente.
 
 **Primer paso del chat nuevo:** leer `README.md`, `AGENTS.md`, este `CONTEXTO.md` y `RESPONSABILIDADES_CAM_NC.md`; verificar el SHA actual y abrir los archivos de código afectados antes de afirmar qué está implementado o preparar un parche.

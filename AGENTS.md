@@ -12,6 +12,7 @@ Estas reglas se aplican a cualquier chat nuevo. La autoridad sobre alcance, acep
 ## Entrega de modificaciones
 
 - Por defecto, entregar **un parche autocontenido `.ps1` descargable**. El usuario lo ejecuta, valida y realiza sus operaciones Git.
+- Guardar los parches descargados directamente en **`$HOME\Desktop`**, fuera de la carpeta LaguCAM. Los bloques de ejecución deben usar esa ubicación por defecto, sin depender del directorio actual.
 - Resolver la ubicación del proyecto a partir de **`$HOME\Desktop\LaguCAM`**. No usar nombres de usuario fijos, rutas absolutas de un ordenador, ni depender del directorio de trabajo de la consola.
 - El parche debe ofrecer **`-CheckOnly`** sin escritura, detectar diferencias y rechazar estados desconocidos. Incluir **`-Restore`** cuando modifique archivos, con copias de rescate **fuera del repositorio** para que no acaben versionadas por accidente.
 - No alterar STL, proyectos `.lagucam`, configuraciones personales ni otros archivos ajenos al cambio. No ejecutar comandos Git dentro del parche ni modificar la política de ejecución permanente.

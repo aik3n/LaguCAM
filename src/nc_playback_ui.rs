@@ -531,16 +531,18 @@ impl NcPlaybackUi {
             return Err(format!("No se pudo interpretar el NC generado: {error}"));
         }
         self.compact_generated = true;
+        self.compact_progressive = true;
         self.visible = true;
-        self.show_cutter = false;
+        self.show_cutter = true;
+        self.playing = false;
+        self.playhead = 0.0;
+        self.last_update = None;
         self.message =
             "Simulacion geometrica: posicion inicial teorica CAM; no verifica la maquina".into();
         if let Some(pb) = &self.playback
-            && let Err(error) = self.material.prepare_compact(project, library, &pb.trace)
+            && let Err(error) = self.material.prepare_progressive_compact(project, library, &pb.trace)
         {
-            self.message = format!(
-                "NC interpretado. Material 2.5D no disponible: {error}; trayectoria visible"
-            );
+            self.message = format!("No se pudo cambiar la simulacion: {error}");
         }
         Ok(())
     }
@@ -556,7 +558,7 @@ impl NcPlaybackUi {
 
     /// Controles de reproduccion superpuestos al visor, sin ventana de NC.
     /// Devuelve true cuando el usuario solicita cerrar la simulacion.
-    /// Simulacion CAM orientativa: solo se calcula y muestra el resultado final.
+    /// Simulacion CAM orientativa: reproduccion en pausa al abrir; resultado final a demanda.
     /// La reproduccion NC tecnica se gestiona por separado.
     /// Un solo Heightfield 2.5D: resultado final o reproduccion progresiva.
     /// El visor tecnico NC, los modelos y las trayectorias quedan intactos.
@@ -597,8 +599,8 @@ impl NcPlaybackUi {
         self.material.tick_compact(ctx, project, library, self.playhead);
 
         let mut close = false;
-        let mut restart = false;
         let mut selected_progressive = self.compact_progressive;
+        let mut seek_target: Option<f64> = None;
         let left = (viewport.center().x - 200.0).max(viewport.left() + 8.0);
         let top = (viewport.bottom() - 128.0).max(viewport.top() + 8.0);
         egui::Area::new(egui::Id::unique("lagucam_simulation_controls"))
@@ -613,50 +615,51 @@ impl NcPlaybackUi {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.strong("Simulacion orientativa");
-                            egui::ComboBox::from_label("Modo")
-                                .selected_text(if self.compact_progressive {
-                                    "Reproduccion"
-                                } else {
-                                    "Resultado final"
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut selected_progressive,
-                                        false,
-                                        "Resultado final",
-                                    );
-                                    ui.selectable_value(
-                                        &mut selected_progressive,
-                                        true,
-                                        "Reproduccion progresiva",
-                                    );
-                                });
+                            ui.small(if self.compact_progressive {
+                                if self.playing { "Reproduciendo" } else { "En pausa" }
+                            } else {
+                                "Resultado final"
+                            });
                             if ui.button("Cerrar").clicked() {
                                 close = true;
                             }
                         });
+                        let ready = self.material.progressive_ready();
+                        ui.horizontal(|ui| {
+                            if ui.button("Inicio").on_hover_text("Volver al bruto inicial y pausar").clicked() {
+                                selected_progressive = true;
+                                seek_target = Some(0.0);
+                            }
+                            let can_play = self.compact_progressive && ready && total > 0
+                                && (self.playing || self.playhead < total as f64);
+                            if ui.add_enabled(
+                                can_play,
+                                egui::Button::new(if self.playing { "Pausa" } else { "Play" }),
+                            ).clicked() {
+                                self.playing = !self.playing;
+                                self.last_update = None;
+                                ctx.request_repaint();
+                            }
+                            if ui.add_enabled(self.compact_progressive && total > 0,
+                                egui::Button::new("Final")).on_hover_text("Calcular resultado final").clicked() {
+                                selected_progressive = false;
+                                seek_target = Some(total as f64);
+                            }
+                            ui.add(
+                                egui::Slider::new(&mut self.speed, 0.1..=20.0)
+                                    .logarithmic(true)
+                                    .text("Velocidad x"),
+                            );
+                        });
+                        let mut requested = self.playhead;
+                        if ui.add_enabled(total > 0 && (!self.compact_progressive || ready),
+                            egui::Slider::new(&mut requested, 0.0..=total as f64)
+                                .show_value(false).text("Progreso NC"),
+                        ).changed() {
+                            selected_progressive = true;
+                            seek_target = Some(requested);
+                        }
                         if self.compact_progressive {
-                            ui.horizontal(|ui| {
-                                let ready = self.material.progressive_ready();
-                                let can_play = ready && total > 0 &&
-                                    (self.playing || self.playhead < total as f64);
-                                if ui.add_enabled(
-                                    can_play,
-                                    egui::Button::new(if self.playing { "Pausar" } else { "Reproducir" }),
-                                ).clicked() {
-                                    self.playing = !self.playing;
-                                    self.last_update = None;
-                                    ctx.request_repaint();
-                                }
-                                if ui.button("Reiniciar").clicked() {
-                                    restart = true;
-                                }
-                                ui.add(
-                                    egui::Slider::new(&mut self.speed, 0.1..=20.0)
-                                        .logarithmic(true)
-                                        .text("Velocidad x"),
-                                );
-                            });
                             let confirmed = self.material.visual_cursor(self.playhead);
                             ui.small(format!(
                                 "Material: {:.1} / {} movimientos NC | Tiempo nominal, no tiempo real de maquina",
@@ -672,10 +675,21 @@ impl NcPlaybackUi {
 
         // El cambio de modalidad reemplaza solo el material de la sesion.
         // No se reinterpreta el NC ni se regeneran operaciones CAM.
-        if selected_progressive != self.compact_progressive || restart {
+        if close {
+            return true;
+        }
+        if let Some(target) = seek_target {
             self.playing = false;
             self.last_update = None;
-            self.playhead = if selected_progressive { 0.0 } else { total as f64 };
+            self.playhead = target.clamp(0.0, total as f64);
+            ctx.request_repaint();
+        }
+        // Reutilizar el trabajador para los seeks, excepto si hay que prepararlo.
+        if selected_progressive != self.compact_progressive
+            || (selected_progressive && seek_target.is_some() && !self.material.progressive_ready())
+        {
+            self.playing = false;
+            self.last_update = None;
             self.show_cutter = selected_progressive;
             let result = match self.playback.as_ref() {
                 Some(pb) if selected_progressive => {
