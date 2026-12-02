@@ -21,6 +21,8 @@ Estas reglas se aplican a cualquier chat nuevo. La autoridad sobre alcance, acep
 
 ## Principios técnicos
 
+- Usar la fuente Lucide Static 0.577.0 integrada mediante `src/icons.rs` como sistema común de iconos; registrar la fuente al iniciar egui. Mantener la licencia y fijar los códigos de glifo a la versión de la fuente.
+
 - La malla STL original y los cálculos CAM son independientes de la malla simplificada del visor.
 - La estrategia produce trayectorias neutrales; el planificador crea los enlaces entre operaciones; el postprocesador genera G-code; el intérprete del **NC definitivo** alimenta verificación y simulación.
 - La simulación Heightfield es **orientativa**: no verifica colisiones, fijaciones, portaherramientas ni seguridad de máquina.

@@ -1,0 +1,3 @@
+lucide-static 0.577.0
+https://unpkg.com/lucide-static@0.577.0
+TTF SHA256: f98b9ced96072c8b5bb04c8069f8da59860f8e988a803cc1d2ce7bb73abce61c

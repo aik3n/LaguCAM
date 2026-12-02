@@ -210,6 +210,7 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
+        icons::install(&cc.egui_ctx);
         let gl = cc.gl.as_ref().ok_or("Se necesita OpenGL")?;
         let mut mesh_renderer = render::Render3d::new(gl)?;
         let stock_renderer = match stock_render::StockRenderer::new(gl) {

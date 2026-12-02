@@ -620,28 +620,27 @@ impl NcPlaybackUi {
                             } else {
                                 "Resultado final"
                             });
-                            if ui.button("Cerrar").clicked() {
+                            if crate::icons::button(ui, crate::icons::CLOSE, true, "Cerrar simulacion").clicked() {
                                 close = true;
                             }
                         });
                         let ready = self.material.progressive_ready();
                         ui.horizontal(|ui| {
-                            if ui.button("Inicio").on_hover_text("Volver al bruto inicial y pausar").clicked() {
+                            if crate::icons::button(ui, crate::icons::START, true, "Volver al bruto inicial y pausar").clicked() {
                                 selected_progressive = true;
                                 seek_target = Some(0.0);
                             }
                             let can_play = self.compact_progressive && ready && total > 0
                                 && (self.playing || self.playhead < total as f64);
-                            if ui.add_enabled(
-                                can_play,
-                                egui::Button::new(if self.playing { "Pausa" } else { "Play" }),
+                            if crate::icons::button(ui,
+                                if self.playing { crate::icons::PAUSE } else { crate::icons::PLAY },
+                                can_play, if self.playing { "Pausar" } else { "Reproducir" },
                             ).clicked() {
                                 self.playing = !self.playing;
                                 self.last_update = None;
                                 ctx.request_repaint();
                             }
-                            if ui.add_enabled(self.compact_progressive && total > 0,
-                                egui::Button::new("Final")).on_hover_text("Calcular resultado final").clicked() {
+                            if crate::icons::button(ui, crate::icons::END, self.compact_progressive && total > 0, "Calcular resultado final").clicked() {
                                 selected_progressive = false;
                                 seek_target = Some(total as f64);
                             }

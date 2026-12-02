@@ -30,68 +30,17 @@ fn paint_tree_icon(ui: &egui::Ui, rect: egui::Rect, icon: TreeIcon, header: bool
     } else {
         ui.visuals().widgets.inactive.fg_stroke.color
     };
-    let stroke = egui::Stroke::new(1.4, color);
-    let at = |x: f32, y: f32| center + egui::vec2(x, y);
-    let line = |a: (f32, f32), b: (f32, f32)| {
-        ui.painter()
-            .line_segment([at(a.0, a.1), at(b.0, b.1)], stroke);
+    let glyph = match icon {
+        TreeIcon::Project => crate::icons::FOLDER,
+        TreeIcon::Model => crate::icons::BOX,
+        TreeIcon::Stock => crate::icons::STOCK,
+        TreeIcon::Origin => crate::icons::ORIGIN,
+        TreeIcon::Operations => crate::icons::LIST,
+        TreeIcon::Operation => crate::icons::ROUTE,
     };
-    match icon {
-        TreeIcon::Project => {
-            // Carpeta: identificador del proyecto.
-            line((-6.0, -3.0), (-2.0, -3.0));
-            line((-2.0, -3.0), (0.0, -1.0));
-            line((0.0, -1.0), (6.0, -1.0));
-            line((6.0, -1.0), (5.0, 5.0));
-            line((5.0, 5.0), (-5.0, 5.0));
-            line((-5.0, 5.0), (-6.0, -3.0));
-        }
-        TreeIcon::Model => {
-            // Cubo isometrico: modelo 3D.
-            line((-6.0, -3.0), (0.0, -6.0));
-            line((0.0, -6.0), (6.0, -3.0));
-            line((6.0, -3.0), (0.0, 0.0));
-            line((0.0, 0.0), (-6.0, -3.0));
-            line((-6.0, -3.0), (-6.0, 3.0));
-            line((-6.0, 3.0), (0.0, 6.0));
-            line((0.0, 6.0), (6.0, 3.0));
-            line((6.0, 3.0), (6.0, -3.0));
-            line((0.0, 0.0), (0.0, 6.0));
-        }
-        TreeIcon::Stock => {
-            // Bloque rectangular: material en bruto.
-            line((-6.0, -5.0), (6.0, -5.0));
-            line((6.0, -5.0), (6.0, 5.0));
-            line((6.0, 5.0), (-6.0, 5.0));
-            line((-6.0, 5.0), (-6.0, -5.0));
-            line((-6.0, -1.0), (6.0, -1.0));
-            line((-2.0, -5.0), (-2.0, -1.0));
-        }
-        TreeIcon::Origin => {
-            // Diana de origen CNC.
-            ui.painter().circle_stroke(center, 3.2, stroke);
-            line((-6.0, 0.0), (-3.5, 0.0));
-            line((3.5, 0.0), (6.0, 0.0));
-            line((0.0, -6.0), (0.0, -3.5));
-            line((0.0, 3.5), (0.0, 6.0));
-        }
-        TreeIcon::Operations => {
-            // Lista de operaciones.
-            for y in [-4.0, 0.0, 4.0] {
-                ui.painter().circle_filled(at(-5.0, y), 1.0, color);
-                line((-2.0, y), (6.0, y));
-            }
-        }
-        TreeIcon::Operation => {
-            // Recorrido estilizado; no representa trayectoria CNC validada.
-            line((-5.0, 4.0), (-1.0, 4.0));
-            line((-1.0, 4.0), (-1.0, -3.0));
-            line((-1.0, -3.0), (5.0, -3.0));
-            ui.painter().circle_filled(at(-5.0, 4.0), 1.2, color);
-            ui.painter().circle_stroke(at(5.0, -3.0), 1.8, stroke);
-        }
-    }
+    crate::icons::paint(ui, center, glyph, color, 14.0);
 }
+
 
 fn icon_selectable_label(
     ui: &mut egui::Ui,

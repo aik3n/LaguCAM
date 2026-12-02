@@ -1,52 +1,44 @@
-//! Iconos Lucide para LaguCAM. Assets rasterizados desde SVG oficiales a 48px,
-//! con alfa y tinta dinamica; sin fuentes Unicode ni cargadores adicionales.
-//! Fuentes: https://github.com/lucide-icons/lucide (licencia ISC).
+//! Lucide Static 0.577.0 (ISC), fuente integrada en el ejecutable.
 use eframe::egui;
+const FAMILY: &str = "lagucam-lucide";
+pub const FOLDER: &str = "\u{e0d7}";
+pub const BOX: &str = "\u{e061}";
+pub const STOCK: &str = "\u{e129}";
+pub const ORIGIN: &str = "\u{e0ac}";
+pub const LIST: &str = "\u{e106}";
+pub const ROUTE: &str = "\u{e53e}";
+pub const EYE: &str = "\u{e0ba}";
+pub const EYE_OFF: &str = "\u{e0bb}";
+pub const PLAY: &str = "\u{e13c}";
+pub const PAUSE: &str = "\u{e12e}";
+pub const START: &str = "\u{e15f}";
+pub const END: &str = "\u{e160}";
+pub const CLOSE: &str = "\u{e1b2}";
 
-const ICON_PIXELS: [usize; 2] = [48, 48];
-const EYE: &[u8] = include_bytes!("../assets/lucide/eye.rgba");
-const EYE_OFF: &[u8] = include_bytes!("../assets/lucide/eye-off.rgba");
-
-fn texture(ui: &egui::Ui, visible: bool) -> egui::TextureHandle {
-    let key = if visible { "eye" } else { "eye-off" };
-    let id = ui.make_persistent_id(("lagucam", "lucide", key));
-    // No llamar a load_texture dentro del bloqueo de Context::data_mut:
-    // puede producir un interbloqueo por reentrada al construir el arbol de operaciones.
-    let cached = ui
-        .ctx()
-        .data_mut(|data| data.get_temp::<egui::TextureHandle>(id));
-    if let Some(texture) = cached {
-        return texture;
-    }
-    let pixels = if visible { EYE } else { EYE_OFF };
-    let image = egui::ColorImage::from_rgba_unmultiplied(ICON_PIXELS, pixels);
-    let texture = ui.ctx().load_texture(
-        format!("lagucam-lucide-{key}"),
-        image,
-        egui::TextureOptions::LINEAR,
-    );
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(id, texture.clone()));
-    texture
+fn font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(FAMILY.into()))
 }
 
-/// Visibilidad: ojo verde / ojo tachado gris. La decision pertenece a Operation.
+pub fn install(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(FAMILY.into(), egui::FontData::from_static(include_bytes!("../assets/fonts/lucide.ttf")).into());
+    fonts.families.insert(egui::FontFamily::Name(FAMILY.into()), vec![FAMILY.into()]);
+    ctx.set_fonts(fonts);
+}
+
+pub fn paint(ui: &egui::Ui, center: egui::Pos2, glyph: &str, color: egui::Color32, size: f32) {
+    ui.painter().text(center, egui::Align2::CENTER_CENTER, glyph, font(size), color);
+}
+
+pub fn button(ui: &mut egui::Ui, glyph: &str, enabled: bool, tip: &str) -> egui::Response {
+    ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(glyph).font(font(18.0)))
+        .min_size(egui::vec2(28.0, 24.0)))
+        .on_hover_text(tip)
+}
+
 pub fn visibility_button(ui: &mut egui::Ui, visible: bool) -> egui::Response {
-    let color = if visible {
-        egui::Color32::from_rgb(49, 183, 106)
-    } else {
-        egui::Color32::from_rgb(133, 139, 149)
-    };
-    let image = egui::Image::new((texture(ui, visible).id(), egui::vec2(18.0, 18.0))).tint(color);
-    ui.add(
-        egui::Button::image(image)
-            .frame(false)
-            .min_size(egui::vec2(28.0, 24.0))
-            .selected(visible),
-    )
-    .on_hover_text(if visible {
-        "Ocultar trayectoria 3D"
-    } else {
-        "Mostrar trayectoria 3D"
-    })
+    let color = if visible { egui::Color32::from_rgb(49, 183, 106) } else { egui::Color32::from_rgb(133, 139, 149) };
+    ui.add(egui::Button::new(egui::RichText::new(if visible { EYE } else { EYE_OFF }).font(font(18.0)).color(color))
+        .frame(false).min_size(egui::vec2(28.0, 24.0)).selected(visible))
+        .on_hover_text(if visible { "Ocultar trayectoria 3D" } else { "Mostrar trayectoria 3D" })
 }
