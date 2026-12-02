@@ -619,6 +619,10 @@ impl NcPlaybackUi {
         self.compact_generated && self.open && self.playback.is_some()
     }
 
+    pub fn processing_progress(&self) -> Option<(&'static str, Option<f32>)> {
+        if self.compact_active() { self.material.processing_progress() } else { None }
+    }
+
     pub fn close_compact(&mut self) {
         self.clear();
         self.open = false;
@@ -742,8 +746,6 @@ impl NcPlaybackUi {
                         let status = self.material.compact_status();
                         if status.contains("ERROR") || status.contains("Fresa o bruto modificado") {
                             ui.colored_label(egui::Color32::RED, status);
-                        } else if status.starts_with("Material: calculando") {
-                            ui.small("Calculando material...");
                         }
                         if self.message.starts_with("No se pudo cambiar la simulacion:") {
                             ui.colored_label(egui::Color32::RED, &self.message);

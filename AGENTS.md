@@ -27,6 +27,8 @@ Estas reglas se aplican a cualquier chat nuevo. La autoridad sobre alcance, acep
 - La estrategia produce trayectorias neutrales; el planificador crea los enlaces entre operaciones; el postprocesador genera G-code; el intérprete del **NC definitivo** alimenta verificación y simulación.
 - La simulación Heightfield es **orientativa**: no verifica colisiones, fijaciones, portaherramientas ni seguridad de máquina.
 - La interfaz comunica errores reales, advertencias e información sin confirmaciones de riesgo obligatorias para generar NC.
+- Diseño minimalista: evitar textos redundantes, estados evidentes por los controles y datos técnicos de diagnóstico en la interfaz habitual. Mostrar incidencias relevantes en contexto y usar tooltips para aclarar iconos.
+- Centralizar el estado de procesamiento en una barra inferior global de altura estable: progreso medido cuando exista, indicador de actividad cuando no, y cancelación solo si la tarea la admite. Evitar duplicar indicadores en los paneles.
 - Documentar únicamente **el estado y el objetivo vigentes**, no el historial de iteraciones. Git conserva la historia.
 
 ## Relevo a otro chat

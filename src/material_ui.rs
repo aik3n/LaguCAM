@@ -193,6 +193,19 @@ impl MaterialUi {
         }
     }
     /// Estado visible incluso con reproductor NC compacto.
+    /// Solo trabajos de preparacion/calculo, no reproduccion normal.
+    pub fn processing_progress(&self) -> Option<(&'static str, Option<f32>)> {
+        let job = self.job.as_ref()?;
+        if self.use_sparse && !self.final_only {
+            Some(("Preparando simulacion", None))
+        } else {
+            let fraction = (job.total > 0).then(|| {
+                (job.progress.load(Ordering::Relaxed) as f32 / job.total as f32).clamp(0.0, 1.0)
+            });
+            Some(("Calculando material", fraction))
+        }
+    }
+
     pub fn compact_status(&self) -> String {
         if let Some(job) = &self.job {
             return format!(

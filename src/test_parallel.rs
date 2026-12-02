@@ -533,6 +533,13 @@ impl TestParallelPanel {
         self.active_job.is_some()
     }
 
+    /// Progreso real del trabajo activo, independiente del editor.
+    pub fn calculation_progress(&self) -> Option<(usize, usize, bool)> {
+        self.active_job.as_ref().map(|(_, job)| (
+            job.progress.load(Ordering::Relaxed), job.total, self.cancelling
+        ))
+    }
+
     pub fn calculation_message(&self) -> &str {
         &self.message
     }
@@ -775,12 +782,6 @@ impl TestParallelPanel {
         let mut tab = self.editor_tab;
         let model_bounds = project.model.as_ref().map(|m| m.bounds);
         let running = self.active_job.is_some();
-        let running_this = self.active_job.as_ref().is_some_and(|(i, _)| *i == index);
-        let progress = self
-            .active_job
-            .as_ref()
-            .filter(|(i, _)| *i == index)
-            .map(|(_, j)| (j.progress.load(Ordering::Relaxed), j.total));
         let units = crate::work_units::current(ctx);
         let mut accept = false;
         let mut cancel_edit = false;
@@ -1121,16 +1122,7 @@ impl TestParallelPanel {
                 if !self.editor_error.is_empty() {
                     ui.colored_label(egui::Color32::LIGHT_RED, &self.editor_error);
                 }
-                if let Some((done, total)) = progress {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("Calculando: {done} / {total}"));
-                    });
-                }
-                if self.cancelling && running_this {
-                    ui.small("Cancelando calculo...");
-                }
-                if !self.message.is_empty() {
+                if !running && !self.message.is_empty() && !self.message.starts_with("ERROR") {
                     ui.small(&self.message);
                 }
                 if let Some(result) = self.results.get(&index) {

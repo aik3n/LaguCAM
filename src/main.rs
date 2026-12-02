@@ -1233,49 +1233,72 @@ impl App {
         ctx.request_repaint();
     }
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if let Some(path) = &self.project_path {
-                ui.small(format!("Proyecto: {}", path.display()));
-            }
-            if self.is_dirty() {
-                ui.colored_label(egui::Color32::YELLOW, "Cambios sin guardar");
-            }
-            if self.busy() {
-                if let Some(name) = &self.pending_filename {
-                    ui.label(format!("Importando: {name}"));
+        ui.set_height(28.0);
+        ui.horizontal(|ui| {
+            // Una sola tarea visible; las de mayor prioridad se muestran primero.
+            let cam = self.test_parallel.calculation_progress();
+            let material = self.nc_playback_ui.processing_progress();
+            let task = if self.busy() {
+                Some(("Importando STL".to_owned(), Some((self.progress.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 0.99)), 1))
+            } else if let Some(batch) = &self.batch_calculation {
+                let done = batch.completed();
+                let label = format!("Calculando CAM · {}/{}", (done + 1).min(batch.total), batch.total);
+                Some((label, cam.and_then(|(done, total, cancelling)| {
+                    if cancelling || total == 0 { None } else { Some((done as f32 / total as f32).clamp(0.0, 1.0)) }
+                }), 2))
+            } else if let Some((done, total, cancelling)) = cam {
+                let label = if cancelling { "Cancelando CAM" } else { "Calculando CAM" };
+                Some((label.to_owned(), if cancelling || total == 0 { None } else { Some((done as f32 / total as f32).clamp(0.0, 1.0)) }, if cancelling { 0 } else { 2 }))
+            } else if let Some((label, fraction)) = material {
+                Some((label.to_owned(), fraction, 3))
+            } else if self.sample_profile_job.is_some() {
+                Some(("Calculando perfiles".to_owned(), None, 0))
+            } else { None };
+            if let Some((label, fraction, action)) = task {
+                ui.label(label);
+                if let Some(fraction) = fraction {
+                    let width = (ui.available_width() - 42.0).clamp(30.0, 180.0);
+                    ui.add(egui::ProgressBar::new(fraction).desired_width(width).show_percentage());
+                } else {
+                    ui.spinner();
                 }
-                let fraction = self.progress.load(Ordering::Relaxed) as f32 / 100.0;
-                ui.add(egui::ProgressBar::new(fraction.min(0.99)).show_percentage());
-                ui.small(&self.message);
-                if ui.button("Cancelar importación").clicked() {
-                    self.cancel.store(true, Ordering::Relaxed);
-                    self.renderer.lock().abort_upload();
-                    if self.receiving.is_none() {
-                        self.pending_success = None;
-                        self.pending_filename = None;
-                        self.message = stl::CANCELLED.into();
-                    } else {
-                        self.message = "Cancelando importación...".into();
+                if action != 0 && crate::icons::button(ui, crate::icons::CLOSE, true, "Cancelar calculo").clicked() {
+                    match action {
+                        1 => {
+                            self.cancel.store(true, Ordering::Relaxed);
+                            self.renderer.lock().abort_upload();
+                            if self.receiving.is_none() {
+                                self.pending_success = None;
+                                self.pending_filename = None;
+                                self.message = stl::CANCELLED.into();
+                            } else {
+                                self.message = "Cancelando importación...".into();
+                            }
+                        }
+                        2 => {
+                            self.test_parallel.cancel_current_calculation();
+                            self.batch_calculation = None;
+                            self.pending_cam_command = None;
+                        }
+                        3 => self.nc_playback_ui.close_compact(),
+                        _ => {}
                     }
                 }
-            } else if let Some(batch) = &self.batch_calculation {
-                ui.label(format!(
-                    "Calculo conjunto: {} / {} operaciones",
-                    batch.completed(),
-                    batch.total
-                ));
-                if ui.button("Cancelar conjunto").clicked() {
-                    self.test_parallel.cancel_current_calculation();
-                    self.batch_calculation = None;
-                    self.message = "Calculo conjunto cancelado".into();
-                }
+                ui.ctx().request_repaint_after(Duration::from_millis(80));
             } else if self.message.starts_with("ERROR") {
                 ui.colored_label(egui::Color32::RED, &self.message);
-            } else if self.message.starts_with("Calculo conjunto") {
-                ui.small(&self.message);
+            } else if self.test_parallel.calculation_message().starts_with("ERROR") {
+                ui.colored_label(egui::Color32::RED, self.test_parallel.calculation_message());
+            }
+            // Conservar el aviso de cambios sin guardar, sin repetir la ruta del proyecto.
+            if self.is_dirty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.colored_label(egui::Color32::YELLOW, "Cambios sin guardar");
+                });
             }
         });
     }
+
     fn viewport(&mut self, ui: &mut egui::Ui) {
         // El indicador sigue la accion de orbita, no un boton fisico fijo.
         // Si se suelta incluso fuera de la vista, desaparece en el siguiente frame.
@@ -1707,16 +1730,7 @@ impl eframe::App for App {
             self.current_stl_path.as_deref(),
         );
         egui::Panel::top("main_menu").show(ui, |ui| self.menu(ui));
-        if self.busy()
-            || self.sample_profile_job.is_some()
-            || self.is_dirty()
-            || self.project_path.is_some()
-            || self.message.starts_with("ERROR")
-            || self.message.starts_with("Calculo conjunto")
-            || self.batch_calculation.is_some()
-        {
-            egui::Panel::top("lagucam_status").show(ui, |ui| self.status_bar(ui));
-        }
+        egui::Panel::bottom("lagucam_status").show(ui, |ui| self.status_bar(ui));
         let enabled = !self.busy();
         let before_transform = self.project.model_transform;
         let simulation_open = self.nc_playback_ui.simulation_open();
