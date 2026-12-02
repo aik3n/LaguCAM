@@ -300,7 +300,52 @@ impl PlaybackSession {
     }
 }
 
+#[derive(Default)]
+struct ProgramStops {
+    next: usize,
+    paused_line: Option<usize>,
+}
+
+fn program_stops(trace: &NcTrace) -> Vec<(usize, usize)> {
+    let mut moves = 0;
+    let mut stops = Vec::new();
+    for event in &trace.events {
+        match event.kind {
+            NcEventKind::Motion(_) => moves += 1,
+            NcEventKind::ProgramStop => stops.push((moves, event.source_line)),
+            _ => {}
+        }
+    }
+    stops
+}
+
+impl ProgramStops {
+    fn seek(&mut self, stops: &[(usize, usize)], target: f64) {
+        self.next = stops.partition_point(|&(pos, _)| (pos as f64) < target);
+        self.paused_line = None;
+    }
+
+    fn pending(&self, stops: &[(usize, usize)]) -> bool {
+        self.next < stops.len()
+    }
+
+    fn limit(&mut self, stops: &[(usize, usize)], proposed: f64, confirmed: f64) -> f64 {
+        if let Some(&(pos, line)) = stops.get(self.next) {
+            let pos = pos as f64;
+            if proposed >= pos {
+                if confirmed == pos {
+                    self.next += 1;
+                    self.paused_line = Some(line);
+                }
+                return pos;
+            }
+        }
+        proposed
+    }
+}
+
 struct Playback {
+    stops: Vec<(usize, usize)>,
     trace: NcTrace,
     moves: Vec<DisplayMotion>,
     timeline: MotionTimeline,
@@ -322,7 +367,28 @@ fn material_limited_cursor(current: f64, proposed: f64, confirmed: f64) -> f64 {
 
 #[cfg(test)]
 mod compact_material_cursor_tests {
-    use super::material_limited_cursor;
+    use super::{material_limited_cursor, ProgramStops};
+
+    #[test]
+    fn stops_wait_for_material_and_resume_in_order() {
+        let stops = [(0, 1), (2, 4), (2, 5), (4, 8)];
+        let mut s = ProgramStops::default();
+        assert_eq!(s.limit(&stops, 1.0, 0.0), 0.0);
+        assert_eq!(s.paused_line.take(), Some(1));
+        assert_eq!(s.limit(&stops, 4.0, 1.75), 2.0);
+        assert_eq!(s.paused_line, None);
+        assert_eq!(s.limit(&stops, 4.0, 2.0), 2.0);
+        assert_eq!(s.paused_line.take(), Some(4));
+        assert_eq!(s.limit(&stops, 4.0, 2.0), 2.0);
+        assert_eq!(s.paused_line.take(), Some(5));
+        assert_eq!(s.limit(&stops, 4.0, 4.0), 4.0);
+        assert_eq!(s.paused_line.take(), Some(8));
+        assert!(!s.pending(&stops));
+        s.seek(&stops, 2.5);
+        assert_eq!(s.next, 3);
+        s.seek(&stops, 0.0);
+        assert_eq!(s.next, 0);
+    }
 
     #[test]
     fn material_delay_never_rewinds_tool() {
@@ -350,6 +416,7 @@ pub struct NcPlaybackUi {
     initial_confirmed: bool,
     playback: Option<Playback>,
     playhead: f64,
+    program_stops: ProgramStops,
     playing: bool,
     speed: f64,
     last_update: Option<Instant>,
@@ -381,6 +448,7 @@ impl Default for NcPlaybackUi {
             initial_confirmed: false,
             playback: None,
             playhead: 0.0,
+            program_stops: ProgramStops::default(),
             playing: false,
             speed: 1.0,
             last_update: None,
@@ -580,11 +648,13 @@ impl NcPlaybackUi {
                 let elapsed = self.last_update.map_or(0.0, |last| {
                     now.saturating_duration_since(last).as_secs_f64()
                 });
-                let timeline = &self.playback.as_ref().expect("Sesion compacta").timeline;
-                let proposed = next_tick(self.playhead, elapsed, self.speed, timeline);
+                let pb = self.playback.as_ref().expect("Sesion compacta");
+                let proposed = next_tick(self.playhead, elapsed, self.speed, &pb.timeline);
                 let confirmed = self.material.visual_cursor(self.playhead);
-                self.playhead = material_limited_cursor(self.playhead, proposed, confirmed);
-                if self.playhead >= total as f64 {
+                let proposed = material_limited_cursor(self.playhead, proposed, confirmed);
+                self.playhead = self.program_stops.limit(&pb.stops, proposed, confirmed);
+                if self.program_stops.paused_line.is_some()
+                    || (self.playhead >= total as f64 && !self.program_stops.pending(&pb.stops)) {
                     self.playing = false;
                 } else {
                     ctx.request_repaint_after(Duration::from_millis(16));
@@ -601,11 +671,12 @@ impl NcPlaybackUi {
         let mut close = false;
         let mut selected_progressive = self.compact_progressive;
         let mut seek_target: Option<f64> = None;
-        let left = (viewport.center().x - 200.0).max(viewport.left() + 8.0);
-        let top = (viewport.bottom() - 128.0).max(viewport.top() + 8.0);
+        let panel_width = 360.0_f32.min((viewport.width() - 36.0).max(100.0));
+
         egui::Area::new(egui::Id::unique("lagucam_simulation_controls"))
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(left, top))
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(egui::pos2(viewport.center().x, viewport.bottom() - 8.0))
             .show(ctx, |ui| {
                 egui::Frame::default()
                     .fill(ui.visuals().window_fill())
@@ -613,16 +684,14 @@ impl NcPlaybackUi {
                     .corner_radius(8)
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
+                        ui.set_width(panel_width);
                         ui.horizontal(|ui| {
                             ui.strong("Simulacion orientativa");
-                            ui.small(if self.compact_progressive {
-                                if self.playing { "Reproduciendo" } else { "En pausa" }
-                            } else {
-                                "Resultado final"
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if crate::icons::button(ui, crate::icons::CLOSE, true, "Cerrar simulacion").clicked() {
+                                    close = true;
+                                }
                             });
-                            if crate::icons::button(ui, crate::icons::CLOSE, true, "Cerrar simulacion").clicked() {
-                                close = true;
-                            }
                         });
                         let ready = self.material.progressive_ready();
                         ui.horizontal(|ui| {
@@ -630,13 +699,16 @@ impl NcPlaybackUi {
                                 selected_progressive = true;
                                 seek_target = Some(0.0);
                             }
-                            let can_play = self.compact_progressive && ready && total > 0
-                                && (self.playing || self.playhead < total as f64);
+                            let pending = self.playback.as_ref().is_some_and(|pb| self.program_stops.pending(&pb.stops));
+                            let can_play = self.compact_progressive && ready
+                                && (self.playing || (self.material.visual_cursor(self.playhead) == self.playhead
+                                    && (self.playhead < total as f64 || pending)));
                             if crate::icons::button(ui,
                                 if self.playing { crate::icons::PAUSE } else { crate::icons::PLAY },
                                 can_play, if self.playing { "Pausar" } else { "Reproducir" },
                             ).clicked() {
                                 self.playing = !self.playing;
+                                if self.playing { self.program_stops.paused_line = None; }
                                 self.last_update = None;
                                 ctx.request_repaint();
                             }
@@ -644,28 +716,35 @@ impl NcPlaybackUi {
                                 selected_progressive = false;
                                 seek_target = Some(total as f64);
                             }
+                            let speed_width = (ui.available_width() - 64.0).max(20.0);
+                            ui.spacing_mut().slider_width = speed_width;
                             ui.add(
                                 egui::Slider::new(&mut self.speed, 0.1..=20.0)
                                     .logarithmic(true)
-                                    .text("Velocidad x"),
-                            );
+                                    .suffix("×"),
+                            ).on_hover_text("Velocidad de reproduccion");
                         });
                         let mut requested = self.playhead;
+                        let progress_width = ui.available_width();
+                        ui.spacing_mut().slider_width = progress_width;
                         if ui.add_enabled(total > 0 && (!self.compact_progressive || ready),
                             egui::Slider::new(&mut requested, 0.0..=total as f64)
-                                .show_value(false).text("Progreso NC"),
-                        ).changed() {
+                                .show_value(false),
+                        ).on_hover_text("Avanzar o retroceder en la simulacion").changed() {
                             selected_progressive = true;
                             seek_target = Some(requested);
                         }
                         if self.compact_progressive {
-                            let confirmed = self.material.visual_cursor(self.playhead);
-                            ui.small(format!(
-                                "Material: {:.1} / {} movimientos NC | Tiempo nominal, no tiempo real de maquina",
-                                confirmed, total
-                            ));
+                            if let Some(line) = self.program_stops.paused_line {
+                                ui.small(format!("Pausa programada (M0) · linea {line}"));
+                            }
                         }
-                        ui.small(self.material.compact_status());
+                        let status = self.material.compact_status();
+                        if status.contains("ERROR") || status.contains("Fresa o bruto modificado") {
+                            ui.colored_label(egui::Color32::RED, status);
+                        } else if status.starts_with("Material: calculando") {
+                            ui.small("Calculando material...");
+                        }
                         if self.message.starts_with("No se pudo cambiar la simulacion:") {
                             ui.colored_label(egui::Color32::RED, &self.message);
                         }
@@ -681,6 +760,9 @@ impl NcPlaybackUi {
             self.playing = false;
             self.last_update = None;
             self.playhead = target.clamp(0.0, total as f64);
+            if let Some(pb) = &self.playback {
+                self.program_stops.seek(&pb.stops, self.playhead);
+            }
             ctx.request_repaint();
         }
         // Reutilizar el trabajador para los seeks, excepto si hay que prepararlo.
@@ -771,7 +853,9 @@ impl NcPlaybackUi {
         let timeline = MotionTimeline::from_motions(&moves)?;
         let identity =
             PlaybackSession::capture(project, self.source_path.as_deref(), self.nc_text_version)?;
+        self.program_stops = ProgramStops::default();
         self.playback = Some(Playback {
+            stops: program_stops(&trace),
             trace,
             moves,
             timeline,
@@ -837,8 +921,11 @@ impl NcPlaybackUi {
             let secs = self.last_update.map_or(0.0, |last| {
                 now.saturating_duration_since(last).as_secs_f64()
             });
-            self.playhead = next_tick(self.playhead, secs, self.speed, &pb.timeline);
-            if self.playhead >= pb.moves.len() as f64 {
+            let proposed = next_tick(self.playhead, secs, self.speed, &pb.timeline);
+            let limited = self.program_stops.limit(&pb.stops, proposed, f64::NAN);
+            self.playhead = self.program_stops.limit(&pb.stops, limited, limited);
+            if self.program_stops.paused_line.is_some()
+                || (self.playhead >= pb.moves.len() as f64 && !self.program_stops.pending(&pb.stops)) {
                 self.playing = false;
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -906,7 +993,10 @@ impl NcPlaybackUi {
                     pb.trace.events.len(),
                     self.nc_text.lines().count()
                 ));
-                if pb.moves.is_empty() {
+                if let Some(line) = self.program_stops.paused_line {
+                    ui.label(format!("Pausa programada (M0) · linea {line}"));
+                }
+                if pb.moves.is_empty() && pb.stops.is_empty() {
                     ui.label("El archivo no contiene desplazamientos XYZ.");
                 } else {
                     ui.horizontal(|ui| {
@@ -915,27 +1005,34 @@ impl NcPlaybackUi {
                             .clicked()
                         {
                             self.playing = !self.playing;
+                            if self.playing { self.program_stops.paused_line = None; }
                             self.last_update = None;
                             ctx.request_repaint();
                         }
                         if ui.button("Reiniciar").clicked() {
                             self.playhead = 0.0;
                             self.playing = false;
+                            self.program_stops.seek(&pb.stops, self.playhead);
                         }
                         if ui.button("Anterior").clicked() {
                             self.playing = false;
                             self.playhead = (self.playhead.ceil() - 1.0).max(0.0);
+                            self.program_stops.seek(&pb.stops, self.playhead);
                         }
                         if ui.button("Siguiente").clicked() {
                             self.playing = false;
                             self.playhead =
                                 (self.playhead.floor() + 1.0).min(pb.moves.len() as f64);
+                            self.program_stops.seek(&pb.stops, self.playhead);
                         }
                     });
-                    ui.add(
+                    if ui.add(
                         egui::Slider::new(&mut self.playhead, 0.0..=pb.moves.len() as f64)
                             .text("Movimiento NC"),
-                    );
+                    ).changed() {
+                        self.playing = false;
+                        self.program_stops.seek(&pb.stops, self.playhead);
+                    }
                     ui.add(
                         egui::Slider::new(&mut self.speed, 0.1..=20.0)
                             .logarithmic(true)
@@ -1050,6 +1147,9 @@ impl NcPlaybackUi {
                                     if ui.add(egui::Button::new(egui::RichText::new(caption).color(color))).clicked() {
                                         let Some(index) = issue.move_index else { continue; };
                                             self.playhead = index as f64;
+                                            if let Some(pb) = &self.playback {
+                                                self.program_stops.seek(&pb.stops, self.playhead);
+                                            }
                                             self.playing = false;
                                             self.last_update = None;
                                             ui.ctx().request_repaint();

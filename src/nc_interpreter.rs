@@ -250,6 +250,7 @@ pub fn interpret_program(text: &str, initial: NcInitialState) -> Result<NcTrace,
         let mut new_tool = None;
         let mut tool_change = false;
         let mut end = false;
+        let mut stop = false;
         let mut has_n = false;
         let mut has_plane = false;
         let mut has_feed_mode = false;
@@ -340,6 +341,12 @@ pub fn interpret_program(text: &str, initial: NcInitialState) -> Result<NcTrace,
                     }
                 },
                 'M' => match code_as_u32(value, line)? {
+                    0 => {
+                        if stop || end {
+                            return Err(error(line, NcInterpretErrorKind::ConflictingModalCodes));
+                        }
+                        stop = true;
+                    }
                     3..=5 => {
                         let mode = match value as u32 {
                             3 => NcSpindleMode::Clockwise,
@@ -357,7 +364,7 @@ pub fn interpret_program(text: &str, initial: NcInitialState) -> Result<NcTrace,
                         tool_change = true;
                     }
                     2 | 30 => {
-                        if end {
+                        if end || stop {
                             return Err(error(line, NcInterpretErrorKind::ConflictingModalCodes));
                         }
                         end = true;
@@ -483,6 +490,9 @@ pub fn interpret_program(text: &str, initial: NcInitialState) -> Result<NcTrace,
                 state.position = to;
             }
         }
+        if stop {
+            emit(&mut events, line, NcEventKind::ProgramStop)?;
+        }
         if end {
             emit(&mut events, line, NcEventKind::ProgramEnd)?;
             state.ended = true;
@@ -500,6 +510,34 @@ pub fn interpret_program(text: &str, initial: NcInitialState) -> Result<NcTrace,
         error(line, NcInterpretErrorKind::Contract(e))
     })?;
     Ok(trace)
+}
+
+#[cfg(test)]
+mod program_stop_tests {
+    use super::*;
+
+    #[test]
+    fn m0_preserves_order_and_motion() {
+        let initial = NcInitialState {
+            position_work_mm: [0.0; 3], units: NcUnits::Millimeters,
+            distance_mode: NcDistanceMode::Absolute, feed_mm_min: None,
+            spindle_rpm: None, spindle_mode: NcSpindleMode::Stopped, tool_number: None,
+        };
+        let trace = interpret_program("M0\nG1 X10 F100 M00\nM0\nG1 X20\nM0\nM30", initial).unwrap();
+        let mut count = 0;
+        let mut stops = Vec::new();
+        for event in trace.events {
+            match event.kind {
+                NcEventKind::Motion(_) => count += 1,
+                NcEventKind::ProgramStop => stops.push((count, event.source_line)),
+                _ => {}
+            }
+        }
+        assert_eq!(count, 2);
+        assert_eq!(stops, vec![(0, 1), (1, 2), (1, 3), (2, 5)]);
+        assert!(interpret_program("M0 M30", initial).is_err());
+        assert!(interpret_program("M1\nM30", initial).is_err());
+    }
 }
 
 #[cfg(test)]

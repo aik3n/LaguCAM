@@ -94,6 +94,7 @@ pub enum NcEventKind {
     SelectTool(u32),
     ToolChange(u32),
     Motion(NcMotion),
+    ProgramStop,
     ProgramEnd,
 }
 
@@ -230,7 +231,8 @@ impl NcTrace {
                 NcEventKind::Units(_)
                 | NcEventKind::DistanceMode(_)
                 | NcEventKind::SelectTool(_)
-                | NcEventKind::ToolChange(_) => {}
+                | NcEventKind::ToolChange(_)
+                | NcEventKind::ProgramStop => {}
             }
         }
         if !ended {
