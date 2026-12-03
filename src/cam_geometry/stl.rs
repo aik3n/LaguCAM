@@ -674,11 +674,15 @@ impl FileBvh {
                 let mut io = G15IoStats::default();
                 let mut best = None::<f64>;
                 if sample.count != 0 {
-                    let mut temporary = G15BlockCache::new(G15_BLOCK_BYTES)?;
+                    // P02: conservar los bloques entre consultas pequenas.
+                    // El lote sigue ordenado por ID y se reduce en orden BVH.
+                    let cache = self.block_cache.as_mut().ok_or(
+                        StlBvhError::InvalidStl("Configure antes G16"),
+                    )?;
                     g15_process_batch(
                         &mut self.source,
                         self.records.len(),
-                        &mut temporary,
+                        cache,
                         &sample.ids[..sample.count],
                         x,
                         y,
@@ -1797,12 +1801,35 @@ mod integration_tests {
                 let actual = bvh.query_g17_auto_cancelable(x, y, 0.05, &cancel).unwrap();
                 assert_eq!(actual.0.map(f64::to_bits), expected.0.map(f64::to_bits));
                 assert_eq!(actual.1, expected.1);
-                assert_eq!(actual.2, expected.2);
+                assert!(actual.2.block_reads <= expected.2.block_reads);
+                assert_eq!(actual.2.cache_hits + actual.2.cache_misses, expected.1.stl_records_read);
                 assert_eq!(actual.3.mode, G16AccessMode::Blocks);
                 assert_eq!(actual.3.sampled_candidates, expected.1.candidates);
-                assert_eq!(actual.3.sampled_cached_records, 0);
+                assert!(actual.3.sampled_cached_records <= actual.3.sampled_candidates);
             }
         }
+    }
+
+    #[test]
+    fn p02_small_queries_reuse_blocks_without_changing_contacts() {
+        let file = write_stl(&[[[0., 0., 1.], [1., 0., 1.125], [0., 1., 1.]]]);
+        let (mut bvh, _) = FileBvh::build(&file.0, &control()).unwrap();
+        bvh.configure_g16_auto_cache(G15_BLOCK_BYTES, 2 * 1024 * 1024)
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let cold = bvh.query_g17_auto_cancelable(0.2, 0.2, 0.05, &cancel).unwrap();
+        assert_eq!(cold.2.block_reads, 1);
+        assert_eq!(cold.3.sampled_cached_records, 0);
+        for (x, y) in [(0.2, 0.2), (0.3, 0.2), (0.4, 0.2)] {
+            let expected = bvh.query_g15_blocks(x, y, 0.05).unwrap();
+            let actual = bvh.query_g17_auto_cancelable(x, y, 0.05, &cancel).unwrap();
+            assert_eq!(actual.0.map(f64::to_bits), expected.0.map(f64::to_bits));
+            assert_eq!(actual.1, expected.1);
+            assert_eq!(actual.2.block_reads, 0);
+            assert_eq!(actual.2.cache_hits, 1);
+            assert_eq!(actual.3.sampled_cached_records, 1);
+        }
+        assert_eq!(bvh.block_cache.as_ref().unwrap().blocks.len(), 1);
     }
 
     #[test]
