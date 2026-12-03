@@ -20,13 +20,14 @@ use std::{
 };
 
 // Cambiar al modificar la semantica del muestreo o la planificacion de enlaces.
-const CALCULATION_VERSION: u32 = 1;
+const CALCULATION_VERSION: u32 = 2;
 
 /// Parametros que determinan el contacto y los movimientos en coordenadas modelo.
 /// No incluye F/S (tecnologia), nombre ni el diametro legado: la herramienta
 /// efectiva procede exclusivamente del UUID resuelto en la biblioteca.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CalculationInputs {
+    grid_step_mm: Option<f64>,
     stepover: f64,
     longitudinal: f64,
     along_x: bool,
@@ -40,6 +41,7 @@ struct CalculationInputs {
 impl From<ParallelTestParameters> for CalculationInputs {
     fn from(p: ParallelTestParameters) -> Self {
         Self {
+            grid_step_mm: p.grid_step_mm,
             stepover: p.stepover,
             longitudinal: p.longitudinal,
             along_x: p.along_x,
@@ -49,6 +51,23 @@ impl From<ParallelTestParameters> for CalculationInputs {
             approach_mm: p.approach_mm,
             area_xy: p.area_xy,
         }
+    }
+}
+
+#[cfg(test)]
+mod z052_provenance_tests {
+    use super::*;
+    #[test]
+    fn engine_and_grid_resolution_invalidate_calculation() {
+        let mut p = ParallelTestParameters::default();
+        let bvh = CalculationInputs::from(p);
+        p.grid_step_mm = Some(0.025);
+        let grid = CalculationInputs::from(p);
+        assert_ne!(bvh, grid);
+        p.grid_step_mm = Some(0.05);
+        assert_ne!(grid, CalculationInputs::from(p));
+        p.grid_step_mm = None;
+        assert_eq!(bvh, CalculationInputs::from(p));
     }
 }
 

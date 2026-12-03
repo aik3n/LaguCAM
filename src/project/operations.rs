@@ -30,6 +30,9 @@ impl TestAreaXY {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParallelTestParameters {
+    /// None = motor continuo BVH; Some(paso XY en mm) = Z-grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_step_mm: Option<f64>,
     pub diameter: f64,
     pub stepover: f64,
     pub longitudinal: f64,
@@ -83,6 +86,7 @@ fn approach_is_default(value: &f64) -> bool {
 impl Default for ParallelTestParameters {
     fn default() -> Self {
         Self {
+            grid_step_mm: None,
             diameter: 4.0,
             stepover: 10.0,
             longitudinal: 2.0,
@@ -100,6 +104,14 @@ impl Default for ParallelTestParameters {
 
 impl ParallelTestParameters {
     pub fn validate(self) -> Result<(), String> {
+        if let Some(step) = self.grid_step_mm {
+            if !step.is_finite() || !(0.001..=1000.0).contains(&step) {
+                return Err("Resolucion geometrica Z-grid invalida (0.001..1000 mm)".into());
+            }
+            if self.allowance_mm != 0.0 {
+                return Err("Z-grid experimental requiere sobreespesor cero".into());
+            }
+        }
         for (label, value) in [
             ("Diametro", self.diameter),
             ("Paso lateral", self.stepover),
@@ -260,6 +272,29 @@ impl Operations {
             toolpath_id: None,
         });
         Ok(index)
+    }
+}
+
+#[cfg(test)]
+mod z052_engine_tests {
+    use super::*;
+    #[test]
+    fn grid_selection_roundtrips_and_legacy_defaults_to_bvh() {
+        let old = serde_json::to_value(ParallelTestParameters::default()).unwrap();
+        assert!(old.get("grid_step_mm").is_none());
+        let mut p: ParallelTestParameters = serde_json::from_value(old).unwrap();
+        assert_eq!(p.grid_step_mm, None);
+        p.grid_step_mm = Some(0.025);
+        assert!(p.validate().is_ok());
+        let restored: ParallelTestParameters = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+        assert_eq!(p, restored);
+        p.allowance_mm = 0.1;
+        assert!(p.validate().is_err());
+        p.allowance_mm = 0.0;
+        for step in [0.0, -0.1, f64::NAN, f64::INFINITY, 0.0001, 1001.0] {
+            p.grid_step_mm = Some(step);
+            assert!(p.validate().is_err());
+        }
     }
 }
 

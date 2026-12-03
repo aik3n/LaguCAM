@@ -21,6 +21,7 @@ use cam_libre_visor::cam_geometry::{
     contact_solver::{ContactQuery, ContactSolver, CutterGeometry},
     service::ContactEngineLimits,
     stl::GeometryAffine,
+    zgrid::{GridSource, PhaseBank},
 };
 use cam_libre_visor::toolpath::{ContactRasterBuilder, RasterPattern, Toolpath};
 use cam_libre_visor::toolpath_links::{PlannedMoveKind, PlannedToolpath};
@@ -345,6 +346,10 @@ fn compute_with_workers(
     if size != expected_size {
         return Err("El STL ha cambiado de tamano desde que se abrio".into());
     }
+    if let Some(step) = plan.params.grid_step_mm {
+        return compute_zgrid(path, expected_size, expected_triangles, plan, cutter, affine,
+            cancelled, progress, step, total_start);
+    }
     let limits = ContactEngineLimits {
         max_triangles: MAX_TRIANGLES,
         max_accounted_bytes: ENGINE_BYTES,
@@ -519,24 +524,7 @@ fn compute_with_workers(
     // G25.3: solo previsualizacion; ningun G0 real ni certificacion de colision.
     let trajectory_secs = (assembly_time + trajectory_start.elapsed()).as_secs_f64();
     drop(engines);
-    let planning_start = std::time::Instant::now();
-    let linked = PlannedToolpath::from_toolpath(
-        &toolpath,
-        plan.reference_z,
-        plan.params.approach_mm,
-        plan.params.clearance_mm,
-    )
-    .map_err(|e| format!("Error planificando movimientos propuestos: {e}"))?;
-    // La validacion es inmutable y trabaja con la secuencia final de movimientos.
-    let planning_secs = planning_start.elapsed().as_secs_f64();
-    let validation_start = std::time::Instant::now();
-    let validation = validate_planned_toolpath(&linked);
-    let conditions = plan.params.cutting_conditions();
-    // La misma trayectoria validada y sus datos F/S forman la vista CAM comun.
-    // La vista NO cambia ni recalcula movimientos; la salida sigue en mm/modelo.
-    CamOperationView::new(&linked, &validation, conditions)
-        .map_err(|e| format!("Condiciones CAM invalidas: {e}"))?;
-    let validation_secs = validation_start.elapsed().as_secs_f64();
+    let (outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;
     let total_secs = total_start.elapsed().as_secs_f64();
     let queries = plan.total();
     let queries_per_sec = queries as f64 / contacts_secs.max(f64::MIN_POSITIVE);
@@ -555,15 +543,112 @@ fn compute_with_workers(
         prepare_secs, contacts_secs, trajectory_secs, planning_secs, validation_secs,
         total_secs, queries_per_sec,
     );
-    Ok(Outcome {
-        toolpath,
-        linked,
-        validation,
-        conditions,
-        contacts,
-        lines_count: plan.lines,
-        samples_per_line: plan.samples,
-    })
+    Ok(outcome)
+}
+
+fn ensure_geometry_supported(params: Parameters, tool: &ResolvedCutter) -> Result<(), String> {
+    params.validate()?;
+    if params.grid_step_mm.is_some() && !matches!(tool.cutter, CutterGeometry::BallNose { .. }) {
+        return Err("Z-grid experimental admite de momento solo fresa esferica".into());
+    }
+    tool.ensure_supported()
+}
+
+// Common planning/validation for both contact engines. Neither engine certifies collisions.
+fn finish_contact_path(toolpath: Toolpath, plan: &SamplingPlan) -> Result<(Outcome, f64, f64), String> {
+    let contacts = toolpath.contact_points;
+    let planning_start = std::time::Instant::now();
+    let linked = PlannedToolpath::from_toolpath(
+        &toolpath,
+        plan.reference_z,
+        plan.params.approach_mm,
+        plan.params.clearance_mm,
+    )
+    .map_err(|e| format!("Error planificando movimientos propuestos: {e}"))?;
+    // La validacion es inmutable y trabaja con la secuencia final de movimientos.
+    let planning_secs = planning_start.elapsed().as_secs_f64();
+    let validation_start = std::time::Instant::now();
+    let validation = validate_planned_toolpath(&linked);
+    let conditions = plan.params.cutting_conditions();
+    // La misma trayectoria validada y sus datos F/S forman la vista CAM comun.
+    // La vista NO cambia ni recalcula movimientos; la salida sigue en mm/modelo.
+    CamOperationView::new(&linked, &validation, conditions)
+        .map_err(|e| format!("Condiciones CAM invalidas: {e}"))?;
+    let validation_secs = validation_start.elapsed().as_secs_f64();
+    Ok((Outcome {
+        toolpath, linked, validation, conditions, contacts,
+        lines_count: plan.lines, samples_per_line: plan.samples,
+    }, planning_secs, validation_secs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_zgrid(
+    path: &Path,
+    expected_size: u64,
+    expected_triangles: u32,
+    plan: &SamplingPlan,
+    cutter: CutterGeometry,
+    affine: Option<GeometryAffine>,
+    cancelled: &AtomicBool,
+    progress: &AtomicUsize,
+    step: f64,
+    total_start: std::time::Instant,
+) -> Result<Outcome, String> {
+    plan.params.validate()?;
+    if plan.params.grid_step_mm != Some(step) || !matches!(cutter, CutterGeometry::BallNose { .. }) {
+        return Err("Configuracion Z-grid experimental no soportada".into());
+    }
+    if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
+    let prepare_start = std::time::Instant::now();
+    let bank = PhaseBank::new(cutter, step)?;
+    // Account for tool matrix and source buffers in the same 850 MiB engine budget.
+    let grid_budget = ENGINE_BYTES.checked_sub(bank.bytes()).and_then(|b| b.checked_sub(2 * 1024 * 1024))
+        .ok_or("Presupuesto Z-grid excedido")?;
+    let source = GridSource::open(path, step, grid_budget, affine, cancelled)?;
+    if source.source_len() != expected_size || source.triangles() != expected_triangles as usize {
+        return Err("El STL no coincide con el modelo abierto".into());
+    }
+    let grid = source.grid();
+    eprintln!("[CAM ZGRID] step_mm={step} workers=1 grid_bytes={} phase_bytes={} dimensions={:?}", grid.bytes(), bank.bytes(), grid.dimensions());
+    let prepare_secs = prepare_start.elapsed().as_secs_f64();
+    let contacts_start = std::time::Instant::now();
+    let mut builder = ContactRasterBuilder::new(plan.lines, plan.samples, MAX_POINTS, plan.params.pass_pattern)
+        .map_err(|e| format!("Error preparando trayectoria CAM: {e}"))?;
+    let mut assembly_time = Duration::ZERO;
+    let mut contacts = 0usize;
+    for line in 0..plan.lines {
+        let mut row = Vec::new();
+        row.try_reserve_exact(plan.samples).map_err(|_| "Memoria insuficiente para una pasada CAM".to_string())?;
+        for sample in 0..plan.samples {
+            if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
+            let [x, y] = plan.xy(line, sample);
+            let hit = grid.query(&bank, x, y)?.map(|z| [x, y, z]);
+            contacts += usize::from(hit.is_some());
+            row.push(hit);
+            if (sample + 1) % 256 == 0 { progress.fetch_add(256, Ordering::Relaxed); }
+        }
+        progress.fetch_add(plan.samples % 256, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        builder.push_row(row).map_err(|e| format!("Error construyendo trayectoria CAM: {e}"))?;
+        assembly_time += t.elapsed();
+    }
+    if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
+    source.check_source()?;
+    let contacts_secs = contacts_start.elapsed().saturating_sub(assembly_time).as_secs_f64();
+    let trajectory_start = std::time::Instant::now();
+    let toolpath = builder.finish().map_err(|e| format!("Error construyendo trayectoria CAM: {e}"))?;
+    debug_assert_eq!(contacts, toolpath.contact_points);
+    let trajectory_secs = (assembly_time + trajectory_start.elapsed()).as_secs_f64();
+    drop(bank);
+    drop(source);
+    let (outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;
+    if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
+    let queries = plan.total();
+    eprintln!("[CAM PERF] triangles={} passes={} samples_per_pass={} queries={} hits={}\n[CAM PERF] prepare_s={:.6} contacts_s={:.6} trajectory_s={:.6} planning_s={:.6} validation_s={:.6} total_s={:.6} queries_per_s={:.1}",
+        expected_triangles, plan.lines, plan.samples, queries, contacts, prepare_secs, contacts_secs,
+        trajectory_secs, planning_secs, validation_secs, total_start.elapsed().as_secs_f64(),
+        queries as f64 / contacts_secs.max(f64::MIN_POSITIVE));
+    Ok(outcome)
 }
 
 /// UI transitoria de operaciones: los parametros residen en Project,
@@ -760,7 +845,7 @@ impl TestParallelPanel {
             .ok_or("No hay un modelo STL cargado")?;
         let path = stl_path.ok_or("No hay un STL de origen disponible")?;
         let tool = resolve_cutter(tool_library, operation.tool_id.as_deref(), 1.0)?;
-        tool.ensure_supported()?;
+        ensure_geometry_supported(params, &tool)?;
         let provenance = CamProvenance::capture(project, index, path, tool.signature.clone())?;
         let affine = if project.model_transform.is_identity() {
             None
@@ -1114,6 +1199,24 @@ impl TestParallelPanel {
                                     ui.separator();
                                     ui.add_enabled_ui(!running, |ui| {
                                         operation_editor_grid(ui, "editor_strategy_fields", |ui| {
+                                            operation_editor_label(ui, "Motor geometrico:");
+                                            let mut use_grid = p.grid_step_mm.is_some();
+                                            egui::ComboBox::from_id_salt("operation_editor_geometry_engine")
+                                                .width(240.0)
+                                                .selected_text(if use_grid { "Geometria discretizada (Z-grid)" } else { "Geometria continua (BVH)" })
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(&mut use_grid, false, "Geometria continua (BVH)");
+                                                    ui.selectable_value(&mut use_grid, true, "Geometria discretizada (Z-grid)");
+                                                });
+                                            if use_grid { p.grid_step_mm.get_or_insert(0.025); } else { p.grid_step_mm = None; }
+                                            ui.label("");
+                                            ui.end_row();
+                                            if let Some(step) = p.grid_step_mm.as_mut() {
+                                                operation_editor_label(ui, "Resolucion geometrica XY:");
+                                                units.drag_mm_sized(ui, step, 0.001, Some((0.001, 1000.0)), 112.0);
+                                                ui.label(units.symbol());
+                                                ui.end_row();
+                                            }
                                             operation_editor_label(ui, "Paso entre pasadas:");
                                             units.drag_mm_sized(ui, &mut p.stepover, 0.5, Some((0.01, 1000.0)), 112.0);
                                             ui.label(units.symbol());
@@ -1148,6 +1251,9 @@ impl TestParallelPanel {
                                             ui.label("");
                                             ui.end_row();
                                         });
+                                        if p.grid_step_mm.is_some() {
+                                            ui.small("Z-grid experimental: fresa esferica y sobreespesor cero. Resolucion XY no equivale a tolerancia Z.");
+                                        }
                                         if !p.stepover.is_finite() || p.stepover <= 0.0 || p.stepover > 1_000_000.0 {
                                             ui.colored_label(egui::Color32::YELLOW, "Paso lateral invalido");
                                         }
@@ -1276,7 +1382,7 @@ impl TestParallelPanel {
                 let plan = if let (Some(bounds), OperationKind::ParallelTest(p)) = (model_bounds, &draft.kind) {
                     Some(resolve_cutter(tool_library, draft.tool_id.as_deref(), 1.0)
                         .and_then(|resolved| {
-                            resolved.ensure_supported()?;
+                            ensure_geometry_supported(*p, &resolved)?;
                             let mut effective = *p;
                             // El diametro serializado es legado: no es fuente CAM.
                             effective.diameter = resolved.diameter_model();
@@ -1774,6 +1880,7 @@ mod tests {
                 cutting_feed_mm_min: None,
                 spindle_rpm: None,
                 area_xy: None,
+                grid_step_mm: None,
             },
         )
         .unwrap();
@@ -1799,6 +1906,7 @@ mod tests {
                 cutting_feed_mm_min: None,
                 spindle_rpm: None,
                 area_xy: None,
+                grid_step_mm: None,
             },
         )
         .unwrap();
@@ -2229,6 +2337,44 @@ mod g25_2_pipeline_tests {
                 assert_eq!(a.allowance_model.to_bits(), b.allowance_model.to_bits());
                 assert_eq!(a.cutter, b.cutter);
             }
+        }
+    }
+
+    #[test]
+    fn z052_grid_builds_real_raster_and_respects_cancellation() {
+        let mut bytes = vec![0u8; 80];
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        for tri in [[[0.0f32,0.,5.],[2.,0.,5.],[0.,2.,5.]], [[2.,2.,5.],[0.,2.,5.],[2.,0.,5.]]] {
+            bytes.extend_from_slice(&[0u8; 12]);
+            for point in tri { for v in point { bytes.extend_from_slice(&v.to_le_bytes()); } }
+            bytes.extend_from_slice(&[0u8; 2]);
+        }
+        let path = std::env::temp_dir().join(format!("lagucam-z052-{}.stl", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &bytes).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+        let _cleanup = Cleanup(path.clone());
+        let bounds = Bounds { min: [0.,0.,5.], max: [2.,2.,5.] };
+        let cutter = CutterGeometry::BallNose { diameter_model: 0.1 };
+        let cancel = AtomicBool::new(false);
+        for along_x in [true, false] {
+            let plan = SamplingPlan::new(bounds, Parameters {
+                diameter: 0.1, grid_step_mm: Some(0.025), longitudinal: 0.3, stepover: 0.4,
+                along_x, pass_pattern: RasterPattern::Zigzag, ..Default::default()
+            }).unwrap();
+            let progress = AtomicUsize::new(0);
+            let result = compute_with_workers(&path, bytes.len() as u64, 2, &plan,
+                cutter, None, &cancel, &progress, 1).unwrap();
+            assert_eq!(result.contacts, plan.total());
+            assert_eq!(progress.load(Ordering::Relaxed), plan.total());
+            assert!(result.toolpath.segments.iter().flat_map(|s| s.points.iter()).all(|p| p[2] == 5.0));
+            assert!(result.validation.is_structurally_valid());
+            let flat = CutterGeometry::Flat { diameter_model: 0.1 };
+            assert!(compute_with_workers(&path, bytes.len() as u64, 2, &plan,
+                flat, None, &cancel, &AtomicUsize::new(0), 1).is_err());
+            let stopped = AtomicBool::new(true);
+            assert!(compute_with_workers(&path, bytes.len() as u64, 2, &plan,
+                cutter, None, &stopped, &AtomicUsize::new(0), 1).is_err());
         }
     }
 
