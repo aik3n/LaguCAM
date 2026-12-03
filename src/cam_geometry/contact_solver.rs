@@ -297,6 +297,16 @@ impl ContactSolver {
         Ok((Self { engine }, report))
     }
 
+    /// Trabajadores con indice compartido, handles independientes y cache repartida.
+    pub fn split_workers(
+        self,
+        count: usize,
+        limits: ContactEngineLimits,
+    ) -> Result<(Vec<Self>, super::stl::G16MemoryEstimate), ContactEngineError> {
+        let (workers, memory) = self.engine.split_workers(count, limits)?;
+        Ok((workers.into_iter().map(|engine| Self { engine }).collect(), memory))
+    }
+
     pub fn solve(
         &mut self,
         query: ContactQuery,

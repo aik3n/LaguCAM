@@ -546,6 +546,87 @@ impl FileBvh {
         Ok(report)
     }
 
+    /// P04: repartir el presupuesto de cache y trabajo sin reconstruir el indice.
+    /// Cada handle Windows tiene su propia posicion de lectura; no usar File::try_clone.
+    pub(crate) fn split_workers(
+        mut self,
+        count: usize,
+        cache_bytes: usize,
+        total_budget: usize,
+    ) -> Result<(Vec<Self>, G16MemoryEstimate), StlBvhError> {
+        if count == 0 || count > 8 || self.g16_budget != Some(total_budget) {
+            return Err(StlBvhError::InvalidStl("Presupuesto o numero de trabajadores P04 invalido"));
+        }
+        if count == 1 {
+            let memory = self.g16_memory_estimate().ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
+            return Ok((vec![self], memory));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = cache_bytes;
+            return Err(StlBvhError::InvalidStl("P04 requiere reapertura protegida Windows"));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle};
+            use std::ffi::c_void;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn ReOpenFile(handle: *mut c_void, access: u32, share: u32, flags: u32) -> *mut c_void;
+            }
+            self.check_source()?;
+            let index_bytes = self.allocated_bytes();
+            let per_worker_budget = index_bytes.checked_add(
+                total_budget.checked_sub(index_bytes).ok_or(StlBvhError::ArithmeticRange)? / count,
+            ).ok_or(StlBvhError::ArithmeticRange)?;
+            let cache_share = cache_bytes / count;
+            self.configure_g16_auto_cache(cache_share, per_worker_budget)?;
+            let mut workers = Vec::with_capacity(count);
+            for _ in 1..count {
+                // GENERIC_READ, FILE_SHARE_READ, synchronous IO. Reopen the same
+                // filesystem object, not a pathname that could be redirected.
+                let raw = unsafe { ReOpenFile(self.source.as_raw_handle(), 0x8000_0000, 1, 0) };
+                if raw == (-1isize as *mut c_void) || raw.is_null() {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                // SAFETY: ReOpenFile returned a new, owned, valid Windows HANDLE.
+                let source = unsafe { File::from_raw_handle(raw) };
+                let mut worker = Self {
+                    source,
+                    index: Arc::clone(&self.index),
+                    block_cache: None,
+                    g16_budget: None,
+                };
+                worker.check_source()?;
+                worker.configure_g16_auto_cache(cache_share, per_worker_budget)?;
+                workers.push(worker);
+            }
+            workers.insert(0, self);
+            // Count the shared index once, but account for every cache and workspace.
+            let mut memory = G16MemoryEstimate {
+                index_capacity_bytes: index_bytes,
+                cache_payload_limit_bytes: 0,
+                cache_table_allowance_bytes: 0,
+                temporary_allowance_bytes: 0,
+                accounted_bytes: index_bytes,
+                configured_budget_bytes: total_budget,
+            };
+            for worker in &workers {
+                let m = worker.g16_memory_estimate().ok_or(StlBvhError::ArithmeticRange)?;
+                memory.cache_payload_limit_bytes += m.cache_payload_limit_bytes;
+                memory.cache_table_allowance_bytes += m.cache_table_allowance_bytes;
+                memory.temporary_allowance_bytes += m.temporary_allowance_bytes;
+                memory.accounted_bytes = memory.accounted_bytes.checked_add(
+                    m.accounted_bytes.checked_sub(index_bytes).ok_or(StlBvhError::ArithmeticRange)?
+                ).ok_or(StlBvhError::ArithmeticRange)?;
+            }
+            if memory.accounted_bytes > total_budget {
+                return Err(StlBvhError::InvalidStl("Presupuesto global P04 excedido"));
+            }
+            Ok((workers, memory))
+        }
+    }
+
     pub fn g16_memory_estimate(&self) -> Option<G16MemoryEstimate> {
         let budget = self.g16_budget?;
         let cache = self.block_cache.as_ref()?;
@@ -1842,6 +1923,58 @@ mod integration_tests {
             assert_eq!(actual.3.sampled_cached_records, 1);
         }
         assert_eq!(bvh.block_cache.as_ref().unwrap().blocks.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn p04_workers_share_index_but_have_independent_handles_and_cache() {
+        let triangles: Vec<[[f32; 3]; 3]> = (0..2050).map(|i| {
+            let x = i as f32;
+            [[x, 0., x], [x, 0., x], [x, 0., x]]
+        }).collect();
+        let file = write_stl(&triangles);
+        let mut settings = control();
+        settings.max_triangles = 3000;
+        let (mut original, _) = FileBvh::build(&file.0, &settings).unwrap();
+        let budget = 8 * 1024 * 1024;
+        let cache_bytes = 4 * G15_BLOCK_BYTES;
+        original.configure_g16_auto_cache(cache_bytes, budget).unwrap();
+        let xs = [0., 1023., 1024., 2048., 2049.];
+        let expected: Vec<_> = xs.iter().map(|&x| {
+            original.query_g15_blocks(x, 0., 0.25).unwrap().0.map(f64::to_bits)
+        }).collect();
+        let (mut workers, report) = original.split_workers(2, cache_bytes, budget).unwrap();
+        assert!(Arc::ptr_eq(&workers[0].index, &workers[1].index));
+        assert_eq!(workers[0].g15_cache_capacity_bytes(), 2 * G15_BLOCK_BYTES);
+        assert_eq!(workers[1].g15_cache_capacity_bytes(), 2 * G15_BLOCK_BYTES);
+        let index = workers[0].allocated_bytes();
+        let accounted = index + workers.iter().map(|w| {
+            w.g16_memory_estimate().unwrap().accounted_bytes - index
+        }).sum::<usize>();
+        assert!(accounted <= budget);
+        assert_eq!(report.accounted_bytes, accounted);
+        assert_eq!(report.cache_payload_limit_bytes, cache_bytes);
+        // Seek on one handle must not change the position on the other.
+        workers[0].source.seek(SeekFrom::Start(84)).unwrap();
+        workers[1].source.seek(SeekFrom::Start(134)).unwrap();
+        assert_eq!(workers[0].source.stream_position().unwrap(), 84);
+        assert_eq!(workers[1].source.stream_position().unwrap(), 134);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = workers.iter_mut().enumerate().map(|(i, worker)| {
+                let expected = &expected;
+                scope.spawn(move || {
+                    let cancel = AtomicBool::new(false);
+                    for repeat in 0..20 {
+                        for k in 0..xs.len() {
+                            let j = (k + i + repeat) % xs.len();
+                            let actual = worker.query_g17_auto_cancelable(xs[j], 0., 0.25, &cancel).unwrap();
+                            assert_eq!(actual.0.map(f64::to_bits), expected[j]);
+                        }
+                    }
+                })
+            }).collect();
+            for handle in handles { handle.join().unwrap(); }
+        });
     }
 
     #[test]

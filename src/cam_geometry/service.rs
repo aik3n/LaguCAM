@@ -184,6 +184,15 @@ impl BallContactEngine {
         }
     }
 
+    pub(super) fn split_workers(
+        self,
+        count: usize,
+        limits: ContactEngineLimits,
+    ) -> Result<(Vec<Self>, G16MemoryEstimate), ContactEngineError> {
+        let (workers, memory) = self.index.split_workers(count, limits.cache_bytes, limits.max_accounted_bytes)?;
+        Ok((workers.into_iter().map(|index| Self { index }).collect(), memory))
+    }
+
     /// Acceso interno para G21. No modifica el contrato publico esferico G18.
     pub(super) fn query_flat(
         &mut self,

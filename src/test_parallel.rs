@@ -308,6 +308,30 @@ fn compute(
     cancelled: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<Outcome, String> {
+    // Opt-in override for repeatable A/B benchmarks; no UI/config change.
+    let available = thread::available_parallelism().map_or(1, |n| n.get());
+    let requested = match std::env::var("LAGUCAM_CAM_THREADS") {
+        Ok(value) => value.parse::<usize>().ok().filter(|n| (1..=8).contains(n))
+            .ok_or("LAGUCAM_CAM_THREADS debe ser un entero de 1 a 8")?,
+        Err(std::env::VarError::NotPresent) => available.min(8),
+        Err(_) => return Err("LAGUCAM_CAM_THREADS no valido".into()),
+    };
+    compute_with_workers(path, expected_size, expected_triangles, plan, cutter, affine,
+        cancelled, progress, requested)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_with_workers(
+    path: &Path,
+    expected_size: u64,
+    expected_triangles: u32,
+    plan: &SamplingPlan,
+    cutter: CutterGeometry,
+    affine: Option<GeometryAffine>,
+    cancelled: &AtomicBool,
+    progress: &AtomicUsize,
+    requested: usize,
+) -> Result<Outcome, String> {
     let total_start = std::time::Instant::now();
     if cancelled.load(Ordering::Relaxed) {
         return Err("Calculo cancelado".into());
@@ -327,7 +351,7 @@ fn compute(
         cache_bytes: CACHE_BYTES,
     };
     let prepare_start = std::time::Instant::now();
-    let (mut engine, report) = match affine {
+    let (engine, report) = match affine {
         Some(matrix) => ContactSolver::open_stl_transformed(path, limits, cancelled, matrix),
         None => ContactSolver::open_stl(path, limits, cancelled),
     }
@@ -335,6 +359,22 @@ fn compute(
     if report.triangles != expected_triangles as usize {
         return Err("El numero de triangulos del STL no coincide con el modelo abierto".into());
     }
+    // Engine budget: retain the single index, divide the existing cache and
+    // reserve up to 2 MiB of non-payload workspace per additional worker.
+    let index_bytes = report.memory.index_capacity_bytes;
+    let remaining = ENGINE_BYTES.saturating_sub(index_bytes);
+    let memory_workers = remaining.saturating_sub(CACHE_BYTES) / (2 * 1024 * 1024);
+    let row_bytes = plan.samples.saturating_mul(std::mem::size_of::<Option<[f64; 3]>>());
+    // At most 16 MiB of queued row payload (or one row if it alone exceeds it).
+    // This is additional to the incremental path builder, not to the BVH.
+    let buffered_rows = (16 * 1024 * 1024 / row_bytes.max(1)).max(1);
+    let workers = requested.clamp(1, 8).min(plan.lines).min(memory_workers.max(1))
+        .min(buffered_rows).max(1);
+    let group_rows = (buffered_rows / workers).clamp(1, 16);
+    let (mut engines, worker_memory) = engine.split_workers(workers, limits)
+        .map_err(|e| format!("Error preparando trabajadores CAM: {e}"))?;
+    eprintln!("[CAM P04] workers={} rows_per_worker={} index_bytes={} cache_requested_per_worker={} engine_budget={}",
+        workers, group_rows, index_bytes, CACHE_BYTES / workers, ENGINE_BYTES);
     let prepare_secs = prepare_start.elapsed().as_secs_f64();
     let contacts_start = std::time::Instant::now();
     let mut builder = ContactRasterBuilder::new(plan.lines, plan.samples, MAX_POINTS, plan.params.pass_pattern)
@@ -349,8 +389,22 @@ fn compute(
     let mut max_block_reads = 0_usize;
     let mut blocks_queries = 0_u64;
     let mut cached_queries = 0_u64;
-    for line in 0..plan.lines {
+    #[derive(Default)]
+    struct RowStats {
+        contacts: usize,
+        nodes: u64,
+        candidates: u64,
+        block_reads: u64,
+        max_nodes: usize,
+        max_candidates: usize,
+        max_block_reads: usize,
+        blocks_queries: u64,
+        cached_queries: u64,
+    }
+    type ContactRow = (Vec<Option<[f64; 3]>>, RowStats);
+    let calculate = |engine: &mut ContactSolver, line: usize| -> Result<ContactRow, String> {
         let mut row = Vec::new();
+        let mut stats = RowStats::default();
         row.try_reserve_exact(plan.samples)
             .map_err(|_| "Memoria insuficiente para una pasada CAM".to_string())?;
         for sample in 0..plan.samples {
@@ -359,28 +413,92 @@ fn compute(
             }
             let request = plan.contact_query(line, sample, cutter);
             let [x, y] = [request.x_model, request.y_model];
-            let hit = engine
-                .solve(request, cancelled)
+            let hit = engine.solve(request, cancelled)
                 .map_err(|e| format!("Error consultando contacto: {e}"))?;
-            total_nodes += hit.nodes_visited as u64;
-            total_candidates += hit.triangles_considered as u64;
-            total_block_reads += hit.physical_block_reads as u64;
-            max_nodes = max_nodes.max(hit.nodes_visited);
-            max_candidates = max_candidates.max(hit.triangles_considered);
-            max_block_reads = max_block_reads.max(hit.physical_block_reads);
+            stats.nodes += hit.nodes_visited as u64;
+            stats.candidates += hit.triangles_considered as u64;
+            stats.block_reads += hit.physical_block_reads as u64;
+            stats.max_nodes = stats.max_nodes.max(hit.nodes_visited);
+            stats.max_candidates = stats.max_candidates.max(hit.triangles_considered);
+            stats.max_block_reads = stats.max_block_reads.max(hit.physical_block_reads);
             match hit.mode {
-                cam_libre_visor::cam_geometry::stl::G16AccessMode::Blocks => blocks_queries += 1,
-                cam_libre_visor::cam_geometry::stl::G16AccessMode::Cached => cached_queries += 1,
+                cam_libre_visor::cam_geometry::stl::G16AccessMode::Blocks => stats.blocks_queries += 1,
+                cam_libre_visor::cam_geometry::stl::G16AccessMode::Cached => stats.cached_queries += 1,
             }
             let point = hit.tip_z_model.map(|z| [x, y, z]);
-            contacts += usize::from(point.is_some());
+            stats.contacts += usize::from(point.is_some());
             row.push(point);
-            progress.fetch_add(1, Ordering::Relaxed);
+            // Reduce atomic cache-line contention between workers.
+            if (sample + 1) % 256 == 0 {
+                progress.fetch_add(256, Ordering::Relaxed);
+            }
         }
+        progress.fetch_add(plan.samples % 256, Ordering::Relaxed);
+        Ok((row, stats))
+    };
+    let mut append = |(row, stats): ContactRow| -> Result<(), String> {
+        total_nodes += stats.nodes;
+        total_candidates += stats.candidates;
+        total_block_reads += stats.block_reads;
+        max_nodes = max_nodes.max(stats.max_nodes);
+        max_candidates = max_candidates.max(stats.max_candidates);
+        max_block_reads = max_block_reads.max(stats.max_block_reads);
+        blocks_queries += stats.blocks_queries;
+        cached_queries += stats.cached_queries;
+        contacts += stats.contacts;
         let assembly_start = std::time::Instant::now();
         builder.push_row(row)
             .map_err(|error| format!("Error construyendo trayectoria CAM: {error}"))?;
         assembly_time += assembly_start.elapsed();
+        Ok(())
+    };
+    if workers == 1 {
+        for line in 0..plan.lines {
+            append(calculate(&mut engines[0], line)?)?;
+        }
+    } else {
+        // Contiguous stripes retain locality inside each worker. The barrier
+        // bounds buffered rows and commits stripes in original raster order.
+        // Engines (and their caches) live for the complete operation.
+        for base in (0..plan.lines).step_by(workers * group_rows) {
+            let groups = thread::scope(|scope| -> Result<Vec<Vec<ContactRow>>, String> {
+                let mut handles = Vec::with_capacity(workers);
+                let mut error = None;
+                for (i, engine) in engines.iter_mut().enumerate() {
+                    let start = base + i * group_rows;
+                    if start >= plan.lines { break; }
+                    let end = (start + group_rows).min(plan.lines);
+                    let calculate = &calculate;
+                    match thread::Builder::new().spawn_scoped(scope, move || -> Result<Vec<ContactRow>, String> {
+                        let mut rows = Vec::with_capacity(end - start);
+                        for line in start..end {
+                            rows.push(calculate(engine, line)?);
+                        }
+                        Ok(rows)
+                    }) {
+                        Ok(handle) => handles.push(handle),
+                        Err(e) => { error = Some(format!("No se pudo iniciar trabajador CAM: {e}")); break; }
+                    }
+                }
+                // Join every worker, including after an error; no partial raster
+                // is published. Joining in spawn order preserves pass numbering.
+                let mut groups = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(rows)) => groups.push(rows),
+                        Ok(Err(e)) => { if error.is_none() { error = Some(e); } }
+                        Err(_) => { if error.is_none() { error = Some("Trabajador CAM termino inesperadamente".into()); } }
+                    }
+                }
+                match error { Some(e) => Err(e), None => Ok(groups) }
+            })?;
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Calculo cancelado".into());
+            }
+            for group in groups {
+                for row in group { append(row)?; }
+            }
+        }
     }
     if cancelled.load(Ordering::Relaxed) {
         return Err("Calculo cancelado".into());
@@ -400,7 +518,7 @@ fn compute(
     debug_assert_eq!(contacts, toolpath.contact_points);
     // G25.3: solo previsualizacion; ningun G0 real ni certificacion de colision.
     let trajectory_secs = (assembly_time + trajectory_start.elapsed()).as_secs_f64();
-    drop(engine);
+    drop(engines);
     let planning_start = std::time::Instant::now();
     let linked = PlannedToolpath::from_toolpath(
         &toolpath,
@@ -425,7 +543,7 @@ fn compute(
     let n = queries.max(1) as f64;
     eprintln!(
         "[CAM CONTACT] cutter={cutter:?} nodes_index={} memory={:?}\n[CAM CONTACT] nodes_total={} nodes_mean={:.1} nodes_max={} candidates_total={} candidates_mean={:.1} candidates_max={}\n[CAM CONTACT] block_reads_total={} block_reads_mean={:.1} block_reads_max={} mode_blocks={} mode_cached={}",
-        report.nodes, report.memory,
+        report.nodes, worker_memory,
         total_nodes, total_nodes as f64 / n, max_nodes,
         total_candidates, total_candidates as f64 / n, max_candidates,
         total_block_reads, total_block_reads as f64 / n, max_block_reads,
@@ -2110,6 +2228,54 @@ mod g25_2_pipeline_tests {
                 assert_eq!(a.y_model.to_bits(), b.y_model.to_bits());
                 assert_eq!(a.allowance_model.to_bits(), b.allowance_model.to_bits());
                 assert_eq!(a.cutter, b.cutter);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn p04_parallel_matches_single_worker_raster_and_moves_bitwise() {
+        let mut bytes = vec![0u8; 80];
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 12]);
+        for p in [[0.0f32, 0.0, 5.0], [20.0, 0.0, 6.0], [0.0, 20.0, 7.0]] {
+            for coordinate in p { bytes.extend_from_slice(&coordinate.to_le_bytes()); }
+        }
+        bytes.extend_from_slice(&[0u8; 2]);
+        let path = std::env::temp_dir().join(format!("lagucam-p04-{}.stl", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &bytes).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+        let _cleanup = Cleanup(path.clone());
+        let bounds = Bounds { min: [0., 0., 5.], max: [20., 20., 7.] };
+        let cancel = AtomicBool::new(false);
+        for pattern in [RasterPattern::Unidirectional, RasterPattern::Zigzag] {
+            let plan = SamplingPlan::new(bounds, Parameters {
+                diameter: 0.5, longitudinal: 0.5, stepover: 0.5,
+                pass_pattern: pattern, ..Default::default()
+            }).unwrap();
+            for cutter in [CutterGeometry::BallNose { diameter_model: 0.5 },
+                           CutterGeometry::Flat { diameter_model: 0.5 }] {
+                let p1 = AtomicUsize::new(0);
+                let p2 = AtomicUsize::new(0);
+                let a = compute_with_workers(&path, bytes.len() as u64, 1, &plan,
+                    cutter, None, &cancel, &p1, 1).unwrap();
+                let b = compute_with_workers(&path, bytes.len() as u64, 1, &plan,
+                    cutter, None, &cancel, &p2, 2).unwrap();
+                assert_eq!(a.toolpath, b.toolpath);
+                assert_eq!(a.linked, b.linked);
+                assert_eq!(a.contacts, b.contacts);
+                assert_eq!(p1.load(Ordering::Relaxed), plan.total());
+                assert_eq!(p2.load(Ordering::Relaxed), plan.total());
+                for (x,y) in a.toolpath.segments.iter().zip(&b.toolpath.segments) {
+                    for (p,q) in x.points.iter().zip(&y.points) {
+                        assert_eq!(p.map(f64::to_bits), q.map(f64::to_bits));
+                    }
+                }
+                for (x,y) in a.linked.moves.iter().zip(&b.linked.moves) {
+                    assert_eq!(x.from.map(f64::to_bits), y.from.map(f64::to_bits));
+                    assert_eq!(x.to.map(f64::to_bits), y.to.map(f64::to_bits));
+                }
             }
         }
     }
