@@ -1,5 +1,5 @@
 //! Z02: lower-envelope tool kernel for a cell-based upper-envelope grid.
-//! Tool axis at a cell centre; arbitrary subcell phases are not handled here.
+//! Cell-centred kernels and conservative subcell phase intervals.
 use cam_libre_visor::cam_geometry::contact_solver::CutterGeometry;
 
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +46,16 @@ impl Profile {
 
 impl Kernel {
     pub fn build(cutter: CutterGeometry, step: f64, budget: usize) -> Result<Self, String> {
+        Self::build_phase(cutter, step, budget, [0.0; 2], [0.0; 2])
+    }
+
+    /// Axis offsets relative to the anchor cell centre, in grid units.
+    /// A closed interval bounds all axis positions in a phase bin.
+    pub fn build_phase(cutter: CutterGeometry, step: f64, budget: usize,
+                       lo: [f64; 2], hi: [f64; 2]) -> Result<Self, String> {
+        if (0..2).any(|i| !lo[i].is_finite() || !hi[i].is_finite() || lo[i] < -0.5 || hi[i] > 0.5 || lo[i] > hi[i]) {
+            return Err("Fase XY invalida".into());
+        }
         let (diameter, profile) = match cutter {
             CutterGeometry::Flat { diameter_model } => (diameter_model, Profile::Round(0.0)),
             CutterGeometry::BallNose { diameter_model } => (diameter_model, Profile::Round(diameter_model * 0.5)),
@@ -86,7 +96,8 @@ impl Kernel {
         // to avoid cancellation and retain tangencies near integer offsets.
         let ratio = radius / step;
         let tol = 32.0 * f64::EPSILON * ratio.max(1.0);
-        let extent = (ratio + 0.5 + tol).floor();
+        let phase_extent = lo.iter().chain(hi.iter()).map(|x| x.abs()).fold(0.0_f64, f64::max);
+        let extent = (ratio + 0.5 + phase_extent + tol).floor();
         if !extent.is_finite() || extent >= i32::MAX as f64 { return Err("Extension fuera de rango".into()); }
         let n = extent as i32;
         let side = (n as usize).checked_mul(2).and_then(|v| v.checked_add(1)).ok_or("Dimension fuera de rango")?;
@@ -98,8 +109,12 @@ impl Kernel {
         taps.try_reserve_exact(count).map_err(|_| "Memoria insuficiente")?;
         for dy in -n..=n {
             for dx in -n..=n {
-                let a = (f64::from(dx).abs() - 0.5).max(0.0);
-                let b = (f64::from(dy).abs() - 0.5).max(0.0);
+                let gap = |d: i32, axis: usize| {
+                    let d = f64::from(d);
+                    (d - 0.5 - hi[axis]).max(lo[axis] - d - 0.5).max(0.0)
+                };
+                let a = gap(dx, 0);
+                let b = gap(dy, 1);
                 let distance = a.hypot(b);
                 if distance > ratio + tol { continue; }
                 // The lower profile is nondecreasing in radial distance.
@@ -160,6 +175,14 @@ mod tests {
         let k=Kernel::build(CutterGeometry::ConicalBall{diameter_model:0.1,tip_sphere_radius_model:r,included_angle_deg:90.0},0.025,4096).unwrap();
         assert!((at(&k,1,0).unwrap()-sphere_height(r,0.0125)).abs()<1e-12);
         assert!((at(&k,2,0).unwrap()-(h+0.0375-t)).abs()<1e-12);
+    }
+    #[test] fn phase_interval_contains_endpoint_kernels() {
+        let k=Kernel::build_phase(ball(0.1),0.025,4096,[-0.5,0.0],[-0.25,0.25]).unwrap();
+        for x in [-0.5,-0.375,-0.25] { for y in [0.0,0.125,0.25] {
+            let exact=Kernel::build_phase(ball(0.1),0.025,4096,[x,y],[x,y]).unwrap();
+            for t in exact.taps { assert!(at(&k,t.dx,t.dy).unwrap() <= t.z+1e-14); }
+        }}
+        assert!(Kernel::build_phase(ball(0.1),0.025,4096,[0.1,0.0],[-0.1,0.0]).is_err());
     }
     #[test] fn invalid_cones() {
         for angle in [0.0,180.0,f64::NAN,-1.0] {
