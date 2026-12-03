@@ -49,12 +49,21 @@ impl Grid {
         if bank.kernels.first().is_none_or(|k|k.step!=self.step) {return Err("Paso de herramienta distinto de la rejilla".into());}
         Ok(contact(self,bank,axis_position(x,self.origin[0],self.step)?,axis_position(y,self.origin[1],self.step)?))
     }
-    fn new(lo:[f64;2],hi:[f64;2],step:f64,budget:usize)->Result<Self,String>{
+    fn layout(lo:[f64;2],hi:[f64;2],step:f64)->Result<(usize,usize,usize),String>{
         if !step.is_finite()||step<=0.||lo.iter().chain(hi.iter()).any(|x|!x.is_finite()){return Err("Paso o limites invalidos".into());}
         let dim=|i:usize|->Result<usize,String>{let n=((hi[i]-lo[i])/step).ceil().max(1.); if hi[i]<lo[i]||!n.is_finite()||n>u32::MAX as f64{return Err("Dimension invalida".into());} Ok(n as usize)};
         let nx=dim(0)?;let ny=dim(1)?;
-        let count=nx.checked_mul(ny).ok_or("Rejilla demasiado grande")?;
-        if count.checked_mul(4).ok_or("Memoria fuera de rango")?>budget{return Err(format!("Rejilla requiere {} MiB; presupuesto {} MiB",count as f64*4./1048576.,budget/1048576));}
+        let bytes=nx.checked_mul(ny).and_then(|n| n.checked_mul(std::mem::size_of::<f32>())).ok_or("Memoria de rejilla fuera de rango")?;
+        if bytes>isize::MAX as usize{return Err("Rejilla fuera del rango de asignacion".into());}
+        Ok((nx,ny,bytes))
+    }
+    pub fn required_bytes(lo:[f64;2],hi:[f64;2],step:f64)->Result<usize,String>{
+        Self::layout(lo,hi,step).map(|(_,_,bytes)|bytes)
+    }
+    fn new(lo:[f64;2],hi:[f64;2],step:f64,budget:usize)->Result<Self,String>{
+        let (nx,ny,bytes)=Self::layout(lo,hi,step)?;
+        if bytes>budget{return Err(format!("Rejilla requiere {:.2} GiB; presupuesto {:.2} GiB",bytes as f64/1073741824.,budget as f64/1073741824.));}
+        let count=nx*ny;
         let mut z=Vec::new();z.try_reserve_exact(count).map_err(|_|"Memoria insuficiente")?;z.resize(count,f32::NEG_INFINITY);
         Ok(Self{origin:lo,step,nx,ny,z})
     }
@@ -84,12 +93,27 @@ impl Grid {
 // The axis remains at the requested XY. Only the tool's lower envelope
 // is bounded over a narrow phase interval, never by snapping the toolpath.
 pub const PHASES: usize = 16;
-const KERNEL_BUDGET: usize = 64 * 1024 * 1024;
+// Cada fase conserva su propia tabla de contactos.
 pub struct PhaseBank { kernels: Vec<Kernel>, cutter: CutterGeometry }
 impl PhaseBank {
+    /// Cota superior del almacenamiento reservado: maximo cuadrado de cada fase.
+    pub fn estimated_bytes(diameter:f64,step:f64)->Result<usize,String>{
+        let ratio=diameter*0.5/step;
+        if !diameter.is_finite()||diameter<=0.||!step.is_finite()||step<=0.||!ratio.is_finite(){return Err("Diametro o paso invalido".into());}
+        let extent=(ratio+1.0+32.0*f64::EPSILON*ratio.max(1.0)).floor();
+        if extent>=i32::MAX as f64{return Err("Extension de herramienta fuera de rango".into());}
+        let side=(extent as usize).checked_mul(2).and_then(|n|n.checked_add(1)).ok_or("Dimension de herramienta fuera de rango")?;
+        let bytes=side.checked_mul(side).and_then(|n|n.checked_mul(std::mem::size_of::<zgrid_tool::Tap>())).and_then(|n|n.checked_add(std::mem::size_of::<Kernel>())).and_then(|n|n.checked_mul(PHASES*PHASES)).ok_or("Memoria de herramienta fuera de rango")?;
+        if bytes>isize::MAX as usize{return Err("Matrices de herramienta fuera del rango de asignacion".into());}
+        Ok(bytes)
+    }
     pub fn new(cutter: CutterGeometry, step: f64) -> Result<Self,String> {
-        let mut kernels=Vec::with_capacity(PHASES*PHASES);
-        let mut remaining=KERNEL_BUDGET;
+        Self::with_budget(cutter,step,isize::MAX as usize)
+    }
+    pub fn with_budget(cutter: CutterGeometry, step: f64, budget:usize) -> Result<Self,String> {
+        let mut kernels=Vec::new();
+        kernels.try_reserve_exact(PHASES*PHASES).map_err(|_|"Memoria insuficiente para las fases")?;
+        let mut remaining=budget.checked_sub(kernels.capacity()*std::mem::size_of::<Kernel>()).ok_or("Presupuesto de fases excedido")?;
         for y in 0..PHASES { for x in 0..PHASES {
             let lo=[x as f64/PHASES as f64-0.5,y as f64/PHASES as f64-0.5];
             let hi=[(x+1) as f64/PHASES as f64-0.5,(y+1) as f64/PHASES as f64-0.5];
@@ -103,7 +127,7 @@ impl PhaseBank {
         Ok(Self{kernels,cutter})
     }
     pub fn tap_count(&self,x:Axis,y:Axis)->usize {self.kernels[y.phase*PHASES+x.phase].taps.len()}
-    pub fn bytes(&self)->usize { self.kernels.iter().map(|k|k.taps.capacity()*std::mem::size_of::<zgrid_tool::Tap>()).sum() }
+    pub fn bytes(&self)->usize { self.kernels.capacity()*std::mem::size_of::<Kernel>()+self.kernels.iter().map(|k|k.taps.capacity()*std::mem::size_of::<zgrid_tool::Tap>()).sum::<usize>() }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Axis { cell:i64, phase:usize }
@@ -240,6 +264,17 @@ fn p(x:f64,y:f64,z:f64)->P{P{x,y,z}}
     assert!(lower_bound_ball(&g,&bank,a,a).is_none());
 }
 #[test]fn budget(){assert!(Grid::new([0.,0.],[100.,100.],0.01,1024).is_err());}
+ #[test]fn estimate_large_grid_without_allocation(){
+     assert_eq!(Grid::required_bytes([0.,0.],[255.16,200.],0.001).unwrap(),204128000000usize);
+     assert!(Grid::required_bytes([0.,0.],[1e20,1.],0.001).is_err());
+ }
+ #[test]fn phase_budget_and_estimate(){
+     let cutter=CutterGeometry::BallNose{diameter_model:0.1};
+     let estimate=PhaseBank::estimated_bytes(0.1,0.025).unwrap();
+     let bank=PhaseBank::with_budget(cutter,0.025,estimate).unwrap();
+     assert!(bank.bytes()<=estimate);
+     assert!(PhaseBank::with_budget(cutter,0.025,1).is_err());
+ }
 
 #[test]
 fn transformed_source_and_cancel(){

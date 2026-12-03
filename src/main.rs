@@ -288,6 +288,7 @@ impl App {
             options: options::Options::load(&cc.egui_ctx),
         };
         app.test_parallel.set_geometry(app.options.geometry_step_mm(), &mut app.project, &app.tool_library);
+        app.test_parallel.set_memory(app.options.memory_settings());
         if let Some(path) = std::env::args_os().nth(1) {
             app.open(PathBuf::from(path), cc.egui_ctx.clone());
         }
@@ -1882,6 +1883,7 @@ impl eframe::App for App {
             && self.pending_cam_command.is_none()
             && !self.nc_playback_ui.simulation_open();
         self.options.show(ui.ctx(), geometry_editable);
+        self.test_parallel.set_memory(self.options.memory_settings());
         if self.test_parallel.set_geometry(self.options.geometry_step_mm(), &mut self.project, &self.tool_library) {
             self.nc_export_ui = nc_export_ui::NcExportUi::default();
             self.nc_batch_export.invalidate();

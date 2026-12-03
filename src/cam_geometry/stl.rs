@@ -1506,19 +1506,14 @@ pub struct BuildControl {
     pub cancel_file: Option<std::path::PathBuf>,
 }
 impl BuildControl {
-    fn check_g17(&self, cancel: Option<&AtomicBool>) -> Result<(), StlBvhError> {
-        g17_check_cancel(cancel)?;
-        if self.cancel_file.as_ref().is_some_and(|p| p.exists()) {
-            return Err(StlBvhError::InvalidStl(
-                "Construcción cancelada por fichero centinela",
-            ));
-        }
-        Ok(())
+    /// Misma estimacion que se verifica antes de reservar los vectores del indice.
+    pub fn estimated_index_bytes(count: usize) -> Result<usize, StlBvhError> {
+        Self::index_layout(count).map(|(_, bytes)| bytes)
     }
-    fn preflight(&self, count: usize, cancel: Option<&AtomicBool>) -> Result<usize, StlBvhError> {
-        self.check_g17(cancel)?;
-        if count == 0 || count > self.max_triangles {
-            return Err(StlBvhError::InvalidStl("Se supera el límite de triángulos"));
+
+    fn index_layout(count: usize) -> Result<(usize, usize), StlBvhError> {
+        if count == 0 || count > u32::MAX as usize {
+            return Err(StlBvhError::ArithmeticRange);
         }
         // Construcción por partición mediana, profundidad logarítmica.
         let leaves = count
@@ -1537,6 +1532,28 @@ impl BuildControl {
                     .and_then(|y| x.checked_add(y))
             })
             .ok_or(StlBvhError::ArithmeticRange)?;
+        // Los rangos y enlaces de los nodos son u32; NO_CHILD es un centinela.
+        if node_upper > NO_CHILD as usize || bytes > isize::MAX as usize {
+            return Err(StlBvhError::ArithmeticRange);
+        }
+        Ok((node_upper, bytes))
+    }
+
+    fn check_g17(&self, cancel: Option<&AtomicBool>) -> Result<(), StlBvhError> {
+        g17_check_cancel(cancel)?;
+        if self.cancel_file.as_ref().is_some_and(|p| p.exists()) {
+            return Err(StlBvhError::InvalidStl(
+                "Construcción cancelada por fichero centinela",
+            ));
+        }
+        Ok(())
+    }
+    fn preflight(&self, count: usize, cancel: Option<&AtomicBool>) -> Result<usize, StlBvhError> {
+        self.check_g17(cancel)?;
+        if count == 0 || count > self.max_triangles {
+            return Err(StlBvhError::InvalidStl("Se supera el límite de triángulos"));
+        }
+        let (node_upper, bytes) = Self::index_layout(count)?;
         if bytes > self.max_index_bytes {
             return Err(StlBvhError::InvalidStl(
                 "Se supera el presupuesto de memoria del índice",

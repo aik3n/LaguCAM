@@ -49,6 +49,104 @@ pub(crate) fn validate_geometry_step(step: Option<f64>) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MemoryMode {
+    #[default]
+    Automatic,
+    Manual,
+    Unlimited,
+}
+
+const GIB: f64 = 1073741824.0;
+
+/// Presupuesto estimado por calculo, no un limite de RSS del proceso.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct MemorySettings {
+    mode: MemoryMode,
+    manual_gib: f64,
+}
+
+impl Default for MemorySettings {
+    fn default() -> Self {
+        Self { mode: MemoryMode::Automatic, manual_gib: 8.0 }
+    }
+}
+
+impl MemorySettings {
+    fn validate(self) -> Result<(), String> {
+        let bytes = self.manual_gib * GIB;
+        if !self.manual_gib.is_finite() || self.manual_gib < 0.25
+            || !bytes.is_finite() || bytes >= isize::MAX as f64 {
+            return Err("Limite de memoria manual invalido".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn budget_bytes(self) -> Result<usize, String> {
+        self.validate()?;
+        match self.mode {
+            MemoryMode::Automatic => automatic_budget(available_memory_bytes()?),
+            MemoryMode::Manual => Ok((self.manual_gib * GIB) as usize),
+            // El limite representable de una asignacion Rust no es una cuota de RAM.
+            MemoryMode::Unlimited => Ok(isize::MAX as usize),
+        }
+    }
+}
+
+fn automatic_budget(available: u64) -> Result<usize, String> {
+    let bytes = available.saturating_sub(available.div_ceil(4));
+    let budget = bytes.min(isize::MAX as u64) as usize;
+    if budget == 0 { return Err("No hay memoria disponible para CAM".into()); }
+    Ok(budget)
+}
+
+#[cfg(windows)]
+fn available_memory_bytes() -> Result<u64, String> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatus {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus {
+        length: std::mem::size_of::<MemoryStatus>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: MEMORYSTATUSEX tiene el layout C esperado y dwLength inicializado.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return Err(format!("No se puede consultar la memoria disponible: {}", std::io::Error::last_os_error()));
+    }
+    Ok(status.avail_phys.min(status.avail_page_file).min(status.avail_virtual))
+}
+
+#[cfg(target_os = "linux")]
+fn available_memory_bytes() -> Result<u64, String> {
+    let info = fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
+    let kib = info.lines().find_map(|line| {
+        let rest = line.strip_prefix("MemAvailable:")?;
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    }).ok_or("MemAvailable no disponible; selecciona memoria manual")?;
+    kib.checked_mul(1024).ok_or_else(|| "Memoria fuera de rango".into())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn available_memory_bytes() -> Result<u64, String> {
+    Err("Consulta de memoria no disponible en esta plataforma; selecciona memoria manual".into())
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
@@ -56,6 +154,7 @@ struct Settings {
     theme: Theme,
     work_units: crate::work_units::WorkUnits,
     geometry: GeometrySettings,
+    memory: MemorySettings,
 }
 
 impl Default for Settings {
@@ -65,6 +164,7 @@ impl Default for Settings {
             theme: Theme::Dark,
             work_units: crate::work_units::WorkUnits::Mm,
             geometry: GeometrySettings::default(),
+            memory: MemorySettings::default(),
         }
     }
 }
@@ -86,7 +186,7 @@ impl Options {
         if let Some(path) = &path {
             match fs::read(path) {
                 Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-                    Ok(saved) if saved.version == 1 => match saved.geometry.validate() {
+                    Ok(saved) if saved.version == 1 => match saved.geometry.validate().and_then(|_| saved.memory.validate()) {
                         Ok(()) => settings = saved,
                         Err(e) => error = Some(e),
                     },
@@ -118,6 +218,10 @@ impl Options {
 
     pub fn geometry_step_mm(&self) -> Option<f64> {
         self.settings.geometry.effective_step()
+    }
+
+    pub(crate) fn memory_settings(&self) -> MemorySettings {
+        self.settings.memory
     }
 
     pub fn show(&mut self, ctx: &egui::Context, geometry_editable: bool) {
@@ -188,6 +292,40 @@ impl Options {
                     }
                 }
                 ui.separator();
+                ui.heading("Memoria CAM");
+                let mut memory = self.settings.memory;
+                ui.add_enabled_ui(geometry_editable, |ui| {
+                    ui.radio_value(&mut memory.mode, MemoryMode::Automatic, "Automática");
+                    ui.radio_value(&mut memory.mode, MemoryMode::Manual, "Límite manual");
+                    ui.radio_value(&mut memory.mode, MemoryMode::Unlimited, "Sin límite interno");
+                    match memory.mode {
+                        MemoryMode::Automatic => {
+                            ui.small("75 % de la memoria disponible al comenzar cada cálculo.");
+                            match memory.budget_bytes() {
+                                Ok(bytes) => { ui.small(format!("Presupuesto actual estimado: {:.2} GiB", bytes as f64 / GIB)); }
+                                Err(error) => { ui.colored_label(egui::Color32::YELLOW, error); }
+                            }
+                        }
+                        MemoryMode::Manual => {
+                            ui.horizontal(|ui| {
+                                ui.label("Memoria máxima por cálculo:");
+                                ui.add(egui::DragValue::new(&mut memory.manual_gib)
+                                    .speed(0.25).range(0.25..=(isize::MAX as f64 / GIB - 0.25)).max_decimals(2));
+                                ui.label("GiB");
+                            });
+                        }
+                        MemoryMode::Unlimited => {
+                            ui.small("Puede agotar la RAM y provocar paginación o cierre del proceso.");
+                        }
+                    }
+                });
+                if memory != self.settings.memory {
+                    match memory.validate() {
+                        Ok(()) => { self.settings.memory = memory; self.save(); }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                ui.separator();
                 ui.label("Configuración portable");
                 ui.monospace("config/settings.json");
                 ui.small("Las preferencias se guardan junto al ejecutable, no en AppData.");
@@ -252,6 +390,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_modes_and_settings_roundtrip() {
+        assert_eq!(automatic_budget(1000).unwrap(), 750);
+        assert!(automatic_budget(0).is_err());
+        let mut settings = Settings::default();
+        assert_eq!(settings.memory.mode, MemoryMode::Automatic);
+        settings.memory.mode = MemoryMode::Manual;
+        settings.memory.manual_gib = 12.5;
+        assert_eq!(settings.memory.budget_bytes().unwrap(), (12.5 * GIB) as usize);
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(restored.memory, settings.memory);
+        settings.memory.mode = MemoryMode::Unlimited;
+        assert_eq!(settings.memory.budget_bytes().unwrap(), isize::MAX as usize);
+        settings.memory.manual_gib = f64::NAN;
+        assert!(settings.memory.budget_bytes().is_err());
+    }
+
+    #[test]
     fn geometry_preferences_roundtrip_and_validate() {
         let mut settings = Settings::default();
         assert_eq!(settings.geometry.effective_step(), None);
@@ -282,6 +437,7 @@ mod tests {
                 theme,
                 work_units: crate::work_units::WorkUnits::Mm,
                 geometry: GeometrySettings::default(),
+                memory: MemorySettings::default(),
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();
@@ -331,6 +487,7 @@ mod tests {
                 theme,
                 work_units: crate::work_units::WorkUnits::Mm,
                 geometry: GeometrySettings::default(),
+                memory: MemorySettings::default(),
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();

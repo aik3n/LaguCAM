@@ -20,8 +20,8 @@ use cam_libre_visor::cam_contract::{CamOperationView, CuttingConditions};
 use cam_libre_visor::cam_geometry::{
     contact_solver::{ContactQuery, ContactSolver, CutterGeometry},
     service::ContactEngineLimits,
-    stl::GeometryAffine,
-    zgrid::{GridSource, PhaseBank},
+    stl::{BuildControl, GeometryAffine},
+    zgrid::{Grid, GridSource, PhaseBank},
 };
 use cam_libre_visor::toolpath::{ContactRasterBuilder, RasterPattern, Toolpath};
 use cam_libre_visor::toolpath_links::{PlannedMoveKind, PlannedToolpath};
@@ -41,17 +41,15 @@ use std::{
     time::Duration,
 };
 
-// Presupuesto estimado POR operacion; no es una garantia de RSS ni de RAM libre.
-// Incluye margen para segmentos dispersos, puntos, movimientos y crecimiento de Vec.
-// El BVH se libera antes de reservar los movimientos planificados.
-const CAM_PATH_BUDGET_BYTES: usize = 4 * 1024 * 1024 * 1024;
+// Estimacion conservadora por consulta: segmentos, puntos, movimientos y Vec.
+// No es un limite de RSS; el presupuesto efectivo se obtiene de las preferencias.
 const CAM_ESTIMATED_BYTES_PER_QUERY: usize = 384;
-const MAX_POINTS: usize = CAM_PATH_BUDGET_BYTES / CAM_ESTIMATED_BYTES_PER_QUERY;
+const MIB: usize = 1024 * 1024;
+const GIB: f64 = 1073741824.0;
 // Solo visualizacion: nunca modifica los contactos ni los movimientos NC.
 const CAM_PREVIEW_MOVE_BUDGET: usize = 50_000;
-const MAX_TRIANGLES: usize = 21_000_000;
-const ENGINE_BYTES: usize = 850 * 1024 * 1024;
-const CACHE_BYTES: usize = 32 * 1024 * 1024;
+// Cache acotada para el BVH: politica de localidad, no limite de RAM del motor.
+const CACHE_BYTES: usize = 32 * MIB;
 
 type Parameters = ParallelTestParameters;
 
@@ -59,6 +57,8 @@ type Parameters = ParallelTestParameters;
 struct SamplingPlan {
     params: Parameters,
     geometry_step_mm: Option<f64>,
+    memory_budget: usize,
+    model_bounds: Bounds,
     bounds: Bounds,
     lines: usize,
     samples: usize,
@@ -70,8 +70,8 @@ fn count_positions(span: f64, step: f64) -> Result<usize, String> {
         return Err("La extension y los pasos deben ser positivos y finitos".into());
     }
     let segments = (span / step).ceil().max(1.0);
-    if !segments.is_finite() || segments > MAX_POINTS as f64 {
-        return Err("Una pasada supera el presupuesto de memoria CAM".into());
+    if !segments.is_finite() || segments >= (isize::MAX as usize / CAM_ESTIMATED_BYTES_PER_QUERY) as f64 {
+        return Err("Una pasada supera el rango aritmetico del muestreo CAM".into());
     }
     Ok(segments as usize + 1)
 }
@@ -90,6 +90,7 @@ impl SamplingPlan {
             return Err("Geometria o diametro invalidos".into());
         }
         params.validate()?;
+        let model_bounds = bounds;
         let mut bounds = bounds;
         if let Some(area) = params.area_xy {
             if area.x_min < bounds.min[0]
@@ -114,12 +115,8 @@ impl SamplingPlan {
             .ok_or("Numero de consultas fuera del rango aritmetico")?;
         let estimated_bytes = total.checked_mul(CAM_ESTIMATED_BYTES_PER_QUERY)
             .ok_or("Presupuesto CAM fuera del rango aritmetico")?;
-        if estimated_bytes > CAM_PATH_BUDGET_BYTES {
-            return Err(format!(
-                "Memoria CAM estimada: {:.2} GiB para {total} consultas; presupuesto por operacion: {:.2} GiB",
-                estimated_bytes as f64 / 1073741824.0,
-                CAM_PATH_BUDGET_BYTES as f64 / 1073741824.0,
-            ));
+        if estimated_bytes > isize::MAX as usize {
+            return Err("Trayectoria fuera del rango de asignacion".into());
         }
         let radius = params.diameter / 2.0;
         if !radius.is_finite() || radius <= 0.0 || !radius.powi(2).is_finite() {
@@ -128,6 +125,8 @@ impl SamplingPlan {
         Ok(Self {
             params,
             geometry_step_mm: None,
+            memory_budget: isize::MAX as usize,
+            model_bounds,
             reference_z: bounds.max[2],
             bounds,
             lines,
@@ -143,6 +142,42 @@ impl SamplingPlan {
         }
         self.geometry_step_mm = step;
         Ok(self)
+    }
+
+    fn path_bytes(&self) -> usize {
+        // Comprobado en new().
+        self.total() * CAM_ESTIMATED_BYTES_PER_QUERY
+    }
+
+    fn engine_estimated_bytes(&self, triangles:u32) -> Result<usize,String> {
+        if let Some(step) = self.geometry_step_mm {
+            let b=self.model_bounds;
+            let grid=Grid::required_bytes([b.min[0],b.min[1]],[b.max[0],b.max[1]],step)?;
+            let phases=PhaseBank::estimated_bytes(self.params.diameter,step)?;
+            grid.checked_add(phases).and_then(|n|n.checked_add(2*MIB)).ok_or_else(||"Estimacion Z-grid fuera de rango".into())
+        } else {
+            let index=BuildControl::estimated_index_bytes(triangles as usize).map_err(|e|format!("Estimacion BVH: {e:?}"))?;
+            // Payload de cache y margen para tablas/temporales del motor.
+            index.checked_add(CACHE_BYTES+4*MIB).ok_or_else(||"Estimacion BVH fuera de rango".into())
+        }
+    }
+
+    fn estimated_bytes(&self,triangles:u32)->Result<usize,String>{
+        self.path_bytes().checked_add(self.engine_estimated_bytes(triangles)?).ok_or_else(||"Estimacion CAM fuera de rango".into())
+    }
+
+    fn with_memory_budget(mut self,budget:usize,triangles:u32)->Result<Self,String>{
+        let required=self.estimated_bytes(triangles)?;
+        if required>budget || required>isize::MAX as usize {
+            return Err(format!("Memoria CAM estimada: {:.2} GiB (geometria {:.2}, trayectoria {:.2}); presupuesto {:.2} GiB. Revisa la resolucion o la memoria CAM.",
+                required as f64/GIB,self.engine_estimated_bytes(triangles)? as f64/GIB,self.path_bytes() as f64/GIB,budget as f64/GIB));
+        }
+        self.memory_budget=budget;
+        Ok(self)
+    }
+
+    fn engine_budget(&self)->Result<usize,String>{
+        self.memory_budget.checked_sub(self.path_bytes()).ok_or_else(||"Presupuesto de memoria CAM insuficiente".into())
     }
 
     /// Cota maxima del STL y del bruto. Fallar ante bruto invalido, no ignorarlo.
@@ -349,8 +384,8 @@ fn compute_with_workers(
     if cancelled.load(Ordering::Relaxed) {
         return Err("Calculo cancelado".into());
     }
-    if expected_triangles == 0 || expected_triangles as usize > MAX_TRIANGLES {
-        return Err("El STL supera el limite de triangulos de la prueba".into());
+    if expected_triangles == 0 {
+        return Err("El STL no contiene triangulos".into());
     }
     let size = fs::metadata(path)
         .map_err(|e| format!("No se puede abrir el STL: {e}"))?
@@ -362,9 +397,10 @@ fn compute_with_workers(
         return compute_zgrid(path, expected_size, expected_triangles, plan, cutter, affine,
             cancelled, progress, step, total_start);
     }
+    let engine_budget = plan.engine_budget()?;
     let limits = ContactEngineLimits {
-        max_triangles: MAX_TRIANGLES,
-        max_accounted_bytes: ENGINE_BYTES,
+        max_triangles: u32::MAX as usize,
+        max_accounted_bytes: engine_budget,
         cache_bytes: CACHE_BYTES,
     };
     let prepare_start = std::time::Instant::now();
@@ -379,7 +415,7 @@ fn compute_with_workers(
     // Engine budget: retain the single index, divide the existing cache and
     // reserve up to 2 MiB of non-payload workspace per additional worker.
     let index_bytes = report.memory.index_capacity_bytes;
-    let remaining = ENGINE_BYTES.saturating_sub(index_bytes);
+    let remaining = engine_budget.saturating_sub(index_bytes);
     let memory_workers = remaining.saturating_sub(CACHE_BYTES) / (2 * 1024 * 1024);
     let row_bytes = plan.samples.saturating_mul(std::mem::size_of::<Option<[f64; 3]>>());
     // At most 16 MiB of queued row payload (or one row if it alone exceeds it).
@@ -391,10 +427,10 @@ fn compute_with_workers(
     let (mut engines, worker_memory) = engine.split_workers(workers, limits)
         .map_err(|e| format!("Error preparando trabajadores CAM: {e}"))?;
     eprintln!("[CAM BVH] workers={} rows_per_worker={} index_bytes={} cache_requested_per_worker={} engine_budget={}",
-        workers, group_rows, index_bytes, CACHE_BYTES / workers, ENGINE_BYTES);
+        workers, group_rows, index_bytes, CACHE_BYTES / workers, engine_budget);
     let prepare_secs = prepare_start.elapsed().as_secs_f64();
     let contacts_start = std::time::Instant::now();
-    let mut builder = ContactRasterBuilder::new(plan.lines, plan.samples, MAX_POINTS, plan.params.pass_pattern)
+    let mut builder = ContactRasterBuilder::new(plan.lines, plan.samples, plan.total(), plan.params.pass_pattern)
         .map_err(|error| format!("Error preparando trayectoria CAM: {error}"))?;
     let mut assembly_time = Duration::ZERO;
     let mut contacts = 0;
@@ -619,9 +655,14 @@ fn compute_zgrid(
     }
     if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
     let prepare_start = std::time::Instant::now();
-    let bank = PhaseBank::new(cutter, step)?;
-    // Account for tool matrix and source buffers in the same 850 MiB engine budget.
-    let grid_budget = ENGINE_BYTES.checked_sub(bank.bytes()).and_then(|b| b.checked_sub(2 * 1024 * 1024))
+    let engine_budget = plan.engine_budget()?;
+    let b=plan.model_bounds;
+    let grid_estimate=Grid::required_bytes([b.min[0],b.min[1]],[b.max[0],b.max[1]],step)?;
+    let bank_budget=engine_budget.checked_sub(grid_estimate).and_then(|b|b.checked_sub(2*MIB))
+        .ok_or("Presupuesto Z-grid insuficiente para la rejilla")?;
+    let bank = PhaseBank::with_budget(cutter, step, bank_budget)?;
+    // Un mismo presupuesto para matrices, rejilla y buffers de origen.
+    let grid_budget = engine_budget.checked_sub(bank.bytes()).and_then(|b| b.checked_sub(2*MIB))
         .ok_or("Presupuesto Z-grid excedido")?;
     let source = GridSource::open(path, step, grid_budget, affine, cancelled)?;
     if source.source_len() != expected_size || source.triangles() != expected_triangles as usize {
@@ -631,7 +672,7 @@ fn compute_zgrid(
     eprintln!("[CAM ZGRID] step_mm={step} workers=1 grid_bytes={} phase_bytes={} dimensions={:?}", grid.bytes(), bank.bytes(), grid.dimensions());
     let prepare_secs = prepare_start.elapsed().as_secs_f64();
     let contacts_start = std::time::Instant::now();
-    let mut builder = ContactRasterBuilder::new(plan.lines, plan.samples, MAX_POINTS, plan.params.pass_pattern)
+    let mut builder = ContactRasterBuilder::new(plan.lines, plan.samples, plan.total(), plan.params.pass_pattern)
         .map_err(|e| format!("Error preparando trayectoria CAM: {e}"))?;
     let mut assembly_time = Duration::ZERO;
     let mut contacts = 0usize;
@@ -741,6 +782,7 @@ impl OperationEditorDraft {
 #[derive(Default)]
 pub struct TestParallelPanel {
     geometry_step_mm: Option<f64>,
+    memory: crate::options::MemorySettings,
     editing: Option<usize>,
     editor_draft: Option<OperationEditorDraft>,
     editor_tab: OperationEditorTab,
@@ -754,6 +796,11 @@ pub struct TestParallelPanel {
 }
 
 impl TestParallelPanel {
+    /// Las preferencias de memoria no modifican la geometria de un resultado.
+    pub(crate) fn set_memory(&mut self, memory: crate::options::MemorySettings) {
+        self.memory = memory;
+    }
+
     /// Actualiza las preferencias efectivas y descarta resultados de otra geometria.
     pub fn set_geometry(&mut self, step: Option<f64>, project: &mut Project, library: &ToolLibrary) -> bool {
         if self.geometry_step_mm == step { return false; }
@@ -883,7 +930,10 @@ impl TestParallelPanel {
         let mut effective = params;
         effective.diameter = tool.diameter_model();
         let plan =
-            SamplingPlan::new(model.bounds, effective)?.with_geometry(self.geometry_step_mm)?.with_stock(project.stock.as_ref())?;
+            SamplingPlan::new(model.bounds, effective)?.with_geometry(self.geometry_step_mm)?.with_stock(project.stock.as_ref())?
+                .with_memory_budget(self.memory.budget_bytes()?, model.triangles)?;
+        eprintln!("[CAM MEMORY] estimated_bytes={} engine_estimated_bytes={} path_estimated_bytes={} budget_bytes={}",
+            plan.estimated_bytes(model.triangles)?, plan.engine_estimated_bytes(model.triangles)?, plan.path_bytes(), plan.memory_budget);
         let job = Job::start(
             path.to_path_buf(),
             model.size_bytes,
@@ -1400,6 +1450,7 @@ impl TestParallelPanel {
                             SamplingPlan::new(bounds, effective)
                                 .and_then(|plan| plan.with_geometry(self.geometry_step_mm))
                                 .and_then(|plan| plan.with_stock(project.stock.as_ref()))
+                                .and_then(|plan| plan.with_memory_budget(self.memory.budget_bytes()?, project.model.as_ref().ok_or("Falta STL")?.triangles))
                         }))
                 } else {
                     None
@@ -1408,6 +1459,11 @@ impl TestParallelPanel {
                     match &plan {
                         Some(Ok(p)) => {
                             ui.small(format!("{} pasadas x {} puntos = {} consultas", p.lines, p.samples, p.total()));
+                            if let Some(model)=&project.model {
+                                if let Ok(bytes)=p.estimated_bytes(model.triangles) {
+                                    ui.small(format!("Memoria estimada: {:.2} GiB",bytes as f64/GIB));
+                                }
+                            }
                         }
                         Some(Err(error)) => {
                             ui.colored_label(egui::Color32::YELLOW, error.as_str());
@@ -1872,8 +1928,24 @@ mod tests {
                 ..Default::default()
             },
         )
+        .and_then(|plan| plan.with_memory_budget(4*1024*MIB,1))
         .unwrap_err();
         assert!(error.contains("presupuesto"));
+    }
+
+    #[test]
+    fn memory_budget_scales_without_fixed_path_or_grid_quota() {
+        let plan=SamplingPlan::new(Bounds{min:[0.,0.,0.],max:[255.16,200.,10.]},
+            Parameters{diameter:0.1,stepover:0.1,longitudinal:0.1,..Default::default()})
+            .unwrap().with_geometry(Some(0.005)).unwrap();
+        let required=plan.estimated_bytes(20_434_208).unwrap();
+        assert!(required>4*1024*MIB);
+        assert!(plan.clone().with_memory_budget(4*1024*MIB,20_434_208).is_err());
+        assert!(plan.with_memory_budget(16*1024*MIB,20_434_208).is_ok());
+        let path=SamplingPlan::new(Bounds{min:[0.,0.,0.],max:[400.,400.,10.]},
+            Parameters{stepover:0.1,longitudinal:0.1,..Default::default()}).unwrap();
+        assert!(path.path_bytes()>4*1024*MIB);
+        assert!(path.with_memory_budget(16*1024*MIB,1).is_ok());
     }
 
     #[test]
@@ -1931,7 +2003,7 @@ mod tests {
             longitudinal: 0.0000001,
             ..Default::default()
         };
-        assert!(SamplingPlan::new(bounds(), params).is_err());
+        assert!(SamplingPlan::new(bounds(), params).and_then(|plan|plan.with_memory_budget(4*1024*MIB,1)).is_err());
         params.longitudinal = 2.0;
         params.stepover = f64::NAN;
         assert!(SamplingPlan::new(bounds(), params).is_err());
