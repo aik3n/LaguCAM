@@ -1,7 +1,10 @@
 //! Z01 raster and Z03 experimental contact benchmark; no NC.
+#[allow(dead_code)] // Z02 diagnostic uses the cell-centred kernel API.
 #[path = "../cam_geometry/zgrid_tool.rs"]
 mod zgrid_tool;
-use cam_libre_visor::cam_geometry::contact_solver::CutterGeometry;
+use cam_libre_visor::cam_geometry::contact_solver::{CutterGeometry, ContactQuery, ContactSolver};
+use cam_libre_visor::cam_geometry::service::ContactEngineLimits;
+use std::sync::atomic::AtomicBool;
 use zgrid_tool::Kernel;
 use std::{fs::OpenOptions, io::{BufReader, Read, Seek, SeekFrom}, path::Path, time::Instant};
 #[derive(Clone, Copy, Debug)]
@@ -105,13 +108,16 @@ fn contact(grid:&Grid, bank:&PhaseBank, x:Axis,y:Axis)->Option<f64>{
     }
     best.is_finite().then_some(best)
 }
+fn sample_coordinate(lo:f64,hi:f64,step:f64,i:usize,n:usize)->f64 {
+    if i+1==n {hi} else {lo+(i as f64*step).min(hi-lo)}
+}
 fn samples(lo:f64,hi:f64,step:f64,grid_step:f64)->Result<Vec<Axis>,String>{
     if !step.is_finite() || step<=0.0 || hi<=lo {return Err("Paso o extension de mecanizado invalido".into());}
     let n=((hi-lo)/step).ceil().max(1.0);
     if !n.is_finite() || n>10_000_000.0 {return Err("Demasiadas posiciones".into());}
     let n=n as usize+1;
     let mut out=Vec::new();out.try_reserve_exact(n).map_err(|_|"Memoria insuficiente")?;
-    for i in 0..n {let v=if i+1==n{hi}else{lo+(i as f64*step).min(hi-lo)};out.push(axis_position(v,lo,grid_step)?);}
+    for i in 0..n {let v=sample_coordinate(lo,hi,step,i,n);out.push(axis_position(v,lo,grid_step)?);}
     Ok(out)
 }
 fn benchmark(grid:&Grid,hi:[f64;2],longitudinal:f64,stepover:f64,diameter:f64,start:Instant)->Result<(),String>{
@@ -136,10 +142,86 @@ fn benchmark(grid:&Grid,hi:[f64;2],longitudinal:f64,stepover:f64,diameter:f64,st
     Ok(())
 }
 
+
+// Z04 compares the same XY points, with zero allowance, against the existing BVH.
+// This diagnostic never creates a toolpath or NC.
+const Z04_TOL: [f64;4]=[0.01,0.025,0.05,0.1];
+const Z04_EPS: f64=1e-6;
+#[derive(Default)]
+struct Difference {
+    both:u64, neither:u64, missing_grid:u64, extra_grid:u64,
+    negative:u64, below_eps:u64, within:[u64;4],
+    sum:f64, abs_sum:f64, squares:f64,
+    min:Option<(f64,f64,f64,f64,f64)>, max:Option<(f64,f64,f64,f64,f64)>,
+    first_missing:Option<(f64,f64,f64)>, first_extra:Option<(f64,f64,f64)>,
+}
+impl Difference {
+    fn add(&mut self,x:f64,y:f64,grid:Option<f64>,reference:Option<f64>)->Result<(),String>{
+        if grid.is_some_and(|v|!v.is_finite()) || reference.is_some_and(|v|!v.is_finite()) {return Err("Contacto no finito".into());}
+        match (grid,reference) {
+            (None,None)=>self.neither+=1,
+            (None,Some(b))=>{self.missing_grid+=1;self.first_missing.get_or_insert((x,y,b));},
+            (Some(a),None)=>{self.extra_grid+=1;self.first_extra.get_or_insert((x,y,a));},
+            (Some(a),Some(b))=>{
+                let d=a-b;
+                if !d.is_finite() || !(d*d).is_finite(){return Err("Diferencia fuera de rango".into());}
+                self.both+=1;self.sum+=d;self.abs_sum+=d.abs();self.squares+=d*d;
+                self.negative+=u64::from(d<0.0);self.below_eps+=u64::from(d < -Z04_EPS);
+                for (i,t) in Z04_TOL.iter().enumerate(){self.within[i]+=u64::from(d.abs()<=*t);}
+                let entry=(d,x,y,a,b);
+                if self.min.is_none_or(|v|d<v.0){self.min=Some(entry);}
+                if self.max.is_none_or(|v|d>v.0){self.max=Some(entry);}
+            }
+        } Ok(())
+    }
+    fn report(&self){
+        eprintln!("[Z04 MATCH] both={} neither={} missing_grid={} extra_grid={} negative_raw={} negative_gt_1e-6={}",self.both,self.neither,self.missing_grid,self.extra_grid,self.negative,self.below_eps);
+        if self.both>0 {
+            let n=self.both as f64;
+            eprintln!("[Z04 ERROR] signed_mean={:.12} mae={:.12} rms={:.12} min={:.12} max={:.12}",self.sum/n,self.abs_sum/n,(self.squares/n).sqrt(),self.min.unwrap().0,self.max.unwrap().0);
+            for (i,t) in Z04_TOL.iter().enumerate(){eprintln!("[Z04 TOL] abs_le={t} count={} pct={:.6}",self.within[i],100.0*self.within[i] as f64/n);}
+            for (name,item) in [("min",self.min),("max",self.max)] {
+                if let Some((d,x,y,a,b))=item{eprintln!("[Z04 EXTREME] kind={name} x={x:.12} y={y:.12} grid={a:.12} bvh={b:.12} delta={d:.12}");}
+            }
+        }
+        if let Some((x,y,z))=self.first_missing{eprintln!("[Z04 MISSING] x={x:.12} y={y:.12} bvh={z:.12}");}
+        if let Some((x,y,z))=self.first_extra{eprintln!("[Z04 EXTRA] x={x:.12} y={y:.12} grid={z:.12}");}
+    }
+}
+fn compare(grid:&Grid,hi:[f64;2],longitudinal:f64,stepover:f64,diameter:f64,path:&Path,triangles:usize)->Result<(),String>{
+    let cutter=CutterGeometry::BallNose{diameter_model:diameter};
+    let bank=PhaseBank::new(cutter,grid.step)?;
+    let xs=samples(grid.origin[0],hi[0],longitudinal,grid.step)?;
+    let ys=samples(grid.origin[1],hi[1],stepover,grid.step)?;
+    let queries=xs.len().checked_mul(ys.len()).ok_or("Consultas fuera de rango")?;
+    if queries>12_000_000{return Err("Presupuesto de consultas excedido".into());}
+    let cancel=AtomicBool::new(false);
+    let limits=ContactEngineLimits{max_triangles:21_000_000,max_accounted_bytes:850*1024*1024,cache_bytes:32*1024*1024};
+    let prep=Instant::now();
+    let (mut solver,report)=ContactSolver::open_stl(path,limits,&cancel).map_err(|e|format!("BVH: {e:?}"))?;
+    if report.triangles!=triangles{return Err("Numero de triangulos BVH distinto".into());}
+    eprintln!("[Z04] grid_step={} queries={queries} allowance=0 workers=1 bvh_prepare_s={:.6} bvh_accounted_bytes={} grid_bytes={} phase_bytes={}",grid.step,prep.elapsed().as_secs_f64(),report.memory.accounted_bytes,grid.z.capacity()*4,bank.bytes());
+    let t=Instant::now();let mut stats=Difference::default();
+    for (j,&ay) in ys.iter().enumerate(){
+        let y=sample_coordinate(grid.origin[1],hi[1],stepover,j,ys.len());
+        for (i,&ax) in xs.iter().enumerate(){
+            let x=sample_coordinate(grid.origin[0],hi[0],longitudinal,i,xs.len());
+            let a=contact(grid,&bank,ax,ay);
+            let b=solver.solve(ContactQuery{x_model:x,y_model:y,cutter,allowance_model:0.0},&cancel).map_err(|e|format!("BVH ({x},{y}): {e:?}"))?.tip_z_model;
+            stats.add(x,y,a,b)?;
+        }
+        if (j+1)%500==0{eprintln!("[Z04 PROGRESS] rows={}/{}",j+1,ys.len());}
+    }
+    let elapsed=t.elapsed().as_secs_f64();
+    stats.report();
+    eprintln!("[Z04 PERF] compared={} comparison_s={elapsed:.6}",queries);
+    Ok(())
+}
+
 fn run()->Result<(),String>{
-    let args:Vec<_>=std::env::args_os().collect();if args.len()!=3 && args.len()!=6{return Err("Uso: z01_grid <STL binario> <paso XY> [<paso longitudinal> <paso lateral> <diametro esferica>]".into());}
+    let args:Vec<_>=std::env::args_os().collect();if args.len()!=3 && args.len()!=6 && !(args.len()==7 && args[6]=="--compare"){return Err("Uso: z01_grid <STL binario> <paso XY> [<paso longitudinal> <paso lateral> <diametro esferica> [--compare]]".into());}
     let step:f64=args[2].to_str().ok_or("Paso invalido")?.parse().map_err(|_|"Paso invalido")?;
-    let config=if args.len()==6 {
+    let config=if args.len()>=6 {
         let parse=|i:usize|->Result<f64,String>{let x:f64=args[i].to_str().ok_or("Parametro invalido")?.parse().map_err(|_|"Parametro invalido")?;if !x.is_finite()||x<=0.0{return Err("Parametro no positivo".into());}Ok(x)};
         Some((parse(3)?,parse(4)?,parse(5)?))
     }else{None};
@@ -158,7 +240,12 @@ fn run()->Result<(),String>{
     let raster=t.elapsed().as_secs_f64();let after=r.get_ref().metadata().map_err(|e|e.to_string())?;if after.len()!=meta.len()||after.modified().ok()!=meta.modified().ok(){return Err("STL cambiado".into());}
     let mut filled=0;let mut zmin=f32::INFINITY;let mut zmax=f32::NEG_INFINITY;for &z in &grid.z{if z.is_finite(){filled+=1;zmin=zmin.min(z);zmax=zmax.max(z);}}
     eprintln!("[Z01 PERF] filled={filled} empty={} cell_visits={visits} zmin={zmin} zmax={zmax} raster_s={raster:.6} total_s={:.6}",grid.z.len()-filled,start.elapsed().as_secs_f64());
-    if let Some((longitudinal,stepover,diameter))=config {benchmark(&grid,hi,longitudinal,stepover,diameter,start)?;}
+    if let Some((longitudinal,stepover,diameter))=config {
+        benchmark(&grid,hi,longitudinal,stepover,diameter,start)?;
+        if args.len()==7 {compare(&grid,hi,longitudinal,stepover,diameter,Path::new(&args[1]),count)?;}
+    }
+    let final_meta=r.get_ref().metadata().map_err(|e|e.to_string())?;
+    if final_meta.len()!=meta.len() || final_meta.modified().ok()!=meta.modified().ok(){return Err("STL cambiado durante comparacion".into());}
     Ok(())
 }
 fn main(){if let Err(e)=run(){eprintln!("[Z01 ERROR] {e}");std::process::exit(1);}}
@@ -187,5 +274,23 @@ fn p(x:f64,y:f64,z:f64)->P{P{x,y,z}}
     }
 }
 #[test]fn independent_sampling(){let a=samples(0.,255.16000366210938,0.1,0.025).unwrap();let b=samples(0.,200.,0.1,0.025).unwrap();assert_eq!((a.len(),b.len()),(2553,2001));}
+#[test]fn z04_statistics(){
+    let mut d=Difference::default();
+    d.add(1.,2.,Some(0.125),Some(0.)).unwrap();
+    d.add(3.,4.,Some(-0.02),Some(0.)).unwrap();
+    d.add(0.,0.,Some(0.),Some(0.)).unwrap();
+    d.add(0.,0.,None,Some(1.)).unwrap();
+    d.add(0.,0.,Some(1.),None).unwrap();
+    d.add(0.,0.,None,None).unwrap();
+    assert_eq!((d.both,d.neither,d.missing_grid,d.extra_grid,d.negative,d.below_eps),(3,1,1,1,1,1));
+    assert_eq!(d.within,[1,2,2,2]);
+    assert_eq!(d.min.unwrap().1,3.);assert_eq!(d.max.unwrap().1,1.);
+    assert!(d.add(0.,0.,Some(f64::NAN),None).is_err());
+}
+#[test]fn z04_coordinates_match_phases(){
+    let a=samples(0.,1.03,0.097,0.025).unwrap();
+    for (i,p) in a.iter().enumerate(){let x=sample_coordinate(0.,1.03,0.097,i,a.len());let q=axis_position(x,0.,0.025).unwrap();assert_eq!((p.cell,p.phase),(q.cell,q.phase));}
+    assert_eq!(sample_coordinate(0.,1.03,0.097,a.len()-1,a.len()),1.03);
+}
 #[test]fn budget(){assert!(Grid::new([0.,0.],[100.,100.],0.01,1024).is_err());}
 }
