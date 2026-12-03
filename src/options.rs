@@ -11,12 +11,51 @@ enum Theme {
     Light,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GeometryEngine {
+    #[default]
+    Bvh,
+    ZGrid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct GeometrySettings {
+    engine: GeometryEngine,
+    resolution_mm: f64,
+}
+
+impl Default for GeometrySettings {
+    fn default() -> Self {
+        Self { engine: GeometryEngine::Bvh, resolution_mm: 0.025 }
+    }
+}
+
+impl GeometrySettings {
+    fn effective_step(self) -> Option<f64> {
+        (self.engine == GeometryEngine::ZGrid).then_some(self.resolution_mm)
+    }
+
+    fn validate(self) -> Result<(), String> {
+        validate_geometry_step(Some(self.resolution_mm))
+    }
+}
+
+pub(crate) fn validate_geometry_step(step: Option<f64>) -> Result<(), String> {
+    if step.is_some_and(|s| !s.is_finite() || !(0.001..=1000.0).contains(&s)) {
+        return Err("Resolucion geometrica Z-grid invalida (0.001..1000 mm)".into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
     version: u32,
     theme: Theme,
     work_units: crate::work_units::WorkUnits,
+    geometry: GeometrySettings,
 }
 
 impl Default for Settings {
@@ -25,6 +64,7 @@ impl Default for Settings {
             version: 1,
             theme: Theme::Dark,
             work_units: crate::work_units::WorkUnits::Mm,
+            geometry: GeometrySettings::default(),
         }
     }
 }
@@ -46,7 +86,10 @@ impl Options {
         if let Some(path) = &path {
             match fs::read(path) {
                 Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-                    Ok(saved) if saved.version == 1 => settings = saved,
+                    Ok(saved) if saved.version == 1 => match saved.geometry.validate() {
+                        Ok(()) => settings = saved,
+                        Err(e) => error = Some(e),
+                    },
                     Ok(_) => error = Some("Versión desconocida de config/settings.json".into()),
                     Err(e) => error = Some(format!("config/settings.json no es válido: {e}")),
                 },
@@ -73,7 +116,11 @@ impl Options {
         self.error = result.err();
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) {
+    pub fn geometry_step_mm(&self) -> Option<f64> {
+        self.settings.geometry.effective_step()
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, geometry_editable: bool) {
         if !self.open {
             return;
         }
@@ -114,6 +161,32 @@ impl Options {
                     self.save();
                 }
                 ui.small("El visor 3D conserva su fondo azul.");
+                ui.separator();
+                ui.heading("Motor CAM");
+                let mut geometry = self.settings.geometry;
+                ui.add_enabled_ui(geometry_editable, |ui| {
+                    ui.radio_value(&mut geometry.engine, GeometryEngine::Bvh, "Geometría continua (BVH)");
+                    ui.radio_value(&mut geometry.engine, GeometryEngine::ZGrid, "Geometría discretizada (Z-grid)");
+                    if geometry.engine == GeometryEngine::ZGrid {
+                        ui.horizontal(|ui| {
+                            ui.label("Resolución geométrica XY:");
+                            ui.add(egui::DragValue::new(&mut geometry.resolution_mm)
+                                .speed(0.001).range(0.001..=1000.0).fixed_decimals(3));
+                            ui.label("mm");
+                        });
+                        ui.small("La resolución XY no equivale a una tolerancia Z. Actualmente: fresa esférica y sobreespesor cero.");
+                    }
+                });
+                if !geometry_editable {
+                    ui.small("Finaliza el cálculo o la importación antes de cambiar el motor.");
+                }
+                ui.small("Se aplica a todos los proyectos. Cambiar el motor o la resolución efectiva invalida las trayectorias calculadas.");
+                if geometry != self.settings.geometry {
+                    match geometry.validate() {
+                        Ok(()) => { self.settings.geometry = geometry; self.save(); }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
                 ui.separator();
                 ui.label("Configuración portable");
                 ui.monospace("config/settings.json");
@@ -179,6 +252,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn geometry_preferences_roundtrip_and_validate() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.geometry.effective_step(), None);
+        settings.geometry.engine = GeometryEngine::ZGrid;
+        settings.geometry.resolution_mm = 0.05;
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(restored.geometry, settings.geometry);
+        assert_eq!(restored.geometry.effective_step(), Some(0.05));
+        settings.geometry.engine = GeometryEngine::Bvh;
+        assert_eq!(settings.geometry.effective_step(), None);
+        assert_eq!(settings.geometry.resolution_mm, 0.05);
+        for step in [0.0, -0.1, f64::NAN, f64::INFINITY, 0.0001, 1001.0] {
+            settings.geometry.resolution_mm = step;
+            assert!(settings.geometry.validate().is_err());
+        }
+    }
+
+    #[test]
     fn default_theme_is_dark() {
         assert_eq!(Settings::default().theme, Theme::Dark);
     }
@@ -190,6 +281,7 @@ mod tests {
                 version: 1,
                 theme,
                 work_units: crate::work_units::WorkUnits::Mm,
+                geometry: GeometrySettings::default(),
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();
@@ -238,6 +330,7 @@ mod tests {
                 version: 1,
                 theme,
                 work_units: crate::work_units::WorkUnits::Mm,
+                geometry: GeometrySettings::default(),
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();

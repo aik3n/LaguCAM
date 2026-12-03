@@ -1,4 +1,4 @@
-//! Z02: lower-envelope tool kernel for a cell-based upper-envelope grid.
+//! Lower-envelope tool kernel for a cell-based upper-envelope grid.
 //! Cell-centred kernels and conservative subcell phase intervals.
 use super::contact_solver::CutterGeometry;
 

@@ -58,6 +58,7 @@ type Parameters = ParallelTestParameters;
 #[derive(Clone, Debug)]
 struct SamplingPlan {
     params: Parameters,
+    geometry_step_mm: Option<f64>,
     bounds: Bounds,
     lines: usize,
     samples: usize,
@@ -126,11 +127,22 @@ impl SamplingPlan {
         }
         Ok(Self {
             params,
+            geometry_step_mm: None,
             reference_z: bounds.max[2],
             bounds,
             lines,
             samples,
         })
+    }
+
+    /// Captura las preferencias efectivas sin acoplarlas a la estrategia.
+    fn with_geometry(mut self, step: Option<f64>) -> Result<Self, String> {
+        crate::options::validate_geometry_step(step)?;
+        if step.is_some() && self.params.allowance_mm != 0.0 {
+            return Err("Z-grid requiere sobreespesor cero".into());
+        }
+        self.geometry_step_mm = step;
+        Ok(self)
     }
 
     /// Cota maxima del STL y del bruto. Fallar ante bruto invalido, no ignorarlo.
@@ -190,7 +202,7 @@ impl SamplingPlan {
 struct Outcome {
     toolpath: Toolpath,
     linked: PlannedToolpath,
-    // G25.4b: informe de la MISMA secuencia calculada; no se persiste en .lagucam.
+    // Informe de la MISMA secuencia calculada; no se persiste en .lagucam.
     validation: ValidationReport,
     conditions: CuttingConditions,
     contacts: usize,
@@ -346,7 +358,7 @@ fn compute_with_workers(
     if size != expected_size {
         return Err("El STL ha cambiado de tamano desde que se abrio".into());
     }
-    if let Some(step) = plan.params.grid_step_mm {
+    if let Some(step) = plan.geometry_step_mm {
         return compute_zgrid(path, expected_size, expected_triangles, plan, cutter, affine,
             cancelled, progress, step, total_start);
     }
@@ -378,7 +390,7 @@ fn compute_with_workers(
     let group_rows = (buffered_rows / workers).clamp(1, 16);
     let (mut engines, worker_memory) = engine.split_workers(workers, limits)
         .map_err(|e| format!("Error preparando trabajadores CAM: {e}"))?;
-    eprintln!("[CAM P04] workers={} rows_per_worker={} index_bytes={} cache_requested_per_worker={} engine_budget={}",
+    eprintln!("[CAM BVH] workers={} rows_per_worker={} index_bytes={} cache_requested_per_worker={} engine_budget={}",
         workers, group_rows, index_bytes, CACHE_BYTES / workers, ENGINE_BYTES);
     let prepare_secs = prepare_start.elapsed().as_secs_f64();
     let contacts_start = std::time::Instant::now();
@@ -521,7 +533,7 @@ fn compute_with_workers(
         .map_err(|error| format!("Error construyendo trayectoria CAM: {error}"))?;
     // El ensamblado incremental conserva los huecos y el orden de las pasadas.
     debug_assert_eq!(contacts, toolpath.contact_points);
-    // G25.3: solo previsualizacion; ningun G0 real ni certificacion de colision.
+    // Solo previsualizacion; ningun G0 real ni certificacion de colision.
     let trajectory_secs = (assembly_time + trajectory_start.elapsed()).as_secs_f64();
     drop(engines);
     let (outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;
@@ -546,10 +558,16 @@ fn compute_with_workers(
     Ok(outcome)
 }
 
-fn ensure_geometry_supported(params: Parameters, tool: &ResolvedCutter) -> Result<(), String> {
+fn ensure_geometry_supported(params: Parameters, geometry_step_mm: Option<f64>, tool: &ResolvedCutter) -> Result<(), String> {
     params.validate()?;
-    if params.grid_step_mm.is_some() && !matches!(tool.cutter, CutterGeometry::BallNose { .. }) {
-        return Err("Z-grid experimental admite de momento solo fresa esferica".into());
+    crate::options::validate_geometry_step(geometry_step_mm)?;
+    if geometry_step_mm.is_some() {
+        if params.allowance_mm != 0.0 {
+            return Err("Z-grid requiere sobreespesor cero".into());
+        }
+        if !matches!(tool.cutter, CutterGeometry::BallNose { .. }) {
+            return Err("Z-grid admite actualmente solo fresa esferica".into());
+        }
     }
     tool.ensure_supported()
 }
@@ -595,8 +613,9 @@ fn compute_zgrid(
     total_start: std::time::Instant,
 ) -> Result<Outcome, String> {
     plan.params.validate()?;
-    if plan.params.grid_step_mm != Some(step) || !matches!(cutter, CutterGeometry::BallNose { .. }) {
-        return Err("Configuracion Z-grid experimental no soportada".into());
+    crate::options::validate_geometry_step(Some(step))?;
+    if plan.geometry_step_mm != Some(step) || plan.params.allowance_mm != 0.0 || !matches!(cutter, CutterGeometry::BallNose { .. }) {
+        return Err("Configuracion Z-grid no soportada".into());
     }
     if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
     let prepare_start = std::time::Instant::now();
@@ -721,6 +740,7 @@ impl OperationEditorDraft {
 
 #[derive(Default)]
 pub struct TestParallelPanel {
+    geometry_step_mm: Option<f64>,
     editing: Option<usize>,
     editor_draft: Option<OperationEditorDraft>,
     editor_tab: OperationEditorTab,
@@ -734,6 +754,14 @@ pub struct TestParallelPanel {
 }
 
 impl TestParallelPanel {
+    /// Actualiza las preferencias efectivas y descarta resultados de otra geometria.
+    pub fn set_geometry(&mut self, step: Option<f64>, project: &mut Project, library: &ToolLibrary) -> bool {
+        if self.geometry_step_mm == step { return false; }
+        self.geometry_step_mm = step;
+        self.sync_tools(project, library);
+        true
+    }
+
     /// Solo resultados con corte y validez estructural; la firma de herramienta
     /// y la procedencia CAM se invalidan por los sincronizadores existentes.
     pub fn nc_result(&self, index: usize) -> Option<(&PlannedToolpath, CuttingConditions)> {
@@ -845,8 +873,8 @@ impl TestParallelPanel {
             .ok_or("No hay un modelo STL cargado")?;
         let path = stl_path.ok_or("No hay un STL de origen disponible")?;
         let tool = resolve_cutter(tool_library, operation.tool_id.as_deref(), 1.0)?;
-        ensure_geometry_supported(params, &tool)?;
-        let provenance = CamProvenance::capture(project, index, path, tool.signature.clone())?;
+        ensure_geometry_supported(params, self.geometry_step_mm, &tool)?;
+        let provenance = CamProvenance::capture(project, index, path, tool.signature.clone(), self.geometry_step_mm)?;
         let affine = if project.model_transform.is_identity() {
             None
         } else {
@@ -855,7 +883,7 @@ impl TestParallelPanel {
         let mut effective = params;
         effective.diameter = tool.diameter_model();
         let plan =
-            SamplingPlan::new(model.bounds, effective)?.with_stock(project.stock.as_ref())?;
+            SamplingPlan::new(model.bounds, effective)?.with_geometry(self.geometry_step_mm)?.with_stock(project.stock.as_ref())?;
         let job = Job::start(
             path.to_path_buf(),
             model.size_bytes,
@@ -930,13 +958,13 @@ impl TestParallelPanel {
             .filter(|&i| {
                 self.result_provenances
                     .get(&i)
-                    .is_none_or(|stamp| !stamp.is_current(project, i, library))
+                    .is_none_or(|stamp| !stamp.is_current(project, i, library, self.geometry_step_mm))
             })
             .collect();
         let cancel_running = self
             .active_job
             .as_ref()
-            .is_some_and(|(i, job)| !job.provenance.is_current(project, *i, library));
+            .is_some_and(|(i, job)| !job.provenance.is_current(project, *i, library, self.geometry_step_mm));
         let had_stale = !stale.is_empty();
         for index in stale {
             self.results.remove(&index);
@@ -955,7 +983,7 @@ impl TestParallelPanel {
             }
         }
         if had_stale || cancel_running {
-            self.message = "Cambio de STL, bruto, fresa o estrategia: CAM invalidado".into();
+            self.message = "Cambio de geometria, STL, bruto, fresa o estrategia: CAM invalidado".into();
         }
     }
 
@@ -1198,25 +1226,11 @@ impl TestParallelPanel {
                                 if let OperationKind::ParallelTest(ref mut p) = draft.kind {
                                     ui.separator();
                                     ui.add_enabled_ui(!running, |ui| {
+                                        ui.small(match self.geometry_step_mm {
+                                            Some(_) => "Motor CAM: Z-grid (Opciones generales)",
+                                            None => "Motor CAM: BVH (Opciones generales)",
+                                        });
                                         operation_editor_grid(ui, "editor_strategy_fields", |ui| {
-                                            operation_editor_label(ui, "Motor geometrico:");
-                                            let mut use_grid = p.grid_step_mm.is_some();
-                                            egui::ComboBox::from_id_salt("operation_editor_geometry_engine")
-                                                .width(240.0)
-                                                .selected_text(if use_grid { "Geometria discretizada (Z-grid)" } else { "Geometria continua (BVH)" })
-                                                .show_ui(ui, |ui| {
-                                                    ui.selectable_value(&mut use_grid, false, "Geometria continua (BVH)");
-                                                    ui.selectable_value(&mut use_grid, true, "Geometria discretizada (Z-grid)");
-                                                });
-                                            if use_grid { p.grid_step_mm.get_or_insert(0.025); } else { p.grid_step_mm = None; }
-                                            ui.label("");
-                                            ui.end_row();
-                                            if let Some(step) = p.grid_step_mm.as_mut() {
-                                                operation_editor_label(ui, "Resolucion geometrica XY:");
-                                                units.drag_mm_sized(ui, step, 0.001, Some((0.001, 1000.0)), 112.0);
-                                                ui.label(units.symbol());
-                                                ui.end_row();
-                                            }
                                             operation_editor_label(ui, "Paso entre pasadas:");
                                             units.drag_mm_sized(ui, &mut p.stepover, 0.5, Some((0.01, 1000.0)), 112.0);
                                             ui.label(units.symbol());
@@ -1251,9 +1265,6 @@ impl TestParallelPanel {
                                             ui.label("");
                                             ui.end_row();
                                         });
-                                        if p.grid_step_mm.is_some() {
-                                            ui.small("Z-grid experimental: fresa esferica y sobreespesor cero. Resolucion XY no equivale a tolerancia Z.");
-                                        }
                                         if !p.stepover.is_finite() || p.stepover <= 0.0 || p.stepover > 1_000_000.0 {
                                             ui.colored_label(egui::Color32::YELLOW, "Paso lateral invalido");
                                         }
@@ -1382,11 +1393,12 @@ impl TestParallelPanel {
                 let plan = if let (Some(bounds), OperationKind::ParallelTest(p)) = (model_bounds, &draft.kind) {
                     Some(resolve_cutter(tool_library, draft.tool_id.as_deref(), 1.0)
                         .and_then(|resolved| {
-                            ensure_geometry_supported(*p, &resolved)?;
+                            ensure_geometry_supported(*p, self.geometry_step_mm, &resolved)?;
                             let mut effective = *p;
                             // El diametro serializado es legado: no es fuente CAM.
                             effective.diameter = resolved.diameter_model();
                             SamplingPlan::new(bounds, effective)
+                                .and_then(|plan| plan.with_geometry(self.geometry_step_mm))
                                 .and_then(|plan| plan.with_stock(project.stock.as_ref()))
                         }))
                 } else {
@@ -1437,7 +1449,7 @@ impl TestParallelPanel {
                     };
                     ui.colored_label(
                         color,
-                        format!("G25.4b - Validacion: {}", validation_label(report)),
+                        format!("Validacion: {}", validation_label(report)),
                     );
                     ui.small(format!(
                         "{} movimientos revisados, {} de corte, {} incidencias.",
@@ -1469,7 +1481,7 @@ impl TestParallelPanel {
                     ui.small(
                         "Solo integridad estructural: NO verifica colisiones, material restante, fijaciones ni seguridad CNC. Sin G-code.",
                     );
-                    // F1.2: las posiciones CNC se derivan del cero ACTUAL.
+                    // Las posiciones CNC se derivan del cero ACTUAL.
                     // No se cachean: mover el origen no obliga a recalcular el contacto.
                     // La trayectoria para OpenGL sigue en coordenadas STL/modelo.
                     if let (Some(model), Some(stock)) = (&project.model, &project.stock) {
@@ -1484,29 +1496,29 @@ impl TestParallelPanel {
                                     ) {
                                         (Ok(start), Ok(end)) => {
                                             ui.small(format!(
-                                                                                                "F1.2 - Origen trabajo ({}): inicio X{:.3} Y{:.3} Z{:.3}",
+                                                                                                "Origen trabajo ({}): inicio X{:.3} Y{:.3} Z{:.3}",
                                                 units.symbol(), units.display(start[0]), units.display(start[1]), units.display(start[2])
                                             ));
                                             ui.small(format!(
-                                                                                                "F1.2 - Fin X{:.3} Y{:.3} Z{:.3} (solo referencia)",
+                                                                                                "Fin X{:.3} Y{:.3} Z{:.3} (solo referencia)",
                                                 units.display(end[0]), units.display(end[1]), units.display(end[2])
                                             ));
                                         }
                                         _ => {
                                             ui.colored_label(
                                                 egui::Color32::LIGHT_RED,
-                                                "F1.2 - Error al convertir los extremos al cero de trabajo",
+                                                "Error al convertir los extremos al cero de trabajo",
                                             );
                                         }
                                     }
                                 } else {
-                                    ui.small("F1.2 - Sin movimientos que transformar al origen de trabajo");
+                                    ui.small("Sin movimientos que transformar al origen de trabajo");
                                 }
                             }
                             Err(error) => {
                                 ui.colored_label(
                                     egui::Color32::YELLOW,
-                                    format!("F1.2 - Origen de trabajo: {error}"),
+                                    format!("Origen de trabajo: {error}"),
                                 );
                             }
                         }
@@ -1752,7 +1764,7 @@ fn operation_marker_positions(path: &PlannedToolpath) -> Option<([f64; 3], [f64;
 }
 
 #[cfg(test)]
-mod g25_3_cone_direction_tests {
+mod cone_direction_tests {
     use super::*;
     use cam_libre_visor::toolpath_links::PlannedMove;
 
@@ -1880,7 +1892,6 @@ mod tests {
                 cutting_feed_mm_min: None,
                 spindle_rpm: None,
                 area_xy: None,
-                grid_step_mm: None,
             },
         )
         .unwrap();
@@ -1906,7 +1917,6 @@ mod tests {
                 cutting_feed_mm_min: None,
                 spindle_rpm: None,
                 area_xy: None,
-                grid_step_mm: None,
             },
         )
         .unwrap();
@@ -2118,7 +2128,7 @@ mod deletion_index_tests {
 use crate::project::operations::TestAreaXY;
 
 #[cfg(test)]
-mod g20_library_sync_tests {
+mod library_sync_tests {
     use super::*;
     use crate::tools::model::{Tool, ToolGeometry, ToolKind};
 
@@ -2170,7 +2180,7 @@ mod g20_library_sync_tests {
                 samples_per_line: 0,
             },
         );
-        let provenance = CamProvenance::capture(&project, index, &stl_path, signature).unwrap();
+        let provenance = CamProvenance::capture(&project, index, &stl_path, signature, None).unwrap();
         panel.result_provenances.insert(index, provenance);
         panel.sync_tools(&mut project, &lib);
         assert!(panel.results.contains_key(&index));
@@ -2197,7 +2207,7 @@ mod g20_library_sync_tests {
 }
 
 #[cfg(test)]
-mod g23_operation_to_solver_tests {
+mod operation_to_solver_tests {
     use super::*;
 
     #[test]
@@ -2234,7 +2244,7 @@ mod g23_operation_to_solver_tests {
             }
         }
         bytes.extend_from_slice(&[0u8; 2]);
-        let file = std::env::temp_dir().join(format!("lagucam-g23-{}.stl", uuid::Uuid::new_v4()));
+        let file = std::env::temp_dir().join(format!("lagucam-contact-{}.stl", uuid::Uuid::new_v4()));
         std::fs::write(&file, &bytes).unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
@@ -2288,7 +2298,7 @@ mod g23_operation_to_solver_tests {
                 &AtomicUsize::new(0),
             )
             .unwrap();
-            // El mismo contacto debe atravesar la conversión a G25.1 sin cambiar Z.
+            // El mismo contacto debe atravesar la conversión a trayectoria sin cambiar Z.
             let nominal_z = original.toolpath.segments[0].points[0][2];
             let roughing_z = roughing.toolpath.segments[0].points[0][2];
             assert_eq!(roughing.toolpath.raster_passes, roughing.lines_count);
@@ -2306,7 +2316,7 @@ mod g23_operation_to_solver_tests {
 }
 
 #[cfg(test)]
-mod g25_2_pipeline_tests {
+mod raster_pipeline_tests {
     use super::*;
 
     #[test]
@@ -2341,7 +2351,22 @@ mod g25_2_pipeline_tests {
     }
 
     #[test]
-    fn z052_grid_builds_real_raster_and_respects_cancellation() {
+    fn geometry_settings_are_independent_of_strategy() {
+        let bounds = Bounds { min: [0.,0.,5.], max: [2.,2.,5.] };
+        let params = Parameters::default();
+        let plan = SamplingPlan::new(bounds, params).unwrap();
+        assert_eq!(plan.geometry_step_mm, None);
+        let grid = plan.clone().with_geometry(Some(0.025)).unwrap();
+        assert_eq!(grid.params, params);
+        assert_eq!(grid.geometry_step_mm, Some(0.025));
+        assert_eq!(grid.total(), plan.total());
+        assert!(plan.with_geometry(Some(0.0)).is_err());
+        let positive = Parameters { allowance_mm: 0.1, ..params };
+        assert!(SamplingPlan::new(bounds, positive).unwrap().with_geometry(Some(0.025)).is_err());
+    }
+
+    #[test]
+    fn grid_builds_real_raster_and_respects_cancellation() {
         let mut bytes = vec![0u8; 80];
         bytes.extend_from_slice(&2u32.to_le_bytes());
         for tri in [[[0.0f32,0.,5.],[2.,0.,5.],[0.,2.,5.]], [[2.,2.,5.],[0.,2.,5.],[2.,0.,5.]]] {
@@ -2349,7 +2374,7 @@ mod g25_2_pipeline_tests {
             for point in tri { for v in point { bytes.extend_from_slice(&v.to_le_bytes()); } }
             bytes.extend_from_slice(&[0u8; 2]);
         }
-        let path = std::env::temp_dir().join(format!("lagucam-z052-{}.stl", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("lagucam-grid-{}.stl", uuid::Uuid::new_v4()));
         std::fs::write(&path, &bytes).unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
@@ -2359,9 +2384,9 @@ mod g25_2_pipeline_tests {
         let cancel = AtomicBool::new(false);
         for along_x in [true, false] {
             let plan = SamplingPlan::new(bounds, Parameters {
-                diameter: 0.1, grid_step_mm: Some(0.025), longitudinal: 0.3, stepover: 0.4,
+                diameter: 0.1, longitudinal: 0.3, stepover: 0.4,
                 along_x, pass_pattern: RasterPattern::Zigzag, ..Default::default()
-            }).unwrap();
+            }).unwrap().with_geometry(Some(0.025)).unwrap();
             let progress = AtomicUsize::new(0);
             let result = compute_with_workers(&path, bytes.len() as u64, 2, &plan,
                 cutter, None, &cancel, &progress, 1).unwrap();
@@ -2380,7 +2405,7 @@ mod g25_2_pipeline_tests {
 
     #[cfg(windows)]
     #[test]
-    fn p04_parallel_matches_single_worker_raster_and_moves_bitwise() {
+    fn parallel_matches_single_worker_raster_and_moves_bitwise() {
         let mut bytes = vec![0u8; 80];
         bytes.extend_from_slice(&1u32.to_le_bytes());
         bytes.extend_from_slice(&[0u8; 12]);
@@ -2388,7 +2413,7 @@ mod g25_2_pipeline_tests {
             for coordinate in p { bytes.extend_from_slice(&coordinate.to_le_bytes()); }
         }
         bytes.extend_from_slice(&[0u8; 2]);
-        let path = std::env::temp_dir().join(format!("lagucam-p04-{}.stl", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("lagucam-workers-{}.stl", uuid::Uuid::new_v4()));
         std::fs::write(&path, &bytes).unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
@@ -2439,7 +2464,7 @@ mod g25_2_pipeline_tests {
             }
         }
         bytes.extend_from_slice(&[0u8; 2]);
-        let path = std::env::temp_dir().join(format!("lagucam-g25-2-{}.stl", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("lagucam-raster-{}.stl", uuid::Uuid::new_v4()));
         std::fs::write(&path, &bytes).unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
@@ -2510,7 +2535,7 @@ mod g25_2_pipeline_tests {
 }
 
 #[cfg(test)]
-mod g25_3_stock_and_plan_tests {
+mod stock_and_plan_tests {
     use super::*;
 
     #[test]
@@ -2531,7 +2556,7 @@ mod g25_3_stock_and_plan_tests {
 }
 
 #[cfg(test)]
-mod g25_3_global_marker_tests {
+mod global_marker_tests {
     use super::*;
 
     #[test]
@@ -2557,7 +2582,7 @@ mod g25_3_global_marker_tests {
 }
 
 #[cfg(test)]
-mod g25_4b_integration_tests {
+mod validation_integration_tests {
     use super::*;
 
     fn make_raster(with_cuts: bool) -> Toolpath {

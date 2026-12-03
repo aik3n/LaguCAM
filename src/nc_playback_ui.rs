@@ -474,6 +474,14 @@ impl NcPlaybackUi {
         self.compact_active()
     }
 
+    /// Solo invalida el NC derivado de una trayectoria CAM; conserva archivos externos.
+    pub fn invalidate_generated(&mut self) {
+        if self.source_tool.is_some() {
+            self.clear();
+            self.open = false;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.material_pending_since = None;
         self.compact_generated = false;

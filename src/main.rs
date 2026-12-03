@@ -287,6 +287,7 @@ impl App {
             panels: panel_layout::PanelLayout::load(),
             options: options::Options::load(&cc.egui_ctx),
         };
+        app.test_parallel.set_geometry(app.options.geometry_step_mm(), &mut app.project, &app.tool_library);
         if let Some(path) = std::env::args_os().nth(1) {
             app.open(PathBuf::from(path), cc.egui_ctx.clone());
         }
@@ -1875,7 +1876,19 @@ impl eframe::App for App {
         }
         self.post_ui.show(ui.ctx());
         self.machine_ui.show(ui.ctx());
-        self.options.show(ui.ctx());
+        let geometry_editable = !self.busy()
+            && !self.test_parallel.calculation_running()
+            && self.batch_calculation.is_none()
+            && self.pending_cam_command.is_none()
+            && !self.nc_playback_ui.simulation_open();
+        self.options.show(ui.ctx(), geometry_editable);
+        if self.test_parallel.set_geometry(self.options.geometry_step_mm(), &mut self.project, &self.tool_library) {
+            self.nc_export_ui = nc_export_ui::NcExportUi::default();
+            self.nc_batch_export.invalidate();
+            self.nc_playback_ui.invalidate_generated();
+            self.message = "Configuracion del motor CAM modificada: vuelve a calcular las trayectorias".into();
+            ui.ctx().request_repaint();
+        }
         self.show_processing(ui.ctx());
     }
 

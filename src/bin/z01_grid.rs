@@ -33,16 +33,16 @@ fn benchmark(grid:&Grid,hi:[f64;2],longitudinal:f64,stepover:f64,diameter:f64,st
         if let Some(z)=contact(grid,&bank,x,y){hits+=1;zmin=zmin.min(z);zmax=zmax.max(z);sum+=z;}
     }}
     let contacts_s=t.elapsed().as_secs_f64();
-    eprintln!("[Z03] cutter={cutter:?} grid_step={} longitudinal={longitudinal} stepover={stepover} phases_per_axis={PHASES} phase_bytes={phase_bytes} workers=1",grid.step());
-    eprintln!("[Z03 PERF] passes={} samples_per_pass={} queries={queries} hits={hits} taps={taps} zmin={zmin:.9} zmax={zmax:.9} zsum={sum:.9} geometry_s={geometry_s:.6} phase_s={phase_s:.6} contacts_s={contacts_s:.6} total_s={:.6} queries_per_s={:.1}",ys.len(),xs.len(),start.elapsed().as_secs_f64(),queries as f64/contacts_s.max(f64::MIN_POSITIVE));
+    eprintln!("[ZGRID CONTACT] cutter={cutter:?} grid_step={} longitudinal={longitudinal} stepover={stepover} phases_per_axis={PHASES} phase_bytes={phase_bytes} workers=1",grid.step());
+    eprintln!("[ZGRID CONTACT PERF] passes={} samples_per_pass={} queries={queries} hits={hits} taps={taps} zmin={zmin:.9} zmax={zmax:.9} zsum={sum:.9} geometry_s={geometry_s:.6} phase_s={phase_s:.6} contacts_s={contacts_s:.6} total_s={:.6} queries_per_s={:.1}",ys.len(),xs.len(),start.elapsed().as_secs_f64(),queries as f64/contacts_s.max(f64::MIN_POSITIVE));
     Ok(())
 }
 
 
-// Z04 compares the same XY points, with zero allowance, against the existing BVH.
+// Compare the same XY points, with zero allowance, against the existing BVH.
 // This diagnostic never creates a toolpath or NC.
-const Z04_TOL: [f64;4]=[0.01,0.025,0.05,0.1];
-const Z04_EPS: f64=1e-6;
+const COMPARE_TOL: [f64;4]=[0.01,0.025,0.05,0.1];
+const COMPARE_EPS: f64=1e-6;
 #[derive(Default)]
 struct Difference {
     both:u64, neither:u64, missing_grid:u64, extra_grid:u64,
@@ -62,8 +62,8 @@ impl Difference {
                 let d=a-b;
                 if !d.is_finite() || !(d*d).is_finite(){return Err("Diferencia fuera de rango".into());}
                 self.both+=1;self.sum+=d;self.abs_sum+=d.abs();self.squares+=d*d;
-                self.negative+=u64::from(d<0.0);self.below_eps+=u64::from(d < -Z04_EPS);
-                for (i,t) in Z04_TOL.iter().enumerate(){self.within[i]+=u64::from(d.abs()<=*t);}
+                self.negative+=u64::from(d<0.0);self.below_eps+=u64::from(d < -COMPARE_EPS);
+                for (i,t) in COMPARE_TOL.iter().enumerate(){self.within[i]+=u64::from(d.abs()<=*t);}
                 let entry=(d,x,y,a,b);
                 if self.min.is_none_or(|v|d<v.0){self.min=Some(entry);}
                 if self.max.is_none_or(|v|d>v.0){self.max=Some(entry);}
@@ -71,17 +71,17 @@ impl Difference {
         } Ok(())
     }
     fn report(&self){
-        eprintln!("[Z04 MATCH] both={} neither={} missing_grid={} extra_grid={} negative_raw={} negative_gt_1e-6={}",self.both,self.neither,self.missing_grid,self.extra_grid,self.negative,self.below_eps);
+        eprintln!("[GRID BVH MATCH] both={} neither={} missing_grid={} extra_grid={} negative_raw={} negative_gt_1e-6={}",self.both,self.neither,self.missing_grid,self.extra_grid,self.negative,self.below_eps);
         if self.both>0 {
             let n=self.both as f64;
-            eprintln!("[Z04 ERROR] signed_mean={:.12} mae={:.12} rms={:.12} min={:.12} max={:.12}",self.sum/n,self.abs_sum/n,(self.squares/n).sqrt(),self.min.unwrap().0,self.max.unwrap().0);
-            for (i,t) in Z04_TOL.iter().enumerate(){eprintln!("[Z04 TOL] abs_le={t} count={} pct={:.6}",self.within[i],100.0*self.within[i] as f64/n);}
+            eprintln!("[GRID BVH ERROR] signed_mean={:.12} mae={:.12} rms={:.12} min={:.12} max={:.12}",self.sum/n,self.abs_sum/n,(self.squares/n).sqrt(),self.min.unwrap().0,self.max.unwrap().0);
+            for (i,t) in COMPARE_TOL.iter().enumerate(){eprintln!("[GRID BVH TOL] abs_le={t} count={} pct={:.6}",self.within[i],100.0*self.within[i] as f64/n);}
             for (name,item) in [("min",self.min),("max",self.max)] {
-                if let Some((d,x,y,a,b))=item{eprintln!("[Z04 EXTREME] kind={name} x={x:.12} y={y:.12} grid={a:.12} bvh={b:.12} delta={d:.12}");}
+                if let Some((d,x,y,a,b))=item{eprintln!("[GRID BVH EXTREME] kind={name} x={x:.12} y={y:.12} grid={a:.12} bvh={b:.12} delta={d:.12}");}
             }
         }
-        if let Some((x,y,z))=self.first_missing{eprintln!("[Z04 MISSING] x={x:.12} y={y:.12} bvh={z:.12}");}
-        if let Some((x,y,z))=self.first_extra{eprintln!("[Z04 EXTRA] x={x:.12} y={y:.12} grid={z:.12}");}
+        if let Some((x,y,z))=self.first_missing{eprintln!("[GRID BVH MISSING] x={x:.12} y={y:.12} bvh={z:.12}");}
+        if let Some((x,y,z))=self.first_extra{eprintln!("[GRID BVH EXTRA] x={x:.12} y={y:.12} grid={z:.12}");}
     }
 }
 fn compare(grid:&Grid,hi:[f64;2],longitudinal:f64,stepover:f64,diameter:f64,path:&Path,triangles:usize)->Result<(),String>{
@@ -96,7 +96,7 @@ fn compare(grid:&Grid,hi:[f64;2],longitudinal:f64,stepover:f64,diameter:f64,path
     let prep=Instant::now();
     let (mut solver,report)=ContactSolver::open_stl(path,limits,&cancel).map_err(|e|format!("BVH: {e:?}"))?;
     if report.triangles!=triangles{return Err("Numero de triangulos BVH distinto".into());}
-    eprintln!("[Z04] grid_step={} queries={queries} allowance=0 workers=1 bvh_prepare_s={:.6} bvh_accounted_bytes={} grid_bytes={} phase_bytes={}",grid.step(),prep.elapsed().as_secs_f64(),report.memory.accounted_bytes,grid.bytes(),bank.bytes());
+    eprintln!("[GRID BVH] grid_step={} queries={queries} allowance=0 workers=1 bvh_prepare_s={:.6} bvh_accounted_bytes={} grid_bytes={} phase_bytes={}",grid.step(),prep.elapsed().as_secs_f64(),report.memory.accounted_bytes,grid.bytes(),bank.bytes());
     let t=Instant::now();let mut stats=Difference::default();
     let mut hybrid:[Difference;4]=std::array::from_fn(|_|Difference::default());
     let mut accepted=[0u64;4];let mut no_lower=0u64;let mut bad_lower=0u64;
@@ -120,16 +120,16 @@ fn compare(grid:&Grid,hi:[f64;2],longitudinal:f64,stepover:f64,diameter:f64,path
                 hybrid[k].add(x,y,if use_grid{a}else{b},b)?;
             }
         }
-        if (j+1)%500==0{eprintln!("[Z04 PROGRESS] rows={}/{}",j+1,ys.len());}
+        if (j+1)%500==0{eprintln!("[GRID BVH PROGRESS] rows={}/{}",j+1,ys.len());}
     }
     let elapsed=t.elapsed().as_secs_f64();
     stats.report();
-    eprintln!("[Z041 BOUNDS] no_lower={no_lower} invalid_lower_gt_1e-6={bad_lower} worst_lower_excess={worst_lower_excess:.12}");
+    eprintln!("[GRID HYBRID BOUNDS] no_lower={no_lower} invalid_lower_gt_1e-6={bad_lower} worst_lower_excess={worst_lower_excess:.12}");
     for (i,tol) in HYBRID_TOLS.iter().enumerate(){
         let d=&hybrid[i];let n=d.both.max(1) as f64;
-        eprintln!("[Z041 HYBRID] tol={tol} grid={} fallback={} grid_pct={:.6} negative={} missing={} extra={} mae={:.12} rms={:.12} max={:.12}",accepted[i],queries as u64-accepted[i],100.0*accepted[i] as f64/queries as f64,d.negative,d.missing_grid,d.extra_grid,d.abs_sum/n,(d.squares/n).sqrt(),d.max.map_or(0.0,|v|v.0));
+        eprintln!("[GRID HYBRID] tol={tol} grid={} fallback={} grid_pct={:.6} negative={} missing={} extra={} mae={:.12} rms={:.12} max={:.12}",accepted[i],queries as u64-accepted[i],100.0*accepted[i] as f64/queries as f64,d.negative,d.missing_grid,d.extra_grid,d.abs_sum/n,(d.squares/n).sqrt(),d.max.map_or(0.0,|v|v.0));
     }
-    eprintln!("[Z04 PERF] compared={} comparison_s={elapsed:.6}",queries);
+    eprintln!("[GRID BVH PERF] compared={} comparison_s={elapsed:.6}",queries);
     Ok(())
 }
 
@@ -152,10 +152,10 @@ fn run()->Result<(),String>{
     source.check_source()?;
     Ok(())
 }
-fn main(){if let Err(e)=run(){eprintln!("[Z01 ERROR] {e}");std::process::exit(1);}}
+fn main(){if let Err(e)=run(){eprintln!("[ZGRID ERROR] {e}");std::process::exit(1);}}
 #[cfg(test)] mod tests {use super::*;
 #[test]fn independent_sampling(){let a=samples(0.,255.16000366210938,0.1,0.025).unwrap();let b=samples(0.,200.,0.1,0.025).unwrap();assert_eq!((a.len(),b.len()),(2553,2001));}
-#[test]fn z04_statistics(){
+#[test]fn comparison_statistics(){
     let mut d=Difference::default();
     d.add(1.,2.,Some(0.125),Some(0.)).unwrap();
     d.add(3.,4.,Some(-0.02),Some(0.)).unwrap();
@@ -168,7 +168,7 @@ fn main(){if let Err(e)=run(){eprintln!("[Z01 ERROR] {e}");std::process::exit(1)
     assert_eq!(d.min.unwrap().1,3.);assert_eq!(d.max.unwrap().1,1.);
     assert!(d.add(0.,0.,Some(f64::NAN),None).is_err());
 }
-#[test]fn z04_coordinates_match_phases(){
+#[test]fn comparison_coordinates_match_phases(){
     let a=samples(0.,1.03,0.097,0.025).unwrap();
     for (i,p) in a.iter().enumerate(){let x=sample_coordinate(0.,1.03,0.097,i,a.len());let q=axis_position(x,0.,0.025).unwrap();assert_eq!(*p,q);}
     assert_eq!(sample_coordinate(0.,1.03,0.097,a.len()-1,a.len()),1.03);

@@ -1,4 +1,4 @@
-//! P1-A: procedencia e invalidacion de los resultados del acabado paralelo TEST.
+//! Procedencia e invalidacion de los resultados del acabado paralelo TEST.
 //!
 //! No almacena trayectorias en .lagucam ni certifica colisiones. Se conserva
 //! la hipotesis actual: una unidad STL equivale a un milimetro.
@@ -27,7 +27,6 @@ const CALCULATION_VERSION: u32 = 2;
 /// efectiva procede exclusivamente del UUID resuelto en la biblioteca.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CalculationInputs {
-    grid_step_mm: Option<f64>,
     stepover: f64,
     longitudinal: f64,
     along_x: bool,
@@ -41,7 +40,6 @@ struct CalculationInputs {
 impl From<ParallelTestParameters> for CalculationInputs {
     fn from(p: ParallelTestParameters) -> Self {
         Self {
-            grid_step_mm: p.grid_step_mm,
             stepover: p.stepover,
             longitudinal: p.longitudinal,
             along_x: p.along_x,
@@ -54,25 +52,8 @@ impl From<ParallelTestParameters> for CalculationInputs {
     }
 }
 
-#[cfg(test)]
-mod z052_provenance_tests {
-    use super::*;
-    #[test]
-    fn engine_and_grid_resolution_invalidate_calculation() {
-        let mut p = ParallelTestParameters::default();
-        let bvh = CalculationInputs::from(p);
-        p.grid_step_mm = Some(0.025);
-        let grid = CalculationInputs::from(p);
-        assert_ne!(bvh, grid);
-        p.grid_step_mm = Some(0.05);
-        assert_ne!(grid, CalculationInputs::from(p));
-        p.grid_step_mm = None;
-        assert_eq!(bvh, CalculationInputs::from(p));
-    }
-}
-
 /// Instantanea inmutable de los datos realmente usados por un calculo.
-/// El origen CNC no pertenece aqui: F1.2 lo reproyecta sin alterar contactos.
+/// El origen CNC no pertenece aqui: se reproyecta sin alterar contactos.
 #[derive(Clone, Debug)]
 pub struct CamProvenance {
     source_path: PathBuf,
@@ -87,6 +68,7 @@ pub struct CamProvenance {
     stock_size: [f64; 3],
     tool: ToolSignature,
     calculation: CalculationInputs,
+    geometry_step_mm: Option<f64>,
     version: u32,
 }
 
@@ -101,7 +83,9 @@ impl CamProvenance {
         operation_index: usize,
         source_path: &Path,
         tool: ToolSignature,
+        geometry_step_mm: Option<f64>,
     ) -> Result<Self, String> {
+        crate::options::validate_geometry_step(geometry_step_mm)?;
         let model = project.model.as_ref().ok_or("Falta el STL del proyecto")?;
         let stock = project.stock.as_ref().ok_or("Falta configurar el bruto")?;
         stock.validate().map_err(str::to_owned)?;
@@ -145,6 +129,7 @@ impl CamProvenance {
             stock_size: stock.size,
             tool,
             calculation: (*params).into(),
+            geometry_step_mm,
             version: CALCULATION_VERSION,
         })
     }
@@ -157,6 +142,7 @@ impl CamProvenance {
         project: &Project,
         operation_index: usize,
         library: &ToolLibrary,
+        geometry_step_mm: Option<f64>,
     ) -> bool {
         let Some(model) = &project.model else {
             return false;
@@ -171,6 +157,7 @@ impl CamProvenance {
             return false;
         };
         if self.version != CALCULATION_VERSION
+            || self.geometry_step_mm != geometry_step_mm
             || model.size_bytes != self.source_len
             || model.triangles != self.source_triangles
             || model.bounds.min != self.model_bounds_min
@@ -248,7 +235,7 @@ mod tests {
         let index = project.operations.add_parallel_test().unwrap();
         let mut library = ToolLibrary::default();
         let mut cutter = Tool::blank(ToolKind::BallNose);
-        cutter.name = "Fresa esferica P1-A".into();
+        cutter.name = "Fresa esferica de prueba".into();
         cutter.geometry = ToolGeometry::BallNose {
             cutting_diameter_mm: 4.0,
         };
@@ -258,21 +245,33 @@ mod tests {
         let id = library.add(cutter).unwrap();
         project.operations.items[index].tool_id = Some(id.clone());
         let signature = resolve_cutter(&library, Some(&id), 1.0).unwrap().signature;
-        let provenance = CamProvenance::capture(&project, index, &path, signature).unwrap();
+        let provenance = CamProvenance::capture(&project, index, &path, signature, None).unwrap();
         (project, library, path, provenance)
+    }
+
+    #[test]
+    fn geometry_preferences_expire_results() {
+        let (project, library, path, stamp) = sample_fixture();
+        assert!(stamp.is_current(&project, 0, &library, None));
+        assert!(!stamp.is_current(&project, 0, &library, Some(0.025)));
+        let grid = CamProvenance::capture(&project, 0, &path, stamp.tool_signature().clone(), Some(0.025)).unwrap();
+        assert!(grid.is_current(&project, 0, &library, Some(0.025)));
+        assert!(!grid.is_current(&project, 0, &library, Some(0.05)));
+        assert!(!grid.is_current(&project, 0, &library, None));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn stock_strategy_and_tool_changes_expire_results() {
         let (mut project, mut library, path, stamp) = sample_fixture();
-        assert!(stamp.is_current(&project, 0, &library));
+        assert!(stamp.is_current(&project, 0, &library, None));
         project.stock.as_mut().unwrap().min[2] += 1.0;
-        assert!(!stamp.is_current(&project, 0, &library));
+        assert!(!stamp.is_current(&project, 0, &library, None));
         project.stock.as_mut().unwrap().min[2] -= 1.0;
         if let OperationKind::ParallelTest(ref mut p) = project.operations.items[0].kind {
             p.stepover += 1.0;
         }
-        assert!(!stamp.is_current(&project, 0, &library));
+        assert!(!stamp.is_current(&project, 0, &library, None));
         if let OperationKind::ParallelTest(ref mut p) = project.operations.items[0].kind {
             p.stepover -= 1.0;
         }
@@ -282,7 +281,7 @@ mod tests {
             cutting_diameter_mm: 5.0,
         };
         library.replace(tool).unwrap();
-        assert!(!stamp.is_current(&project, 0, &library));
+        assert!(!stamp.is_current(&project, 0, &library, None));
         fs::remove_file(path).unwrap();
     }
 
@@ -299,16 +298,16 @@ mod tests {
             p.cutting_feed_mm_min = Some(1200.0);
             p.spindle_rpm = Some(16000.0);
         }
-        assert!(stamp.is_current(&project, 0, &library));
+        assert!(stamp.is_current(&project, 0, &library, None));
         fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn changing_transform_always_invalidates_even_with_equal_aabb() {
         let (mut project, library, path, stamp) = sample_fixture();
-        assert!(stamp.is_current(&project, 0, &library));
+        assert!(stamp.is_current(&project, 0, &library, None));
         project.model_transform.rotation_degrees[2] = 180.0;
-        assert!(!stamp.is_current(&project, 0, &library));
+        assert!(!stamp.is_current(&project, 0, &library, None));
         fs::remove_file(path).unwrap();
     }
 
@@ -320,9 +319,9 @@ mod tests {
         modified.push(0);
         fs::write(&path, modified).unwrap();
         assert!(!stamp.source_samples_current());
-        assert!(!stamp.is_current(&project, 0, &library));
+        assert!(!stamp.is_current(&project, 0, &library, None));
         project.operations.items.clear();
-        assert!(!stamp.is_current(&project, 0, &library));
+        assert!(!stamp.is_current(&project, 0, &library, None));
         fs::remove_file(path).unwrap();
     }
 }

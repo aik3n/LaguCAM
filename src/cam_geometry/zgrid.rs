@@ -1,4 +1,4 @@
-//! Z05.1: shared cell-envelope geometry and point contacts (not NC verification).
+//! Shared cell-envelope geometry and point contacts (not NC verification).
 //! Coordinates are in the physical model frame; no UI or toolpath dependency.
 use super::{contact_solver::CutterGeometry, stl::GeometryAffine, zgrid_tool::{self,Kernel}};
 use std::{fs::{File,OpenOptions},io::{BufReader,Read,Seek,SeekFrom},path::Path,sync::atomic::{AtomicBool,Ordering},time::{Instant,SystemTime}};
@@ -125,9 +125,9 @@ pub fn contact(grid:&Grid, bank:&PhaseBank, x:Axis,y:Axis)->Option<f64>{
     }
     best.is_finite().then_some(best)
 }
-// Z04.1: lower bound from a witnessed maximum in a cell entirely inside
+// Lower bound from a witnessed maximum in a cell entirely inside
 // the cutter disk. No additional grid storage. The next lower f32 bounds
-// the original maximum from below (Z01 rounds upwards).
+// the original maximum from below (the grid rounds upwards).
 /// Experimental witness bound, valid only for a spherical cutter.
 pub fn lower_bound_ball(grid:&Grid,bank:&PhaseBank,x:Axis,y:Axis)->Option<f64>{
     if !matches!(bank.cutter,CutterGeometry::BallNose{..}) {return None;}
@@ -182,12 +182,12 @@ impl GridSource {
     let mut lo=[f64::INFINITY;2];let mut hi=[f64::NEG_INFINITY;2];let mut rec=[0;50];
     for i in 0..count{if i%4096==0{check_cancel(Some(cancel))?;}r.read_exact(&mut rec).map_err(|e|e.to_string())?;for p in transformed_triangle(&rec,affine)?{lo[0]=lo[0].min(p.x);lo[1]=lo[1].min(p.y);hi[0]=hi[0].max(p.x);hi[1]=hi[1].max(p.y);}}
     let scan=start.elapsed().as_secs_f64();let mut grid=Grid::new(lo,hi,step,budget)?;
-    eprintln!("[Z01] triangles={count} step={step} bounds={lo:?}..{hi:?} nx={} ny={} bytes={} scan_s={scan:.6}",grid.nx,grid.ny,grid.z.capacity()*4);
+    eprintln!("[ZGRID] triangles={count} step={step} bounds={lo:?}..{hi:?} nx={} ny={} bytes={} scan_s={scan:.6}",grid.nx,grid.ny,grid.z.capacity()*4);
     r.seek(SeekFrom::Start(84)).map_err(|e|e.to_string())?;let t=Instant::now();let mut visits=0u64;
-    for i in 0..count{if i%4096==0{check_cancel(Some(cancel))?;}r.read_exact(&mut rec).map_err(|e|e.to_string())?;visits=visits.checked_add(grid.raster_impl(transformed_triangle(&rec,affine)?,Some(cancel))?).ok_or("Contador fuera de rango")?;if (i+1)%5_000_000==0{eprintln!("[Z01] processed={}",i+1);}}
+    for i in 0..count{if i%4096==0{check_cancel(Some(cancel))?;}r.read_exact(&mut rec).map_err(|e|e.to_string())?;visits=visits.checked_add(grid.raster_impl(transformed_triangle(&rec,affine)?,Some(cancel))?).ok_or("Contador fuera de rango")?;if (i+1)%5_000_000==0{eprintln!("[ZGRID] processed={}",i+1);}}
     let raster=t.elapsed().as_secs_f64();let after=r.get_ref().metadata().map_err(|e|e.to_string())?;if after.len()!=meta.len()||after.modified().map_err(|e|e.to_string())?!=modified{return Err("STL cambiado".into());}
     let mut filled=0;let mut zmin=f32::INFINITY;let mut zmax=f32::NEG_INFINITY;for (i,&z) in grid.z.iter().enumerate(){if i%65536==0{check_cancel(Some(cancel))?;}if z.is_finite(){filled+=1;zmin=zmin.min(z);zmax=zmax.max(z);}}
-    eprintln!("[Z01 PERF] filled={filled} empty={} cell_visits={visits} zmin={zmin} zmax={zmax} raster_s={raster:.6} total_s={:.6}",grid.z.len()-filled,start.elapsed().as_secs_f64());
+    eprintln!("[ZGRID PERF] filled={filled} empty={} cell_visits={visits} zmin={zmin} zmax={zmax} raster_s={raster:.6} total_s={:.6}",grid.z.len()-filled,start.elapsed().as_secs_f64());
 
     check_cancel(Some(cancel))?;
     Ok(Self{grid,hi,triangles:count,file:r.into_inner(),len:meta.len(),modified})
@@ -219,7 +219,7 @@ fn p(x:f64,y:f64,z:f64)->P{P{x,y,z}}
         let exact=x+0.05*(2.0_f64.sqrt()-1.0);assert!(z+1e-10>=exact);assert!(z-exact<0.2);
     }
 }
-#[test]fn z041_lower_bound_plane(){
+#[test]fn lower_bound_plane(){
     let mut g=Grid::new([0.,0.],[2.,2.],0.025,100000).unwrap();g.z.fill(5.0);
     let bank=PhaseBank::new(CutterGeometry::BallNose{diameter_model:0.1},0.025).unwrap();
     for x in [0.,0.013,0.51,1.123,2.] {for y in [0.,0.2,1.123,2.] {
@@ -233,7 +233,7 @@ fn p(x:f64,y:f64,z:f64)->P{P{x,y,z}}
     assert!(!accept_bound(Some(5.0),Some(5.1),0.1));
     g.z.fill(f32::NEG_INFINITY);assert!(lower_bound_ball(&g,&bank,a,a).is_none());
 }
-#[test]fn z041_partial_cell_not_witness(){
+#[test]fn partial_cell_not_witness(){
     let mut g=Grid::new([0.,0.],[2.,2.],0.1,4096).unwrap();g.z.fill(5.0);
     let bank=PhaseBank::new(CutterGeometry::BallNose{diameter_model:0.1},0.1).unwrap();
     let a=axis_position(1.05,0.,0.1).unwrap();
@@ -242,9 +242,9 @@ fn p(x:f64,y:f64,z:f64)->P{P{x,y,z}}
 #[test]fn budget(){assert!(Grid::new([0.,0.],[100.,100.],0.01,1024).is_err());}
 
 #[test]
-fn z051_transformed_source_and_cancel(){
+fn transformed_source_and_cancel(){
     use std::io::Write;
-    let path=std::env::temp_dir().join(format!("lagucam_z051_{}_{}.stl",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let path=std::env::temp_dir().join(format!("lagucam_transformed_grid_{}_{}.stl",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     struct Cleanup(std::path::PathBuf);
     impl Drop for Cleanup {fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
     let _cleanup=Cleanup(path.clone());
