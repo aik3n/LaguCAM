@@ -8,22 +8,79 @@ pub struct Tap { pub dx: i32, pub dy: i32, pub z: f64 }
 #[derive(Debug)]
 pub struct Kernel { pub step: f64, pub radius: f64, pub taps: Vec<Tap> }
 
+// All angles are full included angles, as in the tool library.
+fn half_angle(deg: f64) -> Result<f64, String> {
+    if !deg.is_finite() || deg <= 0.0 || deg >= 180.0 {
+        return Err("Angulo incluido invalido".into());
+    }
+    let a = deg.to_radians() * 0.5;
+    if a <= 0.0 || a >= std::f64::consts::FRAC_PI_2 || !a.tan().is_finite() {
+        return Err("Angulo fuera de rango".into());
+    }
+    Ok(a)
+}
+
+#[derive(Clone, Copy)]
+enum Profile {
+    Round(f64),
+    Cone { core: f64, slope: f64 },
+    ConeBall { sphere: f64, tangent: f64, height: f64, slope: f64 },
+}
+fn sphere_height(r: f64, rho: f64) -> f64 {
+    let u = (rho / r).clamp(0.0, 1.0);
+    r * (u*u / (1.0 + ((1.0-u)*(1.0+u)).sqrt()))
+}
+impl Profile {
+    fn height(self, radius: f64, rho: f64) -> f64 {
+        match self {
+            Self::Round(0.0) => 0.0,
+            Self::Round(corner) => sphere_height(corner, (rho-(radius-corner)).max(0.0).min(corner)),
+            Self::Cone { core, slope } => (rho-core).max(0.0)*slope,
+            Self::ConeBall { sphere, tangent, height, slope } => {
+                if rho <= tangent { sphere_height(sphere, rho) }
+                else { height + (rho-tangent)*slope }
+            }
+        }
+    }
+}
+
 impl Kernel {
     pub fn build(cutter: CutterGeometry, step: f64, budget: usize) -> Result<Self, String> {
-        let (diameter, corner) = match cutter {
-            CutterGeometry::Flat { diameter_model } => (diameter_model, 0.0),
-            CutterGeometry::BallNose { diameter_model } => (diameter_model, diameter_model * 0.5),
+        let (diameter, profile) = match cutter {
+            CutterGeometry::Flat { diameter_model } => (diameter_model, Profile::Round(0.0)),
+            CutterGeometry::BallNose { diameter_model } => (diameter_model, Profile::Round(diameter_model * 0.5)),
             CutterGeometry::BullNose { diameter_model, corner_radius_model } => {
                 if !corner_radius_model.is_finite() || corner_radius_model <= 0.0 || corner_radius_model > diameter_model * 0.5 {
                     return Err("Radio toroidal invalido".into());
                 }
-                (diameter_model, corner_radius_model)
+                (diameter_model, Profile::Round(corner_radius_model))
             }
-            _ => return Err("Geometria no soportada en Z02".into()),
+            CutterGeometry::VBit { diameter_model, included_angle_deg } => {
+                let a = half_angle(included_angle_deg)?;
+                (diameter_model, Profile::Cone { core: 0.0, slope: 1.0/a.tan() })
+            }
+            CutterGeometry::ConicalFlat { diameter_model, tip_diameter_model, included_angle_deg } => {
+                let a = half_angle(included_angle_deg)?;
+                if !tip_diameter_model.is_finite() || tip_diameter_model <= 0.0 || tip_diameter_model >= diameter_model {
+                    return Err("Diametro de punta plana invalido".into());
+                }
+                (diameter_model, Profile::Cone { core: tip_diameter_model*0.5, slope: 1.0/a.tan() })
+            }
+            CutterGeometry::ConicalBall { diameter_model, tip_sphere_radius_model: sphere, included_angle_deg } => {
+                let a = half_angle(included_angle_deg)?;
+                let tangent = sphere*a.cos();
+                if !sphere.is_finite() || sphere <= 0.0 || tangent <= 0.0 || tangent >= diameter_model*0.5 {
+                    return Err("Radio de punta esferica invalido".into());
+                }
+                (diameter_model, Profile::ConeBall { sphere, tangent, height: sphere_height(sphere,tangent), slope: 1.0/a.tan() })
+            }
         };
         let radius = diameter * 0.5;
         if !radius.is_finite() || radius <= 0.0 || !step.is_finite() || step <= 0.0 {
             return Err("Diametro o paso invalido".into());
+        }
+        if !profile.height(radius, radius).is_finite() {
+            return Err("Altura del perfil fuera de rango".into());
         }
         // Include cells whose closed square touches the disk. Work in grid units
         // to avoid cancellation and retain tangencies near integer offsets.
@@ -48,12 +105,7 @@ impl Kernel {
                 // The lower profile is nondecreasing in radial distance.
                 // Subtract a small floating-point margin at radial boundaries.
                 let rho = ((distance - tol).max(0.0) * step).min(radius);
-                let q = (rho - (radius - corner)).max(0.0).min(corner);
-                // Stable form of corner - sqrt(corner^2 - q^2).
-                let z = if corner == 0.0 { 0.0 } else {
-                    let u = (q / corner).clamp(0.0, 1.0);
-                    corner * (u*u / (1.0 + ((1.0-u)*(1.0+u)).sqrt()))
-                };
+                let z = profile.height(radius, rho);
                 if !z.is_finite() { return Err("Altura fuera de rango".into()); }
                 taps.push(Tap { dx, dy, z });
             }
@@ -89,4 +141,32 @@ mod tests {
         assert!(Kernel::build(ball(0.1),0.00001,4096).is_err());
         assert!(Kernel::build(CutterGeometry::BullNose{diameter_model:0.1,corner_radius_model:0.06},0.025,4096).is_err());
     }
+    #[test] fn cones_and_vbit() {
+        let v=Kernel::build(CutterGeometry::VBit{diameter_model:0.1,included_angle_deg:90.0},0.025,4096).unwrap();
+        let f=Kernel::build(CutterGeometry::ConicalFlat{diameter_model:0.1,tip_diameter_model:0.025,included_angle_deg:90.0},0.025,4096).unwrap();
+        assert!((at(&v,1,0).unwrap()-0.0125).abs()<1e-12);
+        assert_eq!(at(&f,1,0),Some(0.0));
+        assert!((at(&f,2,0).unwrap()-0.025).abs()<1e-12);
+        assert_eq!(v.taps.len(),f.taps.len());
+    }
+    #[test] fn conical_ball_tangency() {
+        let r=0.025_f64; let a=std::f64::consts::FRAC_PI_4;
+        let t=r*a.cos(); let h=r*(1.0-a.sin());
+        let p=Profile::ConeBall{sphere:r,tangent:t,height:sphere_height(r,t),slope:1.0/a.tan()};
+        assert!((p.height(0.05,t)-h).abs()<1e-14);
+        let e=1e-7;
+        assert!(((p.height(0.05,t)-p.height(0.05,t-e))/e-1.0).abs()<1e-4);
+        assert!(((p.height(0.05,t+e)-p.height(0.05,t))/e-1.0).abs()<1e-8);
+        let k=Kernel::build(CutterGeometry::ConicalBall{diameter_model:0.1,tip_sphere_radius_model:r,included_angle_deg:90.0},0.025,4096).unwrap();
+        assert!((at(&k,1,0).unwrap()-sphere_height(r,0.0125)).abs()<1e-12);
+        assert!((at(&k,2,0).unwrap()-(h+0.0375-t)).abs()<1e-12);
+    }
+    #[test] fn invalid_cones() {
+        for angle in [0.0,180.0,f64::NAN,-1.0] {
+            assert!(Kernel::build(CutterGeometry::VBit{diameter_model:0.1,included_angle_deg:angle},0.025,4096).is_err());
+        }
+        assert!(Kernel::build(CutterGeometry::ConicalFlat{diameter_model:0.1,tip_diameter_model:0.1,included_angle_deg:90.0},0.025,4096).is_err());
+        assert!(Kernel::build(CutterGeometry::ConicalBall{diameter_model:0.1,tip_sphere_radius_model:0.1,included_angle_deg:90.0},0.025,4096).is_err());
+    }
+
 }
