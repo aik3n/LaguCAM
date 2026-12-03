@@ -420,6 +420,7 @@ pub struct NcPlaybackUi {
     playing: bool,
     speed: f64,
     last_update: Option<Instant>,
+    material_pending_since: Option<Instant>,
     visible: bool,
     show_cutter: bool,
     scene_renderer:
@@ -452,6 +453,7 @@ impl Default for NcPlaybackUi {
             playing: false,
             speed: 1.0,
             last_update: None,
+            material_pending_since: None,
             visible: true,
             show_cutter: true,
             scene_renderer: std::sync::Arc::new(egui::mutex::Mutex::new(None)),
@@ -473,6 +475,7 @@ impl NcPlaybackUi {
     }
 
     pub fn clear(&mut self) {
+        self.material_pending_since = None;
         self.compact_generated = false;
         self.compact_progressive = false;
         self.nc_text_version = self.nc_text_version.wrapping_add(1);
@@ -544,6 +547,7 @@ impl NcPlaybackUi {
     }
 
     fn invalidate_derived(&mut self, message: &str) {
+        self.material_pending_since = None;
         self.material.clear(); // Cancela los calculos en segundo plano.
         self.verification = None;
         self.verify_message.clear();
@@ -620,7 +624,17 @@ impl NcPlaybackUi {
     }
 
     pub fn processing_progress(&self) -> Option<(&'static str, Option<f32>)> {
-        if self.compact_active() { self.material.processing_progress() } else { None }
+        if !self.compact_active() {
+            return None;
+        }
+        self.material.processing_progress().or_else(|| {
+            (self.compact_progressive && !self.playing
+                && self.material.cursor_update_pending(self.playhead)
+                && self.material_pending_since.is_some_and(|since| {
+                    since.elapsed() >= Duration::from_millis(150)
+                }))
+                .then_some(("Actualizando simulacion", None))
+        })
     }
 
     pub fn close_compact(&mut self) {
@@ -788,6 +802,16 @@ impl NcPlaybackUi {
                 self.message.clear();
             }
             ctx.request_repaint();
+        }
+        // El indicador sigue el material confirmado, no el movimiento del slider.
+        // Durante Play el pequeno desfase es normal y no debe generar parpadeos.
+        if self.compact_progressive && !self.playing
+            && self.material.cursor_update_pending(self.playhead)
+        {
+            self.material_pending_since.get_or_insert_with(Instant::now);
+            ctx.request_repaint_after(Duration::from_millis(24));
+        } else {
+            self.material_pending_since = None;
         }
         close
     }

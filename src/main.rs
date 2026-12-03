@@ -1235,54 +1235,15 @@ impl App {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.set_height(28.0);
         ui.horizontal(|ui| {
-            // Una sola tarea visible; las de mayor prioridad se muestran primero.
-            let cam = self.test_parallel.calculation_progress();
-            let material = self.nc_playback_ui.processing_progress();
-            let task = if self.busy() {
-                Some(("Importando STL".to_owned(), Some((self.progress.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 0.99)), 1))
-            } else if let Some(batch) = &self.batch_calculation {
-                let done = batch.completed();
-                let label = format!("Calculando CAM · {}/{}", (done + 1).min(batch.total), batch.total);
-                Some((label, cam.and_then(|(done, total, cancelling)| {
-                    if cancelling || total == 0 { None } else { Some((done as f32 / total as f32).clamp(0.0, 1.0)) }
-                }), 2))
-            } else if let Some((done, total, cancelling)) = cam {
-                let label = if cancelling { "Cancelando CAM" } else { "Calculando CAM" };
-                Some((label.to_owned(), if cancelling || total == 0 { None } else { Some((done as f32 / total as f32).clamp(0.0, 1.0)) }, if cancelling { 0 } else { 2 }))
-            } else if let Some((label, fraction)) = material {
-                Some((label.to_owned(), fraction, 3))
-            } else if self.sample_profile_job.is_some() {
-                Some(("Calculando perfiles".to_owned(), None, 0))
-            } else { None };
-            if let Some((label, fraction, action)) = task {
+            let task = self.nc_playback_ui.processing_progress().or_else(|| {
+                self.sample_profile_job.is_some().then_some(("Calculando perfiles", None))
+            });
+            if let Some((label, fraction)) = task {
                 ui.label(label);
                 if let Some(fraction) = fraction {
-                    let width = (ui.available_width() - 42.0).clamp(30.0, 180.0);
-                    ui.add(egui::ProgressBar::new(fraction).desired_width(width).show_percentage());
+                    ui.add(egui::ProgressBar::new(fraction).desired_width(180.0).show_percentage());
                 } else {
                     ui.spinner();
-                }
-                if action != 0 && crate::icons::button(ui, crate::icons::CLOSE, true, "Cancelar calculo").clicked() {
-                    match action {
-                        1 => {
-                            self.cancel.store(true, Ordering::Relaxed);
-                            self.renderer.lock().abort_upload();
-                            if self.receiving.is_none() {
-                                self.pending_success = None;
-                                self.pending_filename = None;
-                                self.message = stl::CANCELLED.into();
-                            } else {
-                                self.message = "Cancelando importación...".into();
-                            }
-                        }
-                        2 => {
-                            self.test_parallel.cancel_current_calculation();
-                            self.batch_calculation = None;
-                            self.pending_cam_command = None;
-                        }
-                        3 => self.nc_playback_ui.close_compact(),
-                        _ => {}
-                    }
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(80));
             } else if self.message.starts_with("ERROR") {
@@ -1290,13 +1251,82 @@ impl App {
             } else if self.test_parallel.calculation_message().starts_with("ERROR") {
                 ui.colored_label(egui::Color32::RED, self.test_parallel.calculation_message());
             }
-            // Conservar el aviso de cambios sin guardar, sin repetir la ruta del proyecto.
             if self.is_dirty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.colored_label(egui::Color32::YELLOW, "Cambios sin guardar");
                 });
             }
         });
+    }
+
+    // Una sola presentacion de progreso para tareas explicitas cancelables.
+    fn processing_content(ui: &mut egui::Ui, detail: &str, fraction: Option<f32>, cancelling: bool) -> bool {
+        ui.set_width(300.0);
+        if !detail.is_empty() {
+            ui.label(detail);
+        }
+        if cancelling {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Cancelando...");
+            });
+        } else if let Some(fraction) = fraction {
+            ui.add(egui::ProgressBar::new(fraction).desired_width(ui.available_width()).show_percentage());
+        } else {
+            ui.spinner();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_enabled(!cancelling, egui::Button::new("Cancelar")).clicked()
+        }).inner
+    }
+
+    fn show_processing(&mut self, ctx: &egui::Context) {
+        if self.busy() {
+            let cancelling = self.cancel.load(Ordering::Relaxed);
+            let fraction = (self.progress.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 0.99);
+            let detail = self.pending_filename.as_deref().unwrap_or("");
+            let cancel = egui::Modal::new(egui::Id::unique("lagucam_import_progress"))
+                .show(ctx, |ui| {
+                    ui.heading("Importando STL");
+                    Self::processing_content(ui, detail, Some(fraction), cancelling)
+                }).inner;
+            if cancel {
+                self.cancel.store(true, Ordering::Relaxed);
+                self.renderer.lock().abort_upload();
+                if self.receiving.is_none() {
+                    self.pending_success = None;
+                    self.pending_filename = None;
+                    self.message = stl::CANCELLED.into();
+                } else {
+                    self.message = "Cancelando importación...".into();
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(80));
+            return;
+        }
+        let cam = self.test_parallel.calculation_progress();
+        if cam.is_none() && self.batch_calculation.is_none() { return; }
+        let (fraction, cancelling) = cam.map_or((None, false), |(done, total, cancelling)| {
+            ((total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0)), cancelling)
+        });
+        let detail = self.batch_calculation.as_ref().map_or_else(String::new, |batch| {
+            format!("Operacion {} / {}", (batch.completed() + 1).min(batch.total), batch.total)
+        });
+        let mut cancel = false;
+        egui::Window::new("Calculando CAM")
+            .id(egui::Id::unique("lagucam_cam_progress"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 52.0))
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                cancel = Self::processing_content(ui, &detail, fraction, cancelling);
+            });
+        if cancel {
+            self.test_parallel.cancel_current_calculation();
+            self.batch_calculation = None;
+            self.pending_cam_command = None;
+        }
+        ctx.request_repaint_after(Duration::from_millis(80));
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui) {
@@ -1846,6 +1876,7 @@ impl eframe::App for App {
         self.post_ui.show(ui.ctx());
         self.machine_ui.show(ui.ctx());
         self.options.show(ui.ctx());
+        self.show_processing(ui.ctx());
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {

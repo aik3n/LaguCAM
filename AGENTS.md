@@ -28,7 +28,9 @@ Estas reglas se aplican a cualquier chat nuevo. La autoridad sobre alcance, acep
 - La simulación Heightfield es **orientativa**: no verifica colisiones, fijaciones, portaherramientas ni seguridad de máquina.
 - La interfaz comunica errores reales, advertencias e información sin confirmaciones de riesgo obligatorias para generar NC.
 - Diseño minimalista: evitar textos redundantes, estados evidentes por los controles y datos técnicos de diagnóstico en la interfaz habitual. Mostrar incidencias relevantes en contexto y usar tooltips para aclarar iconos.
-- Centralizar el estado de procesamiento en una barra inferior global de altura estable: progreso medido cuando exista, indicador de actividad cuando no, y cancelación solo si la tarea la admite. Evitar duplicar indicadores en los paneles.
+- Priorizar un CAM competitivo, robusto, multiplataforma y fácil de usar. Evaluar críticamente las propuestas según el producto final, justificar alternativas y evitar complejidad innecesaria.
+- Retirar código, recursos y mecanismos sustituidos; mantener una implementación por responsabilidad y evitar soluciones obsoletas o duplicadas.
+- Centralizar las tareas explícitas cancelables en un componente de ventana compartido: importación STL modal, cálculo CAM no modal, progreso medido o indicador indeterminado y botón textual Cancelar. La barra inferior de altura estable informa del procesamiento interno (incluida la simulación), sin botones de cancelación duplicados.
 - Documentar únicamente **el estado y el objetivo vigentes**, no el historial de iteraciones. Git conserva la historia.
 
 ## Relevo a otro chat

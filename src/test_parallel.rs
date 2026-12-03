@@ -44,7 +44,7 @@ use std::{
 // Protege la memoria del raster; el post NC conserva sus propios limites.
 const MAX_POINTS: usize = 1_000_000;
 const MAX_TRIANGLES: usize = 21_000_000;
-const ENGINE_BYTES: usize = 700 * 1024 * 1024;
+const ENGINE_BYTES: usize = 850 * 1024 * 1024;
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 type Parameters = ParallelTestParameters;
@@ -300,6 +300,7 @@ fn compute(
     cancelled: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<Outcome, String> {
+    let total_start = std::time::Instant::now();
     if cancelled.load(Ordering::Relaxed) {
         return Err("Calculo cancelado".into());
     }
@@ -317,6 +318,7 @@ fn compute(
         max_accounted_bytes: ENGINE_BYTES,
         cache_bytes: CACHE_BYTES,
     };
+    let prepare_start = std::time::Instant::now();
     let (mut engine, report) = match affine {
         Some(matrix) => ContactSolver::open_stl_transformed(path, limits, cancelled, matrix),
         None => ContactSolver::open_stl(path, limits, cancelled),
@@ -325,8 +327,18 @@ fn compute(
     if report.triangles != expected_triangles as usize {
         return Err("El numero de triangulos del STL no coincide con el modelo abierto".into());
     }
+    let prepare_secs = prepare_start.elapsed().as_secs_f64();
+    let contacts_start = std::time::Instant::now();
     let mut lines: Vec<Vec<Option<[f64; 3]>>> = Vec::with_capacity(plan.lines);
     let mut contacts = 0;
+    let mut total_nodes = 0_u64;
+    let mut total_candidates = 0_u64;
+    let mut total_block_reads = 0_u64;
+    let mut max_nodes = 0_usize;
+    let mut max_candidates = 0_usize;
+    let mut max_block_reads = 0_usize;
+    let mut blocks_queries = 0_u64;
+    let mut cached_queries = 0_u64;
     for line in 0..plan.lines {
         let mut row = Vec::with_capacity(plan.samples);
         for sample in 0..plan.samples {
@@ -338,6 +350,16 @@ fn compute(
             let hit = engine
                 .solve(request, cancelled)
                 .map_err(|e| format!("Error consultando contacto: {e}"))?;
+            total_nodes += hit.nodes_visited as u64;
+            total_candidates += hit.triangles_considered as u64;
+            total_block_reads += hit.physical_block_reads as u64;
+            max_nodes = max_nodes.max(hit.nodes_visited);
+            max_candidates = max_candidates.max(hit.triangles_considered);
+            max_block_reads = max_block_reads.max(hit.physical_block_reads);
+            match hit.mode {
+                cam_libre_visor::cam_geometry::stl::G16AccessMode::Blocks => blocks_queries += 1,
+                cam_libre_visor::cam_geometry::stl::G16AccessMode::Cached => cached_queries += 1,
+            }
             let point = hit.tip_z_model.map(|z| [x, y, z]);
             contacts += usize::from(point.is_some());
             row.push(point);
@@ -355,12 +377,16 @@ fn compute(
     {
         return Err("El archivo STL cambio durante el calculo".into());
     }
+    let contacts_secs = contacts_start.elapsed().as_secs_f64();
+    let trajectory_start = std::time::Instant::now();
     // G25.1: los huecos de contacto separan segmentos; nunca se inventan enlaces.
     let toolpath =
         Toolpath::from_contact_grid_with_pattern(lines, MAX_POINTS, plan.params.pass_pattern)
             .map_err(|error| format!("Error construyendo trayectoria CAM: {error}"))?;
     debug_assert_eq!(contacts, toolpath.contact_points);
     // G25.3: solo previsualizacion; ningun G0 real ni certificacion de colision.
+    let trajectory_secs = trajectory_start.elapsed().as_secs_f64();
+    let planning_start = std::time::Instant::now();
     let linked = PlannedToolpath::from_toolpath(
         &toolpath,
         plan.reference_z,
@@ -369,12 +395,33 @@ fn compute(
     )
     .map_err(|e| format!("Error planificando movimientos propuestos: {e}"))?;
     // La validacion es inmutable y trabaja con la secuencia final de movimientos.
+    let planning_secs = planning_start.elapsed().as_secs_f64();
+    let validation_start = std::time::Instant::now();
     let validation = validate_planned_toolpath(&linked);
     let conditions = plan.params.cutting_conditions();
     // La misma trayectoria validada y sus datos F/S forman la vista CAM comun.
     // La vista NO cambia ni recalcula movimientos; la salida sigue en mm/modelo.
     CamOperationView::new(&linked, &validation, conditions)
         .map_err(|e| format!("Condiciones CAM invalidas: {e}"))?;
+    let validation_secs = validation_start.elapsed().as_secs_f64();
+    let total_secs = total_start.elapsed().as_secs_f64();
+    let queries = plan.total();
+    let queries_per_sec = queries as f64 / contacts_secs.max(f64::MIN_POSITIVE);
+    let n = queries.max(1) as f64;
+    eprintln!(
+        "[CAM CONTACT] cutter={cutter:?} nodes_index={} memory={:?}\n[CAM CONTACT] nodes_total={} nodes_mean={:.1} nodes_max={} candidates_total={} candidates_mean={:.1} candidates_max={}\n[CAM CONTACT] block_reads_total={} block_reads_mean={:.1} block_reads_max={} mode_blocks={} mode_cached={}",
+        report.nodes, report.memory,
+        total_nodes, total_nodes as f64 / n, max_nodes,
+        total_candidates, total_candidates as f64 / n, max_candidates,
+        total_block_reads, total_block_reads as f64 / n, max_block_reads,
+        blocks_queries, cached_queries,
+    );
+    eprintln!(
+        "[CAM PERF] triangles={} passes={} samples_per_pass={} queries={} hits={}\n[CAM PERF] prepare_s={:.6} contacts_s={:.6} trajectory_s={:.6} planning_s={:.6} validation_s={:.6} total_s={:.6} queries_per_s={:.1}",
+        report.triangles, plan.lines, plan.samples, queries, contacts,
+        prepare_secs, contacts_secs, trajectory_secs, planning_secs, validation_secs,
+        total_secs, queries_per_sec,
+    );
     Ok(Outcome {
         toolpath,
         linked,

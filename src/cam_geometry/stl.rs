@@ -1,4 +1,4 @@
-//! Adaptador STL binario con índices de registros y BVH compacta en XY.
+//! Adaptador STL binario con índice espacial XY y cotas superiores Z conservadoras.
 //! El STL no se escribe ni se guarda una copia completa de sus triángulos.
 //! En Windows, el archivo permanece abierto sin compartir escritura/borrado.
 
@@ -106,6 +106,7 @@ struct PrimitiveRecord {
     xmax: f32,
     ymin: f32,
     ymax: f32,
+    zmax: f32,
     id: u32,
 }
 impl PrimitiveRecord {
@@ -123,6 +124,7 @@ impl PrimitiveRecord {
             xmax,
             ymin,
             ymax,
+            zmax: flat_z_upper([f64::from(t[0][2]), f64::from(t[1][2]), f64::from(t[2][2])]),
             id,
         }
     }
@@ -137,7 +139,8 @@ impl PrimitiveRecord {
         let mut xmax = f64::NEG_INFINITY;
         let mut ymin = f64::INFINITY;
         let mut ymax = f64::NEG_INFINITY;
-        for vertex in tri {
+        let mut heights = [0.0; 3];
+        for (i, vertex) in tri.iter().enumerate() {
             let point = [
                 f64::from(vertex[0]),
                 f64::from(vertex[1]),
@@ -148,6 +151,7 @@ impl PrimitiveRecord {
             xmax = xmax.max(p[0]);
             ymin = ymin.min(p[1]);
             ymax = ymax.max(p[1]);
+            heights[i] = p[2];
         }
         let values = [xmin, xmax, ymin, ymax];
         if values
@@ -161,6 +165,7 @@ impl PrimitiveRecord {
             xmax: (xmax as f32).next_up(),
             ymin: (ymin as f32).next_down(),
             ymax: (ymax as f32).next_up(),
+            zmax: flat_z_upper(heights),
             id,
         })
     }
@@ -174,6 +179,30 @@ impl PrimitiveRecord {
     }
     fn bounds(self) -> [f32; 4] {
         [self.xmin, self.xmax, self.ymin, self.ymax]
+    }
+}
+
+/// Cota de la Z maxima alcanzable por una fresa plana sin sobrematerial.
+/// Una combinacion baricentrica no supera el mayor vertice. Reservamos margen
+/// para las operaciones f64 de interpolacion; las caras horizontales son exactas.
+/// Convertir a f32 hacia arriba; infinito desactiva la poda para alturas extremas.
+fn flat_z_upper(heights: [f64; 3]) -> f32 {
+    let hi = heights[0].max(heights[1]).max(heights[2]);
+    let lo = heights[0].min(heights[1]).min(heights[2]);
+    let scale = hi.abs().max(lo.abs());
+    if scale > f64::from(f32::MAX) {
+        return f32::INFINITY;
+    }
+    let upper = if hi == lo {
+        hi
+    } else {
+        hi + 32.0 * f64::EPSILON * scale
+    };
+    let rounded = upper as f32;
+    if f64::from(rounded) < upper {
+        rounded.next_up()
+    } else {
+        rounded
     }
 }
 
@@ -215,15 +244,17 @@ const NO_CHILD: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug)]
 struct FileBvhNode {
     bounds: [f32; 4],
+    zmax: f32,
     left: u32,
     right: u32,
     start: u32,
     end: u32,
 }
 impl FileBvhNode {
-    fn leaf(bounds: [f32; 4], start: usize, end: usize) -> Self {
+    fn leaf(bounds: [f32; 4], zmax: f32, start: usize, end: usize) -> Self {
         Self {
             bounds,
+            zmax,
             left: NO_CHILD,
             right: NO_CHILD,
             start: start as u32,
@@ -1079,15 +1110,30 @@ impl FileBvh {
         while let Some(id) = stack.pop() {
             let node = self.nodes[id as usize];
             stats.nodes_visited += 1;
-            if !disk_could_intersect(node.bounds, x, y, radius) {
+            if stats.nodes_visited.is_multiple_of(1024) {
+                g17_check_cancel(Some(cancel))?;
+            }
+            if best.is_some_and(|z| f64::from(node.zmax) <= z)
+                || !disk_could_intersect(node.bounds, x, y, radius)
+            {
                 continue;
             }
             if node.left != NO_CHILD {
-                stack.push(node.right);
-                stack.push(node.left);
+                // LIFO: visitar primero la rama con mayor cota Z.
+                let left = self.nodes[node.left as usize].zmax;
+                let right = self.nodes[node.right as usize].zmax;
+                if left >= right {
+                    stack.push(node.right);
+                    stack.push(node.left);
+                } else {
+                    stack.push(node.left);
+                    stack.push(node.right);
+                }
             } else {
                 for p in &self.records[node.start as usize..node.end as usize] {
-                    if !disk_could_intersect(p.bounds(), x, y, radius) {
+                    if best.is_some_and(|z| f64::from(p.zmax) <= z)
+                        || !disk_could_intersect(p.bounds(), x, y, radius)
+                    {
                         continue;
                     }
                     stats.candidates += 1;
@@ -1466,11 +1512,13 @@ impl FileBvh {
         // Lectura de límites en bloques: una consulta de cancelación cada
         // ~262 144 primitivas examinadas a lo largo de TODO el árbol.
         let mut bounds = self.records[start].bounds();
+        let mut zmax = self.records[start].zmax;
         let mut i = start + 1;
         while i < end {
             let chunk_end = i.saturating_add(4096).min(end);
             for p in &self.records[i..chunk_end] {
                 bounds = union_f32_bounds(bounds, p.bounds());
+                zmax = zmax.max(p.zmax);
             }
             let traversed = chunk_end - i;
             stats.bounds_primitives += traversed as u64;
@@ -1485,7 +1533,7 @@ impl FileBvh {
         stats.bounds_primitives += 1;
         let node_idx = self.nodes.len();
         let node_id = u32::try_from(node_idx).map_err(|_| StlBvhError::ArithmeticRange)?;
-        self.nodes.push(FileBvhNode::leaf(bounds, start, end));
+        self.nodes.push(FileBvhNode::leaf(bounds, zmax, start, end));
         if end - start > BVH_LEAF_SIZE {
             let dx = f64::from(bounds[1]) - f64::from(bounds[0]);
             let dy = f64::from(bounds[3]) - f64::from(bounds[2]);
@@ -1551,6 +1599,65 @@ mod integration_tests {
             cancel_file: None,
         }
     }
+    #[test]
+    fn flat_z_pruning_matches_exhaustive_and_reduces_candidates() {
+        use crate::cam_geometry::flat_tip_height_mesh;
+        let triangles: Vec<[[f32; 3]; 3]> = (0..64)
+            .map(|i| {
+                let z = i as f32 - 40.0;
+                [[-3.0, -3.0, z], [3.0, -3.0, z], [0.0, 3.0, z]]
+            })
+            .collect();
+        let file = write_stl(&triangles);
+        let cancel = AtomicBool::new(false);
+        let (mut bvh, _) = FileBvh::build_g17_cancelable(&file.0, &control(), &cancel).unwrap();
+        bvh.configure_g16_auto_cache(G15_BLOCK_BYTES, 2_000_000).unwrap();
+        let mesh: Vec<[Vec3; 3]> = triangles.iter().map(|tri| {
+            tri.map(|v| Vec3 { x: v[0] as f64, y: v[1] as f64, z: v[2] as f64 })
+        }).collect();
+        let (z, stats, _, _) = bvh.query_g21_flat_cancelable(0.0, 0.0, 1.0, &cancel).unwrap();
+        assert_eq!(z, flat_tip_height_mesh(&mesh, 0.0, 0.0, 1.0).unwrap());
+        assert_eq!(z, Some(23.0));
+        assert!(stats.candidates < triangles.len() / 2, "{stats:?}");
+        assert_eq!(bvh.query_g21_flat_cancelable(20.0, 20.0, 1.0, &cancel).unwrap().0, None);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(bvh.query_g21_flat_cancelable(0.0, 0.0, 1.0, &cancel), Err(StlBvhError::Cancelled)));
+    }
+
+    #[test]
+    fn flat_z_pruning_matches_transformed_slopes() {
+        use crate::cam_geometry::flat_tip_height_mesh;
+        let triangles: Vec<[[f32; 3]; 3]> = (0..48)
+            .map(|i| {
+                let x = (i % 8) as f32 - 4.0;
+                let z = (i / 8) as f32 - 3.0;
+                [[x, -2.0, z], [x + 1.5, -2.0, z + 0.75], [x, 2.0, z - 1.25]]
+            }).collect();
+        let affine = GeometryAffine {
+            columns: [[1.0, 0.0, 0.125], [0.0, 1.0, -0.25], [0.0, 0.0, -1.0]],
+            offset: [0.125, -0.5, -0.1],
+        };
+        let file = write_stl(&triangles);
+        let cancel = AtomicBool::new(false);
+        let (mut bvh, _) = FileBvh::build_g17_cancelable_transformed(&file.0, &control(), &cancel, affine).unwrap();
+        bvh.configure_g16_auto_cache(G15_BLOCK_BYTES, 2_000_000).unwrap();
+        let mesh: Vec<[Vec3; 3]> = triangles.iter().map(|tri| {
+            tri.map(|v| {
+                let p = affine.transform_point(v.map(f64::from)).unwrap();
+                Vec3 { x: p[0], y: p[1], z: p[2] }
+            })
+        }).collect();
+        for x in [-5.0, -3.0, -0.125, 0.0, 2.75, 4.0, 8.0] {
+            for y in [-3.0, -0.5, 1.0, 3.0] {
+                for radius in [0.125, 0.5, 2.0] {
+                    let expected = flat_tip_height_mesh(&mesh, x, y, radius).unwrap();
+                    let actual = bvh.query_g21_flat_cancelable(x, y, radius, &cancel).unwrap().0;
+                    assert_eq!(actual, expected, "x={x} y={y} r={radius}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn g16_selector_uses_candidate_count_and_warmth_not_radius() {
         assert_eq!(g16_choose_mode(100, 0), G16AccessMode::Blocks);

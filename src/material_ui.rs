@@ -206,6 +206,13 @@ impl MaterialUi {
         }
     }
 
+    /// Diferencia entre el cursor solicitado y el ultimo material recibido.
+    pub fn cursor_update_pending(&self, requested: f64) -> bool {
+        self.visible && self.sparse_runtime.is_some()
+            && !self.message.starts_with("ERROR")
+            && self.sparse_display_cursor != requested
+    }
+
     pub fn compact_status(&self) -> String {
         if let Some(job) = &self.job {
             return format!(

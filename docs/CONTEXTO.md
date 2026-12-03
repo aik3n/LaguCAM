@@ -72,6 +72,12 @@ Se ha observado anteriormente que `cargo test --locked --all-targets` puede fall
 
 ## 6. Próxima prioridad de trabajo
 
+**Prioridad principal: rendimiento y escalabilidad del núcleo CAM.** El acabado paralelo debe admitir separaciones entre pasadas de 0,1 mm o inferiores en modelos grandes. La separación transversal y el paso longitudinal son independientes; no confundirlos con la tolerancia geométrica ni con la resolución de simulación. El límite actual de 1.000.000 de consultas es provisional y no debe elevarse sin evaluar la memoria y los límites de toda la cadena CAM/NC.
+
+Objetivos de desarrollo (no capacidades acreditadas): medir las fases del cálculo; reutilizar el índice BVH con invalidación correcta; separar estado mutable de consultas e índice compartido para paralelizar; procesar bloques ordenados con memoria acotada; revisar almacenamiento, planificación, NC, visor y simulación; estudiar muestreo adaptativo con control del error geométrico. Preservar precisión, determinismo, cancelación y portabilidad. Comparar resultados geométricos y tiempos antes y después de cada optimización. Las mediciones de desarrollo se mantienen fuera de la interfaz habitual.
+
+Validaciones pendientes del simulador:
+
 1. **Comprobar en Windows** las dos vistas Heightfield con el mismo NC: que el resultado final sea consistente con el final de la reproducción.
 2. Medir en STL reales grandes **tiempo de cálculo, memoria y FPS**, separados por CPU del cálculo de material y GPU/visor. Anotar tamaño de bruto, paso XY, herramienta y número de movimientos.
 3. Corregir primero defectos reproducibles (saltos de cursor, actualizaciones de tiles, comportamiento al cancelar o cambiar operación), preservando los contratos y sin rediseñar por defecto la tecnología.
