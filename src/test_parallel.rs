@@ -22,7 +22,7 @@ use cam_libre_visor::cam_geometry::{
     service::ContactEngineLimits,
     stl::GeometryAffine,
 };
-use cam_libre_visor::toolpath::{RasterPattern, Toolpath};
+use cam_libre_visor::toolpath::{ContactRasterBuilder, RasterPattern, Toolpath};
 use cam_libre_visor::toolpath_links::{PlannedMoveKind, PlannedToolpath};
 use cam_libre_visor::toolpath_validation::{Severity, ValidationReport, validate_planned_toolpath};
 use eframe::egui;
@@ -40,9 +40,14 @@ use std::{
     time::Duration,
 };
 
-// Presupuesto superior a la cuota experimental de 12.000 consultas.
-// Protege la memoria del raster; el post NC conserva sus propios limites.
-const MAX_POINTS: usize = 1_000_000;
+// Presupuesto estimado POR operacion; no es una garantia de RSS ni de RAM libre.
+// Incluye margen para segmentos dispersos, puntos, movimientos y crecimiento de Vec.
+// El BVH se libera antes de reservar los movimientos planificados.
+const CAM_PATH_BUDGET_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const CAM_ESTIMATED_BYTES_PER_QUERY: usize = 384;
+const MAX_POINTS: usize = CAM_PATH_BUDGET_BYTES / CAM_ESTIMATED_BYTES_PER_QUERY;
+// Solo visualizacion: nunca modifica los contactos ni los movimientos NC.
+const CAM_PREVIEW_MOVE_BUDGET: usize = 50_000;
 const MAX_TRIANGLES: usize = 21_000_000;
 const ENGINE_BYTES: usize = 850 * 1024 * 1024;
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -64,7 +69,7 @@ fn count_positions(span: f64, step: f64) -> Result<usize, String> {
     }
     let segments = (span / step).ceil().max(1.0);
     if !segments.is_finite() || segments > MAX_POINTS as f64 {
-        return Err("Paso demasiado pequeno: demasiados puntos".into());
+        return Err("Una pasada supera el presupuesto de memoria CAM".into());
     }
     Ok(segments as usize + 1)
 }
@@ -103,12 +108,15 @@ impl SamplingPlan {
         let across_span = bounds.max[across] - bounds.min[across];
         let lines = count_positions(across_span, params.stepover)?;
         let samples = count_positions(along_span, params.longitudinal)?;
-        if lines
-            .checked_mul(samples)
-            .is_none_or(|total| total > MAX_POINTS)
-        {
+        let total = lines.checked_mul(samples)
+            .ok_or("Numero de consultas fuera del rango aritmetico")?;
+        let estimated_bytes = total.checked_mul(CAM_ESTIMATED_BYTES_PER_QUERY)
+            .ok_or("Presupuesto CAM fuera del rango aritmetico")?;
+        if estimated_bytes > CAM_PATH_BUDGET_BYTES {
             return Err(format!(
-                "El muestreo supera el limite tecnico actual ({MAX_POINTS} consultas)"
+                "Memoria CAM estimada: {:.2} GiB para {total} consultas; presupuesto por operacion: {:.2} GiB",
+                estimated_bytes as f64 / 1073741824.0,
+                CAM_PATH_BUDGET_BYTES as f64 / 1073741824.0,
             ));
         }
         let radius = params.diameter / 2.0;
@@ -329,7 +337,9 @@ fn compute(
     }
     let prepare_secs = prepare_start.elapsed().as_secs_f64();
     let contacts_start = std::time::Instant::now();
-    let mut lines: Vec<Vec<Option<[f64; 3]>>> = Vec::with_capacity(plan.lines);
+    let mut builder = ContactRasterBuilder::new(plan.lines, plan.samples, MAX_POINTS, plan.params.pass_pattern)
+        .map_err(|error| format!("Error preparando trayectoria CAM: {error}"))?;
+    let mut assembly_time = Duration::ZERO;
     let mut contacts = 0;
     let mut total_nodes = 0_u64;
     let mut total_candidates = 0_u64;
@@ -340,7 +350,9 @@ fn compute(
     let mut blocks_queries = 0_u64;
     let mut cached_queries = 0_u64;
     for line in 0..plan.lines {
-        let mut row = Vec::with_capacity(plan.samples);
+        let mut row = Vec::new();
+        row.try_reserve_exact(plan.samples)
+            .map_err(|_| "Memoria insuficiente para una pasada CAM".to_string())?;
         for sample in 0..plan.samples {
             if cancelled.load(Ordering::Relaxed) {
                 return Err("Calculo cancelado".into());
@@ -365,7 +377,10 @@ fn compute(
             row.push(point);
             progress.fetch_add(1, Ordering::Relaxed);
         }
-        lines.push(row);
+        let assembly_start = std::time::Instant::now();
+        builder.push_row(row)
+            .map_err(|error| format!("Error construyendo trayectoria CAM: {error}"))?;
+        assembly_time += assembly_start.elapsed();
     }
     if cancelled.load(Ordering::Relaxed) {
         return Err("Calculo cancelado".into());
@@ -377,15 +392,15 @@ fn compute(
     {
         return Err("El archivo STL cambio durante el calculo".into());
     }
-    let contacts_secs = contacts_start.elapsed().as_secs_f64();
+    let contacts_secs = contacts_start.elapsed().saturating_sub(assembly_time).as_secs_f64();
     let trajectory_start = std::time::Instant::now();
-    // G25.1: los huecos de contacto separan segmentos; nunca se inventan enlaces.
-    let toolpath =
-        Toolpath::from_contact_grid_with_pattern(lines, MAX_POINTS, plan.params.pass_pattern)
-            .map_err(|error| format!("Error construyendo trayectoria CAM: {error}"))?;
+    let toolpath = builder.finish()
+        .map_err(|error| format!("Error construyendo trayectoria CAM: {error}"))?;
+    // El ensamblado incremental conserva los huecos y el orden de las pasadas.
     debug_assert_eq!(contacts, toolpath.contact_points);
     // G25.3: solo previsualizacion; ningun G0 real ni certificacion de colision.
-    let trajectory_secs = trajectory_start.elapsed().as_secs_f64();
+    let trajectory_secs = (assembly_time + trajectory_start.elapsed()).as_secs_f64();
+    drop(engine);
     let planning_start = std::time::Instant::now();
     let linked = PlannedToolpath::from_toolpath(
         &toolpath,
@@ -1458,8 +1473,9 @@ impl TestParallelPanel {
             let red = egui::Color32::from_rgb(244, 66, 76);
             // Pintar primero enlaces propuestos azules y despues movimientos
             // controlados rojos. No implican que un G0 sea seguro en maquina.
+            let stride = result.linked.moves.len().div_ceil(CAM_PREVIEW_MOVE_BUDGET).max(1);
             for rapid_pass in [true, false] {
-                for movement in &result.linked.moves {
+                for movement in result.linked.moves.iter().step_by(stride) {
                     let rapid = movement.kind == PlannedMoveKind::RapidTraverse;
                     if rapid != rapid_pass {
                         continue;
@@ -1602,17 +1618,26 @@ mod tests {
     }
 
     #[test]
+    fn full_resolution_sampling_exceeds_one_million() {
+        let plan = SamplingPlan::new(
+            Bounds { min: [0.0, 0.0, 0.0], max: [300.0, 300.0, 10.0] },
+            Parameters { diameter: 0.1, stepover: 0.1, longitudinal: 0.1, ..Default::default() },
+        ).unwrap();
+        assert_eq!(plan.total(), 9_006_001);
+    }
+
+    #[test]
     fn excessive_sampling_is_still_rejected_before_allocation() {
         let error = SamplingPlan::new(
             bounds(),
             Parameters {
-                stepover: 0.01,
+                stepover: 0.001,
                 longitudinal: 0.001,
                 ..Default::default()
             },
         )
         .unwrap_err();
-        assert!(error.contains("limite tecnico"));
+        assert!(error.contains("presupuesto"));
     }
 
     #[test]

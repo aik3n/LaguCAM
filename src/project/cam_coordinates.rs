@@ -12,7 +12,6 @@ use crate::{
 use cam_libre_visor::{
     cam_contract::{CamOperationView, CamUnits},
     toolpath_links::{PlannedMoveKind, PlannedToolpath},
-    toolpath_validation::MAX_VALIDATION_MOVES,
 };
 use std::fmt;
 
@@ -24,8 +23,7 @@ pub enum WorkCoordinateError {
     UnsupportedTilt,
     InvalidPoint,
     ArithmeticOverflow,
-    #[allow(dead_code, reason = "F1.2: reservado para conversion de trayectorias")]
-    TooManyMoves,
+    AllocationFailed,
 }
 
 impl fmt::Display for WorkCoordinateError {
@@ -39,7 +37,7 @@ impl fmt::Display for WorkCoordinateError {
             ),
             Self::InvalidPoint => f.write_str("Punto CAM con coordenadas no finitas"),
             Self::ArithmeticOverflow => f.write_str("Conversion del punto CAM fuera del rango numerico"),
-            Self::TooManyMoves => f.write_str("Demasiados movimientos CAM para convertir"),
+            Self::AllocationFailed => f.write_str("Memoria insuficiente para convertir movimientos CAM"),
         }
     }
 }
@@ -137,10 +135,9 @@ impl WorkFrame {
         reason = "F1.2: conversion completa pendiente de integracion"
     )]
     pub fn convert(&self, path: &PlannedToolpath) -> Result<WorkToolpath, WorkCoordinateError> {
-        if path.moves.len() > MAX_VALIDATION_MOVES {
-            return Err(WorkCoordinateError::TooManyMoves);
-        }
-        let mut moves = Vec::with_capacity(path.moves.len());
+        let mut moves = Vec::new();
+        moves.try_reserve_exact(path.moves.len())
+            .map_err(|_| WorkCoordinateError::AllocationFailed)?;
         for movement in &path.moves {
             moves.push(WorkMove {
                 kind: movement.kind,

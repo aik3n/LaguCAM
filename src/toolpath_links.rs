@@ -41,6 +41,7 @@ pub enum PlanningError {
     InvalidHeights,
     NonFiniteContact,
     ArithmeticRange,
+    InsufficientMemory,
 }
 
 impl fmt::Display for PlanningError {
@@ -51,6 +52,7 @@ impl fmt::Display for PlanningError {
             }
             Self::NonFiniteContact => f.write_str("Contacto CAM no finito o vacio"),
             Self::ArithmeticRange => f.write_str("Alturas CAM fuera de rango aritmetico"),
+            Self::InsufficientMemory => f.write_str("Memoria insuficiente para movimientos CAM"),
         }
     }
 }
@@ -98,7 +100,13 @@ impl PlannedToolpath {
             return Err(PlanningError::ArithmeticRange);
         }
 
+        // Cada segmento tiene N-1 cortes, cuatro movimientos verticales y
+        // como maximo una travesia. Reservar una sola vez evita duplicar capacidad.
+        let upper = path.segments.iter().try_fold(0usize, |total, segment| {
+            total.checked_add(segment.points.len().checked_add(4)?)
+        }).ok_or(PlanningError::ArithmeticRange)?;
         let mut moves = Vec::new();
+        moves.try_reserve_exact(upper).map_err(|_| PlanningError::InsufficientMemory)?;
         let mut previous_safe: Option<[f64; 3]> = None;
         for segment in &path.segments {
             let first = segment.points[0];

@@ -6,7 +6,10 @@
 use crate::nc_contract::{NcEventKind, NcMotionKind, NcSpindleMode, NcTrace};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-pub const MAX_SIM_MOVES: usize = 100_000;
+// Presupuesto de segmentos de la simulacion dispersa; el motor denso antiguo
+// conserva su limite de trabajo independiente.
+pub const MAX_SIM_MOVES: usize = (1024 * 1024 * 1024) / std::mem::size_of::<CutSegment>();
+const MAX_DENSE_SIM_MOVES: usize = 100_000;
 
 const MAX_SWEEP_SAMPLES: usize = 8_000_000;
 
@@ -85,7 +88,15 @@ pub fn segments_from_trace(
 ) -> Result<Vec<CutSegment>, String> {
     trace.validate().map_err(|error| error.to_string())?;
     let mut spindle_on = trace.initial.spindle_mode != NcSpindleMode::Stopped;
+    let motion_count = trace.events.iter()
+        .filter(|event| matches!(event.kind, NcEventKind::Motion(_)))
+        .count();
+    if motion_count > MAX_SIM_MOVES {
+        return Err("Los segmentos NC superan el presupuesto de 1 GiB de simulacion".into());
+    }
     let mut segments = Vec::new();
+    segments.try_reserve_exact(motion_count)
+        .map_err(|_| "Memoria insuficiente para preparar los segmentos NC".to_owned())?;
     for event in &trace.events {
         match event.kind {
             NcEventKind::Spindle(mode) => spindle_on = mode != NcSpindleMode::Stopped,
@@ -98,7 +109,7 @@ pub fn segments_from_trace(
             NcEventKind::Motion(motion) => {
                 if segments.len() >= MAX_SIM_MOVES {
                     return Err(
-                        "Programa NC demasiado largo para el prototipo de simulacion".into(),
+                        "Los segmentos NC superan el presupuesto de 1 GiB de simulacion".into(),
                     );
                 }
                 let from_model_mm = to_model(motion.from_work_mm)?;
@@ -250,7 +261,7 @@ impl MaterialHeightfield {
     ) -> Result<Self, String> {
         stock.validate()?;
         cutter.validate()?;
-        if !(128..=1024).contains(&resolution) || segments.len() > MAX_SIM_MOVES {
+        if !(128..=1024).contains(&resolution) || segments.len() > MAX_DENSE_SIM_MOVES {
             return Err("Resolucion fuera de 128..1024 o demasiados movimientos NC".into());
         }
         let side = stock.size_mm[0].max(stock.size_mm[1]);

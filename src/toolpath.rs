@@ -102,70 +102,104 @@ impl Toolpath {
         max_samples: usize,
         pattern: RasterPattern,
     ) -> Result<Self, ToolpathError> {
-        if rows.is_empty() || rows[0].is_empty() {
+        let samples = rows.first().map_or(0, Vec::len);
+        let mut builder = ContactRasterBuilder::new(rows.len(), samples, max_samples, pattern)?;
+        for row in rows {
+            builder.push_row(row)?;
+        }
+        builder.finish()
+    }
+}
+
+/// Ensambla pasadas consecutivas sin conservar la rejilla de contactos completa.
+/// Cada fila llega en orden de muestreo original; el patron decide su visita.
+pub struct ContactRasterBuilder {
+    path: Toolpath,
+    next_pass: usize,
+}
+
+impl ContactRasterBuilder {
+    pub fn new(
+        raster_passes: usize,
+        samples_per_pass: usize,
+        max_samples: usize,
+        pattern: RasterPattern,
+    ) -> Result<Self, ToolpathError> {
+        if raster_passes == 0 || samples_per_pass == 0 {
             return Err(ToolpathError::EmptyRaster);
         }
-        let raster_passes = rows.len();
-        let samples_per_pass = rows[0].len();
         let total = raster_passes
             .checked_mul(samples_per_pass)
             .ok_or(ToolpathError::ArithmeticRange)?;
         if max_samples == 0 || total > max_samples {
             return Err(ToolpathError::SampleLimitExceeded);
         }
-        let mut segments = Vec::new();
-        let mut contact_points = 0usize;
-        for (pass_index, mut row) in rows.into_iter().enumerate() {
-            if row.len() != samples_per_pass {
-                return Err(ToolpathError::NonRectangularRaster);
-            }
-            let reverse = pattern == RasterPattern::Zigzag && pass_index % 2 == 1;
-            if reverse {
-                row.reverse();
-            }
-            let mut active: Option<MotionSegment> = None;
-            for (visit_index, hit) in row.into_iter().enumerate() {
-                // Este indice referencia siempre la muestra XY del raster original.
-                let sample_index = if reverse {
-                    samples_per_pass - 1 - visit_index
-                } else {
-                    visit_index
-                };
-                match hit {
-                    Some(position) => {
-                        if !position.iter().all(|coordinate| coordinate.is_finite()) {
-                            return Err(ToolpathError::NonFinitePoint);
-                        }
-                        contact_points += 1; // <= total <= max_samples
-                        if let Some(segment) = &mut active {
-                            segment.points.push(position);
-                        } else {
-                            active = Some(MotionSegment {
-                                kind: MotionKind::Cutting,
-                                pass_index,
-                                first_sample: sample_index,
-                                points: vec![position],
-                            });
-                        }
+        Ok(Self {
+            path: Toolpath {
+                segments: Vec::new(),
+                pattern,
+                raster_passes,
+                samples_per_pass,
+                contact_points: 0,
+            },
+            next_pass: 0,
+        })
+    }
+
+    pub fn push_row(&mut self, mut row: Vec<Option<[f64; 3]>>) -> Result<(), ToolpathError> {
+        let pass_index = self.next_pass;
+        let samples_per_pass = self.path.samples_per_pass;
+        if pass_index >= self.path.raster_passes || row.len() != samples_per_pass {
+            return Err(ToolpathError::NonRectangularRaster);
+        }
+        // Validar antes de mutar el ensamblador: una fila invalida no deja un tramo parcial.
+        if row.iter().flatten().any(|p| p.iter().any(|v| !v.is_finite())) {
+            return Err(ToolpathError::NonFinitePoint);
+        }
+        let reverse = self.path.pattern == RasterPattern::Zigzag && pass_index % 2 == 1;
+        if reverse {
+            row.reverse();
+        }
+        let mut active: Option<MotionSegment> = None;
+        for (visit_index, hit) in row.into_iter().enumerate() {
+            let sample_index = if reverse {
+                samples_per_pass - 1 - visit_index
+            } else {
+                visit_index
+            };
+            match hit {
+                Some(position) => {
+                    self.path.contact_points += 1;
+                    if let Some(segment) = &mut active {
+                        segment.points.push(position);
+                    } else {
+                        active = Some(MotionSegment {
+                            kind: MotionKind::Cutting,
+                            pass_index,
+                            first_sample: sample_index,
+                            points: vec![position],
+                        });
                     }
-                    None => {
-                        if let Some(segment) = active.take() {
-                            segments.push(segment);
-                        }
+                }
+                None => {
+                    if let Some(segment) = active.take() {
+                        self.path.segments.push(segment);
                     }
                 }
             }
-            if let Some(segment) = active.take() {
-                segments.push(segment);
-            }
         }
-        Ok(Self {
-            segments,
-            pattern,
-            raster_passes,
-            samples_per_pass,
-            contact_points,
-        })
+        if let Some(segment) = active.take() {
+            self.path.segments.push(segment);
+        }
+        self.next_pass += 1;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Toolpath, ToolpathError> {
+        if self.next_pass != self.path.raster_passes {
+            return Err(ToolpathError::NonRectangularRaster);
+        }
+        Ok(self.path)
     }
 }
 
@@ -175,6 +209,36 @@ mod tests {
 
     fn hit(x: f64, z: f64) -> Option<[f64; 3]> {
         Some([x, 0.0, z])
+    }
+
+    #[test]
+    fn incremental_raster_preserves_gaps_and_reverse_sample_indices() {
+        let mut builder = ContactRasterBuilder::new(3, 4, 12, RasterPattern::Zigzag).unwrap();
+        builder.push_row(vec![hit(0.0, 1.0), None, hit(2.0, 2.0), hit(3.0, 3.0)]).unwrap();
+        builder.push_row(vec![hit(0.0, 4.0), hit(1.0, 5.0), None, hit(3.0, 6.0)]).unwrap();
+        builder.push_row(vec![None; 4]).unwrap();
+        let path = builder.finish().unwrap();
+        assert_eq!(path.contact_points, 6);
+        assert_eq!(path.raster_passes, 3);
+        assert_eq!(path.samples_per_pass, 4);
+        assert_eq!(path.segments.iter().map(|s| (s.pass_index, s.first_sample, s.points.clone())).collect::<Vec<_>>(), vec![
+            (0, 0, vec![[0.0, 0.0, 1.0]]),
+            (0, 2, vec![[2.0, 0.0, 2.0], [3.0, 0.0, 3.0]]),
+            (1, 3, vec![[3.0, 0.0, 6.0]]),
+            (1, 1, vec![[1.0, 0.0, 5.0], [0.0, 0.0, 4.0]]),
+        ]);
+    }
+
+    #[test]
+    fn incremental_raster_rejects_bad_rows_without_partial_commit() {
+        let mut builder = ContactRasterBuilder::new(1, 2, 2, RasterPattern::Unidirectional).unwrap();
+        assert_eq!(builder.push_row(vec![None]), Err(ToolpathError::NonRectangularRaster));
+        assert_eq!(builder.push_row(vec![hit(0.0, 1.0), hit(1.0, f64::NAN)]), Err(ToolpathError::NonFinitePoint));
+        builder.push_row(vec![hit(0.0, 1.0), None]).unwrap();
+        assert_eq!(builder.push_row(vec![None; 2]), Err(ToolpathError::NonRectangularRaster));
+        assert_eq!(builder.finish().unwrap().contact_points, 1);
+        let incomplete = ContactRasterBuilder::new(2, 2, 4, RasterPattern::Unidirectional).unwrap();
+        assert_eq!(incomplete.finish(), Err(ToolpathError::NonRectangularRaster));
     }
 
     #[test]

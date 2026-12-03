@@ -13,7 +13,7 @@
 
 use crate::cam_contract::ConfiguredCuttingConditions;
 use crate::cam_plan::{BatchPlan, plan_batch, plan_single};
-use crate::nc_contract::NcUnits;
+use crate::nc_contract::{MAX_NC_TEXT_BYTES, NcUnits};
 use crate::toolpath_links::PlannedMoveKind;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -21,8 +21,8 @@ use std::fmt;
 pub use crate::cam_plan::{CamBatchOperation as PostBatchOperation, CamMove as PostMove};
 
 pub const POST_PROFILE_VERSION: u32 = 1;
-pub const MAX_POST_MOVES: usize = 1_000_000;
-const MAX_NC_BYTES: usize = 64 * 1024 * 1024;
+// Presupuesto de la representacion de entrada al post, no de todo el CAM.
+pub const MAX_POST_MOVES: usize = (1024 * 1024 * 1024) / std::mem::size_of::<PostMove>();
 const MAX_CUSTOM_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,7 +257,7 @@ impl fmt::Display for PostError {
             Self::InvalidCustomCommands => "Start/End contienen caracteres o lineas invalidos",
             Self::InvalidCuttingConditions => "Avance F o velocidad S no validos",
             Self::EmptyToolpath => "No hay movimientos CAM para postprocesar",
-            Self::TooManyMoves => "Demasiados movimientos CAM para postprocesar",
+            Self::TooManyMoves => "Los movimientos CAM superan el presupuesto de 1 GiB del postprocesador",
             Self::InvalidToolNumber => "Numero de herramienta CNC invalido (T1..T9999)",
             Self::UnsupportedToolChange => {
                 "El postprocesador global no tiene M6 habilitado: configuralo solo si el controlador admite Tn M6"
@@ -273,7 +273,7 @@ impl fmt::Display for PostError {
             Self::ZeroLengthMotion => "Movimiento CAM de longitud nula",
             Self::RoundedMotionLost => "La precision NC hace desaparecer un movimiento CAM",
             Self::NumericRange => "Valor NC fuera de rango representable",
-            Self::OutputTooLarge => "El programa NC supera el limite de salida",
+            Self::OutputTooLarge => "El programa NC supera el presupuesto de 512 MiB o no hay memoria para reservarlo",
         };
         f.write_str(label)
     }
@@ -376,9 +376,16 @@ impl NcWriter {
             .text
             .len()
             .checked_add(bytes)
-            .is_none_or(|n| n > MAX_NC_BYTES)
+            .is_none_or(|n| n > MAX_NC_TEXT_BYTES)
         {
             return Err(PostError::OutputTooLarge);
+        }
+        let required = self.text.len() + bytes; // comprobado arriba
+        if required > self.text.capacity() {
+            let target = self.text.capacity().saturating_mul(2)
+                .max(required).min(MAX_NC_TEXT_BYTES);
+            self.text.try_reserve_exact(target - self.text.len())
+                .map_err(|_| PostError::OutputTooLarge)?;
         }
         self.text.push_str(&numbering);
         self.text.push_str(self.line_ending);
@@ -689,6 +696,42 @@ mod batch_generation_tests {
             tool_number: t,
             clearance_z_work_mm: z,
         }
+    }
+
+    // Regresion integral: superar el antiguo millon sin saltarse la interpretacion.
+    #[test]
+    fn large_nc_roundtrip_above_legacy_limits() {
+        use crate::nc_contract::{NcDistanceMode, NcEventKind, NcInitialState, NcSpindleMode};
+        use crate::nc_interpreter::interpret_program;
+        let count = 1_000_001usize;
+        let moves: Vec<PostMove> = (0..count)
+            .map(|i| PostMove {
+                kind: PlannedMoveKind::Cutting,
+                from_work_mm: [(i % 2) as f64, 0.0, 0.0],
+                to_work_mm: [((i + 1) % 2) as f64, 0.0, 0.0],
+                pass_index: 0,
+            })
+            .collect();
+        let nc = generate_program(
+            &PostProcessorProfile::grbl_3axis_mm(),
+            PostInput { moves_work_mm: &moves, conditions: conditions(100.0, 8000.0) },
+        ).unwrap();
+        assert_eq!(nc.cam_move_count, count);
+        drop(moves);
+        let trace = interpret_program(&nc.text, NcInitialState {
+            position_work_mm: nc.required_first_move_position_work_mm,
+            units: NcUnits::Millimeters,
+            distance_mode: NcDistanceMode::Absolute,
+            feed_mm_min: None,
+            spindle_rpm: None,
+            spindle_mode: NcSpindleMode::Stopped,
+            tool_number: None,
+        }).unwrap();
+        assert_eq!(trace.events.iter().filter(|e| matches!(e.kind, NcEventKind::Motion(_))).count(), count);
+        let segments = crate::material_sim::segments_from_trace(&trace, Ok).unwrap();
+        assert_eq!(segments.len(), count);
+        assert_eq!(segments.first().unwrap().from_model_mm, [0.0, 0.0, 0.0]);
+        assert_eq!(segments.last().unwrap().to_model_mm, [1.0, 0.0, 0.0]);
     }
 
     #[test]

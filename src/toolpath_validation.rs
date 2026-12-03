@@ -6,7 +6,6 @@
 
 use crate::toolpath_links::{PlannedMove, PlannedMoveKind, PlannedToolpath};
 
-pub const MAX_VALIDATION_MOVES: usize = 1_000_000;
 const MAX_ISSUES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,7 +17,6 @@ pub enum Severity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IssueCode {
     InvalidHeights,
-    TooManyMoves,
     EmptyOperation,
     NoCutting,
     InvalidCoordinates,
@@ -119,17 +117,7 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
         );
         return report;
     }
-    if path.moves.len() > MAX_VALIDATION_MOVES {
-        report.error(
-            IssueCode::TooManyMoves,
-            None,
-            format!(
-                "{} movimientos: limite {MAX_VALIDATION_MOVES}",
-                path.moves.len()
-            ),
-        );
-        return report;
-    }
+
     if path.moves.is_empty() {
         report.warning(
             IssueCode::EmptyOperation,

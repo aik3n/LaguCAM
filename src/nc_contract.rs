@@ -11,7 +11,9 @@
 
 use std::fmt;
 
-pub const MAX_NC_EVENTS: usize = 1_000_000;
+// Presupuestos por representacion, no una cota de RAM total del proceso.
+pub const MAX_NC_TEXT_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_NC_EVENTS: usize = (1024 * 1024 * 1024) / std::mem::size_of::<NcEvent>();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NcUnits {

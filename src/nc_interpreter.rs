@@ -12,12 +12,11 @@
 //! Esta traza NO es una certificacion de seguridad ni un modelo de aceleraciones.
 
 use crate::nc_contract::{
-    MAX_NC_EVENTS, NcContractError, NcDistanceMode, NcEvent, NcEventKind, NcInitialState, NcMotion,
+    MAX_NC_EVENTS, MAX_NC_TEXT_BYTES, NcContractError, NcDistanceMode, NcEvent, NcEventKind, NcInitialState, NcMotion,
     NcMotionKind, NcSpindleMode, NcTrace, NcUnits,
 };
 use std::fmt;
 
-const MAX_NC_TEXT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_NC_LINE_BYTES: usize = 2048;
 const MAX_WORDS_PER_LINE: usize = 64;
 const MAX_NUMBER_BYTES: usize = 48;
@@ -170,6 +169,12 @@ fn code_as_u32(value: f64, line: usize) -> Result<u32, NcInterpretError> {
 fn emit(events: &mut Vec<NcEvent>, line: usize, kind: NcEventKind) -> Result<(), NcInterpretError> {
     if events.len() >= MAX_NC_EVENTS {
         return Err(error(line, NcInterpretErrorKind::TooManyEvents));
+    }
+    if events.len() == events.capacity() {
+        let target = events.capacity().saturating_mul(2)
+            .max(1).min(MAX_NC_EVENTS);
+        events.try_reserve_exact(target - events.len())
+            .map_err(|_| error(line, NcInterpretErrorKind::TooManyEvents))?;
     }
     events.push(NcEvent {
         source_line: line,
