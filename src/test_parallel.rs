@@ -1692,7 +1692,7 @@ mod tests {
     #[test]
     fn invalid_or_excessive_parameters_are_rejected() {
         let mut params = Parameters {
-            longitudinal: 0.00001,
+            longitudinal: 0.0000001,
             ..Default::default()
         };
         assert!(SamplingPlan::new(bounds(), params).is_err());

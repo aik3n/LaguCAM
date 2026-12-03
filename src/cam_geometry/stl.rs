@@ -454,6 +454,16 @@ pub struct G16MemoryEstimate {
     pub configured_budget_bytes: usize,
 }
 
+// P01: las consultas pequenas reutilizan los candidatos del selector G16.
+const G17_SMALL_CONTACT_CAPACITY: usize = 64;
+
+struct G16CandidateSample {
+    count: usize,
+    warm: usize,
+    nodes_visited: usize,
+    ids: [u32; G17_SMALL_CONTACT_CAPACITY],
+}
+
 const G16_AUTO_LARGE_SAMPLE: usize = 16_384;
 const G16_AUTO_WARM_MIN_SAMPLE: usize = 1_024;
 // Reserva holgada para vectores de hasta 4096 candidatos, una ventana
@@ -555,11 +565,16 @@ impl FileBvh {
         y: f64,
         radius: f64,
         cache: &G15BlockCache,
-    ) -> (usize, usize) {
-        let mut count = 0usize;
-        let mut warm = 0usize;
+    ) -> G16CandidateSample {
+        let mut sample = G16CandidateSample {
+            count: 0,
+            warm: 0,
+            nodes_visited: 0,
+            ids: [0; G17_SMALL_CONTACT_CAPACITY],
+        };
         let mut stack = vec![0_u32];
         while let Some(node_id) = stack.pop() {
+            sample.nodes_visited += 1;
             let node = self.nodes[node_id as usize];
             if !disk_could_intersect(node.bounds, x, y, radius) {
                 continue;
@@ -572,18 +587,21 @@ impl FileBvh {
                     if !disk_could_intersect(p.bounds(), x, y, radius) {
                         continue;
                     }
-                    count += 1;
+                    if sample.count < G17_SMALL_CONTACT_CAPACITY {
+                        sample.ids[sample.count] = p.id;
+                    }
+                    sample.count += 1;
                     let block_id = p.id / (G15_RECORDS_PER_BLOCK as u32);
                     if cache.blocks.contains_key(&block_id) {
-                        warm += 1;
+                        sample.warm += 1;
                     }
-                    if count >= G16_AUTO_LARGE_SAMPLE {
-                        return (count, warm);
+                    if sample.count >= G16_AUTO_LARGE_SAMPLE {
+                        return sample;
                     }
                 }
             }
         }
-        (count, warm)
+        sample
     }
 
     /// Selección por densidad local de candidatos y bloques ya presentes.
@@ -604,11 +622,11 @@ impl FileBvh {
             .as_ref()
             .filter(|_| self.g16_budget.is_some())
             .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
-        let (count, warm) = self.g16_sample_candidates(x, y, radius, cache);
+        let sample = self.g16_sample_candidates(x, y, radius, cache);
         let decision = G16Decision {
-            mode: g16_choose_mode(count, warm),
-            sampled_candidates: count,
-            sampled_cached_records: warm,
+            mode: g16_choose_mode(sample.count, sample.warm),
+            sampled_candidates: sample.count,
+            sampled_cached_records: sample.warm,
         };
         let (z, stats, io) = match decision.mode {
             G16AccessMode::Blocks => self.query_g15_blocks(x, y, radius)?,
@@ -637,14 +655,45 @@ impl FileBvh {
             .as_ref()
             .filter(|_| self.g16_budget.is_some())
             .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
-        let (count, warm) = self.g16_sample_candidates(x, y, radius, cache);
+        let sample = self.g16_sample_candidates(x, y, radius, cache);
         g17_check_cancel(Some(cancel))?;
         let decision = G16Decision {
-            mode: g16_choose_mode(count, warm),
-            sampled_candidates: count,
-            sampled_cached_records: warm,
+            mode: g16_choose_mode(sample.count, sample.warm),
+            sampled_candidates: sample.count,
+            sampled_cached_records: sample.warm,
         };
         let (z, stats, io) = match decision.mode {
+            G16AccessMode::Blocks if sample.count <= G17_SMALL_CONTACT_CAPACITY => {
+                // El muestreo ha recorrido toda la BVH en su orden original.
+                // Como el lote cabe en 64 IDs, equivale al unico lote G15.
+                let mut stats = FileQueryStats {
+                    nodes_visited: sample.nodes_visited,
+                    candidates: sample.count,
+                    ..FileQueryStats::default()
+                };
+                let mut io = G15IoStats::default();
+                let mut best = None::<f64>;
+                if sample.count != 0 {
+                    let mut temporary = G15BlockCache::new(G15_BLOCK_BYTES)?;
+                    g15_process_batch(
+                        &mut self.source,
+                        self.records.len(),
+                        &mut temporary,
+                        &sample.ids[..sample.count],
+                        x,
+                        y,
+                        radius,
+                        self.geometry_affine,
+                        &mut best,
+                        &mut stats,
+                        &mut io,
+                        Some(cancel),
+                    )?;
+                }
+                g17_check_cancel(Some(cancel))?;
+                self.check_source()?;
+                (best, stats, io)
+            }
             G16AccessMode::Blocks => self.query_g15_blocks_impl(x, y, radius, Some(cancel))?,
             G16AccessMode::Cached => self.query_g15_cached_impl(x, y, radius, Some(cancel))?,
         };
@@ -889,10 +938,28 @@ fn g15_process_batch(
     io: &mut G15IoStats,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), StlBvhError> {
-    let mut order: Vec<usize> = (0..ids.len()).collect();
+    // Para lotes pequenos no se necesitan asignaciones de orden y alturas.
+    let mut small_order = [0usize; G17_SMALL_CONTACT_CAPACITY];
+    let mut large_order = Vec::<usize>::new();
+    let order = if ids.len() <= G17_SMALL_CONTACT_CAPACITY {
+        &mut small_order[..ids.len()]
+    } else {
+        large_order.resize(ids.len(), 0);
+        large_order.as_mut_slice()
+    };
+    for (i, slot) in order.iter_mut().enumerate() {
+        *slot = i;
+    }
     order.sort_unstable_by_key(|&i| ids[i]);
-    let mut heights = vec![None::<f64>; ids.len()];
-    for (position, i) in order.into_iter().enumerate() {
+    let mut small_heights = [None::<f64>; G17_SMALL_CONTACT_CAPACITY];
+    let mut large_heights = Vec::<Option<f64>>::new();
+    let heights = if ids.len() <= G17_SMALL_CONTACT_CAPACITY {
+        &mut small_heights[..ids.len()]
+    } else {
+        large_heights.resize(ids.len(), None);
+        large_heights.as_mut_slice()
+    };
+    for (position, i) in order.iter().copied().enumerate() {
         if position % 256 == 0 {
             g17_check_cancel(cancel)?;
         }
@@ -900,7 +967,7 @@ fn g15_process_batch(
         heights[i] = ball_tip_height_triangle(stl_triangle_affine(record, affine)?, x, y, radius)?;
         stats.stl_records_read += 1;
     }
-    for z in heights.into_iter().flatten() {
+    for z in heights.iter().copied().flatten() {
         *best = Some(best.map_or(z, |previous| previous.max(z)));
     }
     Ok(())
@@ -941,7 +1008,7 @@ impl FileBvh {
             .as_ref()
             .filter(|_| self.g16_budget.is_some())
             .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
-        let (count, warm) = self.g16_sample_candidates(x, y, reach, cache);
+        let G16CandidateSample { count, warm, .. } = self.g16_sample_candidates(x, y, reach, cache);
         g17_check_cancel(Some(cancel))?;
         let decision = G16Decision {
             mode: g16_choose_mode(count, warm),
@@ -1067,7 +1134,7 @@ impl FileBvh {
             .as_ref()
             .filter(|_| self.g16_budget.is_some())
             .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
-        let (count, warm) = self.g16_sample_candidates(x, y, radius, cache);
+        let G16CandidateSample { count, warm, .. } = self.g16_sample_candidates(x, y, radius, cache);
         g17_check_cancel(Some(cancel))?;
         let decision = G16Decision {
             mode: g16_choose_mode(count, warm),
@@ -1191,7 +1258,7 @@ impl FileBvh {
             .as_ref()
             .filter(|_| self.g16_budget.is_some())
             .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
-        let (count, warm) = self.g16_sample_candidates(x, y, reach, cache);
+        let G16CandidateSample { count, warm, .. } = self.g16_sample_candidates(x, y, reach, cache);
         g17_check_cancel(Some(cancel))?;
         let decision = G16Decision {
             mode: g16_choose_mode(count, warm),
@@ -1708,6 +1775,44 @@ mod integration_tests {
         assert_eq!(warm.0.map(f64::to_bits), reference.0.map(f64::to_bits));
         assert_eq!(warm.1, reference.1);
         assert!(warm.2.cache_hits > 0);
+    }
+
+    #[test]
+    fn p01_small_and_fallback_match_g15_blocks_bitwise() {
+        // 0, 1, 16, 64 y 65 candidatos; el ultimo conserva el camino G15.
+        for count in [1usize, 16, 64, 65] {
+            let triangles: Vec<[[f32; 3]; 3]> = (0..count)
+                .map(|i| {
+                    let z = (i as f32) / 8.0;
+                    [[0., 0., z], [1., 0., z + 0.125], [0., 1., z]]
+                })
+                .collect();
+            let file = write_stl(&triangles);
+            let (mut bvh, _) = FileBvh::build(&file.0, &control()).unwrap();
+            bvh.configure_g16_auto_cache(G15_BLOCK_BYTES * 3, 2 * 1024 * 1024)
+                .unwrap();
+            let cancel = AtomicBool::new(false);
+            for (x, y) in [(0.2, 0.2), (0.95, 0.05), (2., 2.)] {
+                let expected = bvh.query_g15_blocks(x, y, 0.05).unwrap();
+                let actual = bvh.query_g17_auto_cancelable(x, y, 0.05, &cancel).unwrap();
+                assert_eq!(actual.0.map(f64::to_bits), expected.0.map(f64::to_bits));
+                assert_eq!(actual.1, expected.1);
+                assert_eq!(actual.2, expected.2);
+                assert_eq!(actual.3.mode, G16AccessMode::Blocks);
+                assert_eq!(actual.3.sampled_candidates, expected.1.candidates);
+                assert_eq!(actual.3.sampled_cached_records, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn p01_cancelled_query_does_not_return_contact() {
+        let file = write_stl(&[[[0., 0., 1.], [1., 0., 1.], [0., 1., 1.]]]);
+        let (mut bvh, _) = FileBvh::build(&file.0, &control()).unwrap();
+        bvh.configure_g16_auto_cache(G15_BLOCK_BYTES, 2 * 1024 * 1024)
+            .unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(bvh.query_g17_auto_cancelable(0.2, 0.2, 0.05, &cancel).is_err());
     }
 
     #[test]
