@@ -108,6 +108,34 @@ fn contact(grid:&Grid, bank:&PhaseBank, x:Axis,y:Axis)->Option<f64>{
     }
     best.is_finite().then_some(best)
 }
+// Z04.1: lower bound from a witnessed maximum in a cell entirely inside
+// the cutter disk. No additional grid storage. The next lower f32 bounds
+// the original maximum from below (Z01 rounds upwards).
+fn lower_bound(grid:&Grid,bank:&PhaseBank,x:Axis,y:Axis)->Option<f64>{
+    let k=&bank.kernels[y.phase*PHASES+x.phase];
+    let radius=k.radius;
+    let lo=|a:Axis| (a.phase as f64/PHASES as f64-0.5-1e-8).max(-0.5);
+    let hi=|a:Axis| ((a.phase+1) as f64/PHASES as f64-0.5+1e-8).min(0.5);
+    let far=|d:i32,a:Axis| (f64::from(d)-0.5-hi(a)).abs().max((f64::from(d)+0.5-lo(a)).abs());
+    let mut best=f64::NEG_INFINITY;
+    for t in &k.taps {
+        let ix=x.cell+i64::from(t.dx);let iy=y.cell+i64::from(t.dy);
+        if ix<0||iy<0||ix>=grid.nx as i64||iy>=grid.ny as i64{continue;}
+        let z=grid.z[iy as usize*grid.nx+ix as usize];
+        if !z.is_finite(){continue;}
+        // Inflate distance slightly; never use partially covered cells.
+        let d=(far(t.dx,x).hypot(far(t.dy,y))+1e-8)*grid.step;
+        if d>=radius {continue;}
+        let u=d/radius;
+        let h=radius*(u*u/(1.0+((1.0-u)*(1.0+u)).sqrt()));
+        best=best.max(f64::from(z.next_down())-h-1e-9);
+    }
+    best.is_finite().then_some(best)
+}
+const HYBRID_TOLS:[f64;4]=[0.01,0.025,0.05,0.1];
+fn accept_bound(upper:Option<f64>,lower:Option<f64>,tol:f64)->bool{
+    matches!((upper,lower),(Some(u),Some(l)) if u>=l && u-l<=tol)
+}
 fn sample_coordinate(lo:f64,hi:f64,step:f64,i:usize,n:usize)->f64 {
     if i+1==n {hi} else {lo+(i as f64*step).min(hi-lo)}
 }
@@ -202,6 +230,9 @@ fn compare(grid:&Grid,hi:[f64;2],longitudinal:f64,stepover:f64,diameter:f64,path
     if report.triangles!=triangles{return Err("Numero de triangulos BVH distinto".into());}
     eprintln!("[Z04] grid_step={} queries={queries} allowance=0 workers=1 bvh_prepare_s={:.6} bvh_accounted_bytes={} grid_bytes={} phase_bytes={}",grid.step,prep.elapsed().as_secs_f64(),report.memory.accounted_bytes,grid.z.capacity()*4,bank.bytes());
     let t=Instant::now();let mut stats=Difference::default();
+    let mut hybrid:[Difference;4]=std::array::from_fn(|_|Difference::default());
+    let mut accepted=[0u64;4];let mut no_lower=0u64;let mut bad_lower=0u64;
+    let mut worst_lower_excess=0.0_f64;
     for (j,&ay) in ys.iter().enumerate(){
         let y=sample_coordinate(grid.origin[1],hi[1],stepover,j,ys.len());
         for (i,&ax) in xs.iter().enumerate(){
@@ -209,11 +240,27 @@ fn compare(grid:&Grid,hi:[f64;2],longitudinal:f64,stepover:f64,diameter:f64,path
             let a=contact(grid,&bank,ax,ay);
             let b=solver.solve(ContactQuery{x_model:x,y_model:y,cutter,allowance_model:0.0},&cancel).map_err(|e|format!("BVH ({x},{y}): {e:?}"))?.tip_z_model;
             stats.add(x,y,a,b)?;
+            let lower=lower_bound(grid,&bank,ax,ay);
+            no_lower+=u64::from(lower.is_none());
+            if let Some(l)=lower {
+                if b.is_none_or(|z|l>z+1e-6){bad_lower+=1;}
+                if let Some(z)=b{worst_lower_excess=worst_lower_excess.max(l-z);}
+            }
+            for (k,tol) in HYBRID_TOLS.iter().copied().enumerate(){
+                let use_grid=accept_bound(a,lower,tol);
+                accepted[k]+=u64::from(use_grid);
+                hybrid[k].add(x,y,if use_grid{a}else{b},b)?;
+            }
         }
         if (j+1)%500==0{eprintln!("[Z04 PROGRESS] rows={}/{}",j+1,ys.len());}
     }
     let elapsed=t.elapsed().as_secs_f64();
     stats.report();
+    eprintln!("[Z041 BOUNDS] no_lower={no_lower} invalid_lower_gt_1e-6={bad_lower} worst_lower_excess={worst_lower_excess:.12}");
+    for (i,tol) in HYBRID_TOLS.iter().enumerate(){
+        let d=&hybrid[i];let n=d.both.max(1) as f64;
+        eprintln!("[Z041 HYBRID] tol={tol} grid={} fallback={} grid_pct={:.6} negative={} missing={} extra={} mae={:.12} rms={:.12} max={:.12}",accepted[i],queries as u64-accepted[i],100.0*accepted[i] as f64/queries as f64,d.negative,d.missing_grid,d.extra_grid,d.abs_sum/n,(d.squares/n).sqrt(),d.max.map_or(0.0,|v|v.0));
+    }
     eprintln!("[Z04 PERF] compared={} comparison_s={elapsed:.6}",queries);
     Ok(())
 }
@@ -291,6 +338,26 @@ fn p(x:f64,y:f64,z:f64)->P{P{x,y,z}}
     let a=samples(0.,1.03,0.097,0.025).unwrap();
     for (i,p) in a.iter().enumerate(){let x=sample_coordinate(0.,1.03,0.097,i,a.len());let q=axis_position(x,0.,0.025).unwrap();assert_eq!((p.cell,p.phase),(q.cell,q.phase));}
     assert_eq!(sample_coordinate(0.,1.03,0.097,a.len()-1,a.len()),1.03);
+}
+#[test]fn z041_lower_bound_plane(){
+    let mut g=Grid::new([0.,0.],[2.,2.],0.025,100000).unwrap();g.z.fill(5.0);
+    let bank=PhaseBank::new(CutterGeometry::BallNose{diameter_model:0.1},0.025).unwrap();
+    for x in [0.,0.013,0.51,1.123,2.] {for y in [0.,0.2,1.123,2.] {
+        let a=axis_position(x,0.,0.025).unwrap();let b=axis_position(y,0.,0.025).unwrap();
+        if let Some(l)=lower_bound(&g,&bank,a,b){assert!(l<=5.0);}
+    }}
+    let a=axis_position(1.0125,0.,0.025).unwrap();
+    let l=lower_bound(&g,&bank,a,a).unwrap();assert!(l>4.99 && l<=5.0);
+    assert!(accept_bound(Some(5.0),Some(l),0.01));
+    assert!(!accept_bound(Some(5.0),None,0.01));
+    assert!(!accept_bound(Some(5.0),Some(5.1),0.1));
+    g.z.fill(f32::NEG_INFINITY);assert!(lower_bound(&g,&bank,a,a).is_none());
+}
+#[test]fn z041_partial_cell_not_witness(){
+    let mut g=Grid::new([0.,0.],[2.,2.],0.1,4096).unwrap();g.z.fill(5.0);
+    let bank=PhaseBank::new(CutterGeometry::BallNose{diameter_model:0.1},0.1).unwrap();
+    let a=axis_position(1.05,0.,0.1).unwrap();
+    assert!(lower_bound(&g,&bank,a,a).is_none());
 }
 #[test]fn budget(){assert!(Grid::new([0.,0.],[100.,100.],0.01,1024).is_err());}
 }
