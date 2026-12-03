@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
@@ -309,14 +310,20 @@ fn source_stamp(metadata: &Metadata) -> (u64, Option<SystemTime>) {
     (metadata.len(), metadata.modified().ok())
 }
 
-pub struct FileBvh {
-    source: File,
+// P03: los datos geometricos se construyen una vez y luego son inmutables.
+// Arc comparte los vectores sin clonar sus asignaciones.
+struct BvhIndex {
     original_stamp: (u64, Option<SystemTime>),
     records: Vec<PrimitiveRecord>,
     nodes: Vec<FileBvhNode>,
+    geometry_affine: Option<GeometryAffine>,
+}
+
+pub struct FileBvh {
+    source: File,
+    index: Arc<BvhIndex>,
     block_cache: Option<G15BlockCache>,
     g16_budget: Option<usize>,
-    geometry_affine: Option<GeometryAffine>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -575,7 +582,7 @@ impl FileBvh {
         let mut stack = vec![0_u32];
         while let Some(node_id) = stack.pop() {
             sample.nodes_visited += 1;
-            let node = self.nodes[node_id as usize];
+            let node = self.index.nodes[node_id as usize];
             if !disk_could_intersect(node.bounds, x, y, radius) {
                 continue;
             }
@@ -583,7 +590,7 @@ impl FileBvh {
                 stack.push(node.right);
                 stack.push(node.left);
             } else {
-                for p in &self.records[node.start as usize..node.end as usize] {
+                for p in &self.index.records[node.start as usize..node.end as usize] {
                     if !disk_could_intersect(p.bounds(), x, y, radius) {
                         continue;
                     }
@@ -681,13 +688,13 @@ impl FileBvh {
                     )?;
                     g15_process_batch(
                         &mut self.source,
-                        self.records.len(),
+                        self.index.records.len(),
                         cache,
                         &sample.ids[..sample.count],
                         x,
                         y,
                         radius,
-                        self.geometry_affine,
+                        self.index.geometry_affine,
                         &mut best,
                         &mut stats,
                         &mut io,
@@ -781,7 +788,7 @@ impl FileBvh {
         let mut stack = vec![0_u32];
         let mut batch = Vec::<u32>::with_capacity(4096);
         while let Some(id) = stack.pop() {
-            let node = self.nodes[id as usize];
+            let node = self.index.nodes[id as usize];
             stats.nodes_visited += 1;
             if !disk_could_intersect(node.bounds, x, y, radius) {
                 continue;
@@ -790,7 +797,7 @@ impl FileBvh {
                 stack.push(node.right);
                 stack.push(node.left);
             } else {
-                for p in &self.records[node.start as usize..node.end as usize] {
+                for p in &self.index.records[node.start as usize..node.end as usize] {
                     if !disk_could_intersect(p.bounds(), x, y, radius) {
                         continue;
                     }
@@ -802,13 +809,13 @@ impl FileBvh {
                     if batch.len() == 4096 {
                         g15_process_batch(
                             &mut self.source,
-                            self.records.len(),
+                            self.index.records.len(),
                             cache,
                             &batch,
                             x,
                             y,
                             radius,
-                            self.geometry_affine,
+                            self.index.geometry_affine,
                             &mut best,
                             &mut stats,
                             &mut io,
@@ -822,13 +829,13 @@ impl FileBvh {
         if !batch.is_empty() {
             g15_process_batch(
                 &mut self.source,
-                self.records.len(),
+                self.index.records.len(),
                 cache,
                 &batch,
                 x,
                 y,
                 radius,
-                self.geometry_affine,
+                self.index.geometry_affine,
                 &mut best,
                 &mut stats,
                 &mut io,
@@ -885,7 +892,7 @@ impl FileBvh {
         let mut best = None::<f64>;
         let mut stack = vec![0_u32];
         while let Some(id) = stack.pop() {
-            let node = self.nodes[id as usize];
+            let node = self.index.nodes[id as usize];
             stats.nodes_visited += 1;
             if !disk_could_intersect(node.bounds, x, y, radius) {
                 continue;
@@ -894,7 +901,7 @@ impl FileBvh {
                 stack.push(node.right);
                 stack.push(node.left);
             } else {
-                for p in &self.records[node.start as usize..node.end as usize] {
+                for p in &self.index.records[node.start as usize..node.end as usize] {
                     if !disk_could_intersect(p.bounds(), x, y, radius) {
                         continue;
                     }
@@ -903,10 +910,10 @@ impl FileBvh {
                         g17_check_cancel(cancel)?;
                     }
                     let record =
-                        cache.record(&mut self.source, self.records.len(), p.id, &mut io)?;
+                        cache.record(&mut self.source, self.index.records.len(), p.id, &mut io)?;
                     stats.stl_records_read += 1;
                     if let Some(z) = ball_tip_height_triangle(
-                        stl_triangle_affine(record, self.geometry_affine)?,
+                        stl_triangle_affine(record, self.index.geometry_affine)?,
                         x,
                         y,
                         radius,
@@ -1076,7 +1083,7 @@ impl FileBvh {
         let mut best = None::<f64>;
         let mut stack = vec![0_u32];
         while let Some(id) = stack.pop() {
-            let node = self.nodes[id as usize];
+            let node = self.index.nodes[id as usize];
             stats.nodes_visited += 1;
             if !disk_could_intersect(node.bounds, x, y, reach) {
                 continue;
@@ -1085,7 +1092,7 @@ impl FileBvh {
                 stack.push(node.right);
                 stack.push(node.left);
             } else {
-                for p in &self.records[node.start as usize..node.end as usize] {
+                for p in &self.index.records[node.start as usize..node.end as usize] {
                     if !disk_could_intersect(p.bounds(), x, y, reach) {
                         continue;
                     }
@@ -1094,10 +1101,10 @@ impl FileBvh {
                         g17_check_cancel(Some(cancel))?;
                     }
                     let record =
-                        cache.record(&mut self.source, self.records.len(), p.id, &mut io)?;
+                        cache.record(&mut self.source, self.index.records.len(), p.id, &mut io)?;
                     stats.stl_records_read += 1;
                     if let Some(z) = bull_tip_height_triangle(
-                        stl_triangle_affine(record, self.geometry_affine)?,
+                        stl_triangle_affine(record, self.index.geometry_affine)?,
                         x,
                         y,
                         outer_radius,
@@ -1179,7 +1186,7 @@ impl FileBvh {
         let mut best = None::<f64>;
         let mut stack = vec![0_u32];
         while let Some(id) = stack.pop() {
-            let node = self.nodes[id as usize];
+            let node = self.index.nodes[id as usize];
             stats.nodes_visited += 1;
             if stats.nodes_visited.is_multiple_of(1024) {
                 g17_check_cancel(Some(cancel))?;
@@ -1191,8 +1198,8 @@ impl FileBvh {
             }
             if node.left != NO_CHILD {
                 // LIFO: visitar primero la rama con mayor cota Z.
-                let left = self.nodes[node.left as usize].zmax;
-                let right = self.nodes[node.right as usize].zmax;
+                let left = self.index.nodes[node.left as usize].zmax;
+                let right = self.index.nodes[node.right as usize].zmax;
                 if left >= right {
                     stack.push(node.right);
                     stack.push(node.left);
@@ -1201,7 +1208,7 @@ impl FileBvh {
                     stack.push(node.right);
                 }
             } else {
-                for p in &self.records[node.start as usize..node.end as usize] {
+                for p in &self.index.records[node.start as usize..node.end as usize] {
                     if best.is_some_and(|z| f64::from(p.zmax) <= z)
                         || !disk_could_intersect(p.bounds(), x, y, radius)
                     {
@@ -1212,10 +1219,10 @@ impl FileBvh {
                         g17_check_cancel(Some(cancel))?;
                     }
                     let record =
-                        cache.record(&mut self.source, self.records.len(), p.id, &mut io)?;
+                        cache.record(&mut self.source, self.index.records.len(), p.id, &mut io)?;
                     stats.stl_records_read += 1;
                     if let Some(z) = flat_tip_height_triangle(
-                        stl_triangle_affine(record, self.geometry_affine)?,
+                        stl_triangle_affine(record, self.index.geometry_affine)?,
                         x,
                         y,
                         radius,
@@ -1306,7 +1313,7 @@ impl FileBvh {
         let mut best = None::<f64>;
         let mut stack = vec![0_u32];
         while let Some(id) = stack.pop() {
-            let node = self.nodes[id as usize];
+            let node = self.index.nodes[id as usize];
             stats.nodes_visited += 1;
             if !disk_could_intersect(node.bounds, x, y, reach) {
                 continue;
@@ -1315,7 +1322,7 @@ impl FileBvh {
                 stack.push(node.right);
                 stack.push(node.left);
             } else {
-                for p in &self.records[node.start as usize..node.end as usize] {
+                for p in &self.index.records[node.start as usize..node.end as usize] {
                     if !disk_could_intersect(p.bounds(), x, y, reach) {
                         continue;
                     }
@@ -1324,10 +1331,10 @@ impl FileBvh {
                         g17_check_cancel(Some(cancel))?;
                     }
                     let record =
-                        cache.record(&mut self.source, self.records.len(), p.id, &mut io)?;
+                        cache.record(&mut self.source, self.index.records.len(), p.id, &mut io)?;
                     stats.stl_records_read += 1;
                     if let Some(z) = flat_tip_height_triangle_allowance(
-                        stl_triangle_affine(record, self.geometry_affine)?,
+                        stl_triangle_affine(record, self.index.geometry_affine)?,
                         x,
                         y,
                         radius,
@@ -1360,7 +1367,7 @@ impl FileBvh {
         let mut stack = vec![0_u32];
         let mut record = [0_u8; 50];
         while let Some(id) = stack.pop() {
-            let node = self.nodes[id as usize];
+            let node = self.index.nodes[id as usize];
             stats.nodes_visited += 1;
             if !disk_could_intersect(node.bounds, x, y, radius) {
                 continue;
@@ -1369,7 +1376,7 @@ impl FileBvh {
                 stack.push(node.right);
                 stack.push(node.left);
             } else {
-                for p in &self.records[node.start as usize..node.end as usize] {
+                for p in &self.index.records[node.start as usize..node.end as usize] {
                     if !disk_could_intersect(p.bounds(), x, y, radius) {
                         continue;
                     }
@@ -1379,7 +1386,7 @@ impl FileBvh {
                     self.source.read_exact(&mut record)?;
                     stats.stl_records_read += 1;
                     if let Some(z) = ball_tip_height_triangle(
-                        stl_triangle_affine(&record, self.geometry_affine)?,
+                        stl_triangle_affine(&record, self.index.geometry_affine)?,
                         x,
                         y,
                         radius,
@@ -1393,21 +1400,21 @@ impl FileBvh {
         Ok((best, stats))
     }
     fn check_source(&self) -> Result<(), StlBvhError> {
-        if source_stamp(&self.source.metadata()?) == self.original_stamp {
+        if source_stamp(&self.source.metadata()?) == self.index.original_stamp {
             Ok(())
         } else {
             Err(StlBvhError::SourceChanged)
         }
     }
     pub fn triangle_count(&self) -> usize {
-        self.records.len()
+        self.index.records.len()
     }
     pub fn node_count(&self) -> usize {
-        self.nodes.len()
+        self.index.nodes.len()
     }
     pub fn allocated_bytes(&self) -> usize {
-        self.records.capacity() * std::mem::size_of::<PrimitiveRecord>()
-            + self.nodes.capacity() * std::mem::size_of::<FileBvhNode>()
+        self.index.records.capacity() * std::mem::size_of::<PrimitiveRecord>()
+            + self.index.nodes.capacity() * std::mem::size_of::<FileBvhNode>()
     }
 }
 
@@ -1552,25 +1559,30 @@ impl FileBvh {
         nodes
             .try_reserve_exact(node_upper)
             .map_err(|_| StlBvhError::ArithmeticRange)?;
-        let mut result = Self {
-            source,
+        let mut index = BvhIndex {
             original_stamp: stamp,
             records,
             nodes,
-            block_cache: None,
-            g16_budget: None,
             geometry_affine,
         };
         let mut until_check = 0usize;
         let t_tree = Instant::now();
-        result.build_range(0, count, control, cancel, &mut until_check, &mut stats)?;
+        index.build_range(0, count, control, cancel, &mut until_check, &mut stats)?;
         stats.tree_ms = t_tree.elapsed().as_secs_f64() * 1000.0;
+        let result = Self {
+            source,
+            index: Arc::new(index),
+            block_cache: None,
+            g16_budget: None,
+        };
         result.check_source()?;
         control.check_g17(cancel)?;
         stats.cancel_checks += 1;
         Ok((result, stats))
     }
+}
 
+impl BvhIndex {
     fn build_range(
         &mut self,
         start: usize,
@@ -1830,6 +1842,28 @@ mod integration_tests {
             assert_eq!(actual.3.sampled_cached_records, 1);
         }
         assert_eq!(bvh.block_cache.as_ref().unwrap().blocks.len(), 1);
+    }
+
+    #[test]
+    fn p03_shared_index_preserves_contact_and_allocations() {
+        let file = write_stl(&[[[0., 0., 1.], [1., 0., 1.], [0., 1., 1.]]]);
+        let (mut bvh, _) = FileBvh::build(&file.0, &control()).unwrap();
+        bvh.configure_g16_auto_cache(G15_BLOCK_BYTES, 2 * 1024 * 1024)
+            .unwrap();
+        let reference = bvh.query_g15_blocks(0.2, 0.2, 0.05).unwrap();
+        let bytes = bvh.allocated_bytes();
+        let shared = Arc::clone(&bvh.index);
+        assert!(Arc::ptr_eq(&shared, &bvh.index));
+        assert_eq!(Arc::strong_count(&shared), 2);
+        assert_eq!(shared.records.as_ptr(), bvh.index.records.as_ptr());
+        assert_eq!(shared.nodes.as_ptr(), bvh.index.nodes.as_ptr());
+        let cancel = AtomicBool::new(false);
+        let actual = bvh.query_g17_auto_cancelable(0.2, 0.2, 0.05, &cancel).unwrap();
+        assert_eq!(actual.0.map(f64::to_bits), reference.0.map(f64::to_bits));
+        assert_eq!(actual.1, reference.1);
+        assert_eq!(bvh.allocated_bytes(), bytes);
+        drop(shared);
+        assert_eq!(Arc::strong_count(&bvh.index), 1);
     }
 
     #[test]
