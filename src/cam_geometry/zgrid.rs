@@ -1,0 +1,266 @@
+//! Z05.1: shared cell-envelope geometry and point contacts (not NC verification).
+//! Coordinates are in the physical model frame; no UI or toolpath dependency.
+use super::{contact_solver::CutterGeometry, stl::GeometryAffine, zgrid_tool::{self,Kernel}};
+use std::{fs::{File,OpenOptions},io::{BufReader,Read,Seek,SeekFrom},path::Path,sync::atomic::{AtomicBool,Ordering},time::{Instant,SystemTime}};
+fn check_cancel(cancel:Option<&AtomicBool>)->Result<(),String>{
+    if cancel.is_some_and(|c|c.load(Ordering::Relaxed)){Err("Calculo cancelado".into())}else{Ok(())}
+}
+fn transformed_triangle(r:&[u8;50],affine:Option<GeometryAffine>)->Result<[P;3],String>{
+    let mut p=triangle(r)?;
+    if let Some(a)=affine {for v in &mut p {let [x,y,z]=a.transform_point([v.x,v.y,v.z]).map_err(|e|format!("Transformacion STL: {e:?}"))?;*v=P{x,y,z};}}
+    Ok(p)
+}
+#[derive(Clone, Copy, Debug)]
+struct P { x:f64, y:f64, z:f64 }
+// Clip a convex polygon against one axis-aligned half-plane. Fixed buffers:
+// a triangle clipped by a rectangle has at most seven vertices.
+fn clip(src:&[P], dst:&mut [P; 12], axis:usize, bound:f64, lower:bool)->usize {
+    if src.is_empty() { return 0; }
+    let coord=|p:P| if axis==0 {p.x} else {p.y};
+    let inside=|p:P| if lower {coord(p)>=bound} else {coord(p)<=bound};
+    let mut n=0; let mut a=src[src.len()-1];
+    for &b in src {
+        if inside(a)!=inside(b) {
+            let t=((bound-coord(a))/(coord(b)-coord(a))).clamp(0.,1.);
+            let mut p=P{x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,z:a.z+(b.z-a.z)*t};
+            if axis==0 {p.x=bound;} else {p.y=bound;}
+            dst[n]=p; n+=1;
+        }
+        if inside(b) {dst[n]=b;n+=1;}
+        a=b;
+    } n
+}
+fn triangle(r:&[u8;50])->Result<[P;3],String>{
+    let mut p=[P{x:0.,y:0.,z:0.};3];
+    for (i,v) in p.iter_mut().enumerate(){
+        let f=|j| f32::from_le_bytes(r[j..j+4].try_into().unwrap()) as f64;
+        *v=P{x:f(12+i*12),y:f(16+i*12),z:f(20+i*12)};
+        if !v.x.is_finite()||!v.y.is_finite()||!v.z.is_finite(){return Err("STL no finito".into());}
+    } Ok(p)
+}
+pub struct Grid { origin:[f64;2], step:f64, nx:usize, ny:usize, z:Vec<f32> }
+impl Grid {
+    pub fn origin(&self) -> [f64;2] { self.origin }
+    pub fn step(&self) -> f64 { self.step }
+    pub fn dimensions(&self) -> [usize;2] { [self.nx,self.ny] }
+    pub fn bytes(&self) -> usize { self.z.capacity()*std::mem::size_of::<f32>() }
+    /// A point contact only; does not certify tool motion or shank clearance.
+    pub fn query(&self, bank:&PhaseBank, x:f64, y:f64) -> Result<Option<f64>,String> {
+        if bank.kernels.first().is_none_or(|k|k.step!=self.step) {return Err("Paso de herramienta distinto de la rejilla".into());}
+        Ok(contact(self,bank,axis_position(x,self.origin[0],self.step)?,axis_position(y,self.origin[1],self.step)?))
+    }
+    fn new(lo:[f64;2],hi:[f64;2],step:f64,budget:usize)->Result<Self,String>{
+        if !step.is_finite()||step<=0.||lo.iter().chain(hi.iter()).any(|x|!x.is_finite()){return Err("Paso o limites invalidos".into());}
+        let dim=|i:usize|->Result<usize,String>{let n=((hi[i]-lo[i])/step).ceil().max(1.); if hi[i]<lo[i]||!n.is_finite()||n>u32::MAX as f64{return Err("Dimension invalida".into());} Ok(n as usize)};
+        let nx=dim(0)?;let ny=dim(1)?;
+        let count=nx.checked_mul(ny).ok_or("Rejilla demasiado grande")?;
+        if count.checked_mul(4).ok_or("Memoria fuera de rango")?>budget{return Err(format!("Rejilla requiere {} MiB; presupuesto {} MiB",count as f64*4./1048576.,budget/1048576));}
+        let mut z=Vec::new();z.try_reserve_exact(count).map_err(|_|"Memoria insuficiente")?;z.resize(count,f32::NEG_INFINITY);
+        Ok(Self{origin:lo,step,nx,ny,z})
+    }
+    #[cfg(test)]
+    fn raster(&mut self,p:[P;3])->Result<u64,String>{self.raster_impl(p,None)}
+    fn raster_impl(&mut self,mut p:[P;3],cancel:Option<&AtomicBool>)->Result<u64,String>{
+        for v in &mut p {v.x=(v.x-self.origin[0])/self.step;v.y=(v.y-self.origin[1])/self.step; if !v.x.is_finite()||!v.y.is_finite(){return Err("Coordenadas fuera de rango".into());}}
+        let lo=|axis:usize|p.iter().map(|v|if axis==0{v.x}else{v.y}).fold(f64::INFINITY,f64::min);
+        let hi=|axis:usize|p.iter().map(|v|if axis==0{v.x}else{v.y}).fold(f64::NEG_INFINITY,f64::max);
+        let range=|axis:usize,n:usize|{let a=(lo(axis).ceil()-1.).clamp(0.,(n-1) as f64) as usize;let b=hi(axis).floor().clamp(0.,(n-1) as f64) as usize;a..=b};
+        let zero=P{x:0.,y:0.,z:0.};let mut a=[zero;12];let mut b=[zero;12];let mut c=[zero;12];let mut d=[zero;12];let mut visits=0u64;
+        for y in range(1,self.ny){
+            check_cancel(cancel)?;
+            let n=clip(&p,&mut a,1,y as f64,true);let n=clip(&a[..n],&mut b,1,y as f64+1.,false);if n==0{continue;}
+            let min=b[..n].iter().map(|v|v.x).fold(f64::INFINITY,f64::min);let max=b[..n].iter().map(|v|v.x).fold(f64::NEG_INFINITY,f64::max);
+            let x0=(min.ceil()-1.).clamp(0.,(self.nx-1) as f64) as usize;let x1=max.floor().clamp(0.,(self.nx-1) as f64) as usize;
+            for x in x0..=x1 {
+                if x%1024==0 {check_cancel(cancel)?;}
+                let m=clip(&b[..n],&mut c,0,x as f64,true);let m=clip(&c[..m],&mut d,0,x as f64+1.,false);if m==0{continue;}
+                let h=d[..m].iter().map(|v|v.z).fold(f64::NEG_INFINITY,f64::max);let mut f=h as f32;
+                if (f as f64)<h {f=f.next_up();} if !f.is_finite(){return Err("Altura fuera de rango".into());}
+                let i=y*self.nx+x;self.z[i]=self.z[i].max(f);visits+=1;
+            }
+        } Ok(visits)
+    }
+}
+// The axis remains at the requested XY. Only the tool's lower envelope
+// is bounded over a narrow phase interval, never by snapping the toolpath.
+pub const PHASES: usize = 16;
+const KERNEL_BUDGET: usize = 64 * 1024 * 1024;
+pub struct PhaseBank { kernels: Vec<Kernel>, cutter: CutterGeometry }
+impl PhaseBank {
+    pub fn new(cutter: CutterGeometry, step: f64) -> Result<Self,String> {
+        let mut kernels=Vec::with_capacity(PHASES*PHASES);
+        let mut remaining=KERNEL_BUDGET;
+        for y in 0..PHASES { for x in 0..PHASES {
+            let lo=[x as f64/PHASES as f64-0.5,y as f64/PHASES as f64-0.5];
+            let hi=[(x+1) as f64/PHASES as f64-0.5,(y+1) as f64/PHASES as f64-0.5];
+            // Enlarge intervals slightly to cover ordinary coordinate roundoff.
+            let lo=lo.map(|v|(v-1e-8).max(-0.5));
+            let hi=hi.map(|v|(v+1e-8).min(0.5));
+            let k=Kernel::build_phase(cutter,step,remaining,lo,hi)?;
+            remaining=remaining.checked_sub(k.taps.capacity()*std::mem::size_of::<zgrid_tool::Tap>()).ok_or("Memoria de kernels excedida")?;
+            kernels.push(k);
+        }}
+        Ok(Self{kernels,cutter})
+    }
+    pub fn tap_count(&self,x:Axis,y:Axis)->usize {self.kernels[y.phase*PHASES+x.phase].taps.len()}
+    pub fn bytes(&self)->usize { self.kernels.iter().map(|k|k.taps.capacity()*std::mem::size_of::<zgrid_tool::Tap>()).sum() }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Axis { cell:i64, phase:usize }
+pub fn axis_position(value:f64,origin:f64,step:f64)->Result<Axis,String>{
+    let u=(value-origin)/step;
+    if !u.is_finite() || u.abs()>u32::MAX as f64 {return Err("Posicion fuera de rango".into());}
+    let cell=u.floor();
+    let phase=(((u-cell)*PHASES as f64).floor() as usize).min(PHASES-1);
+    Ok(Axis{cell:cell as i64,phase})
+}
+pub fn contact(grid:&Grid, bank:&PhaseBank, x:Axis,y:Axis)->Option<f64>{
+    let k=&bank.kernels[y.phase*PHASES+x.phase];
+    let mut best=f64::NEG_INFINITY;
+    for t in &k.taps {
+        let ix=x.cell+i64::from(t.dx);let iy=y.cell+i64::from(t.dy);
+        if ix<0 || iy<0 || ix>=grid.nx as i64 || iy>=grid.ny as i64 {continue;}
+        let z=grid.z[iy as usize*grid.nx+ix as usize];
+        if z.is_finite(){best=best.max(f64::from(z)-t.z);}
+    }
+    best.is_finite().then_some(best)
+}
+// Z04.1: lower bound from a witnessed maximum in a cell entirely inside
+// the cutter disk. No additional grid storage. The next lower f32 bounds
+// the original maximum from below (Z01 rounds upwards).
+/// Experimental witness bound, valid only for a spherical cutter.
+pub fn lower_bound_ball(grid:&Grid,bank:&PhaseBank,x:Axis,y:Axis)->Option<f64>{
+    if !matches!(bank.cutter,CutterGeometry::BallNose{..}) {return None;}
+
+    let k=&bank.kernels[y.phase*PHASES+x.phase];
+    let radius=k.radius;
+    let lo=|a:Axis| (a.phase as f64/PHASES as f64-0.5-1e-8).max(-0.5);
+    let hi=|a:Axis| ((a.phase+1) as f64/PHASES as f64-0.5+1e-8).min(0.5);
+    let far=|d:i32,a:Axis| (f64::from(d)-0.5-hi(a)).abs().max((f64::from(d)+0.5-lo(a)).abs());
+    let mut best=f64::NEG_INFINITY;
+    for t in &k.taps {
+        let ix=x.cell+i64::from(t.dx);let iy=y.cell+i64::from(t.dy);
+        if ix<0||iy<0||ix>=grid.nx as i64||iy>=grid.ny as i64{continue;}
+        let z=grid.z[iy as usize*grid.nx+ix as usize];
+        if !z.is_finite(){continue;}
+        // Inflate distance slightly; never use partially covered cells.
+        let d=(far(t.dx,x).hypot(far(t.dy,y))+1e-8)*grid.step;
+        if d>=radius {continue;}
+        let u=d/radius;
+        let h=radius*(u*u/(1.0+((1.0-u)*(1.0+u)).sqrt()));
+        best=best.max(f64::from(z.next_down())-h-1e-9);
+    }
+    best.is_finite().then_some(best)
+}
+pub fn accept_bound(upper:Option<f64>,lower:Option<f64>,tol:f64)->bool{
+    matches!((upper,lower),(Some(u),Some(l)) if u>=l && u-l<=tol)
+}
+
+/// Owns the geometry and keeps the original STL handle alive. On Windows the
+/// handle denies sharing for writes/deletion. Elsewhere only metadata checks
+/// are performed; this is not an immutable snapshot on those platforms.
+pub struct GridSource {grid:Grid,hi:[f64;2],triangles:usize,file:File,len:u64,modified:SystemTime}
+impl GridSource {
+    pub fn grid(&self)->&Grid{&self.grid}
+    pub fn upper_xy(&self)->[f64;2]{self.hi}
+    pub fn triangles(&self)->usize{self.triangles}
+    pub fn source_len(&self)->u64{self.len}
+    pub fn check_source(&self)->Result<(),String>{
+        let meta=self.file.metadata().map_err(|e|e.to_string())?;
+        if meta.len()!=self.len||meta.modified().map_err(|e|e.to_string())?!=self.modified{return Err("STL cambiado".into());}Ok(())
+    }
+    pub fn open(path:&Path,step:f64,budget:usize,affine:Option<GeometryAffine>,cancel:&AtomicBool)->Result<Self,String>{
+    if !step.is_finite()||step<=0.0||affine.is_some_and(|a|!a.is_finite()){return Err("Paso o transformacion invalidos".into());}
+    check_cancel(Some(cancel))?;
+    let start=Instant::now();let mut opts=OpenOptions::new();opts.read(true);
+    #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opts.share_mode(1);}
+    let file=opts.open(path).map_err(|e|e.to_string())?;let meta=file.metadata().map_err(|e|e.to_string())?;
+    let modified=meta.modified().map_err(|e|e.to_string())?;
+    let mut r=BufReader::with_capacity(1024*1024,file);let mut header=[0;84];r.read_exact(&mut header).map_err(|e|e.to_string())?;
+    let count=u32::from_le_bytes(header[80..84].try_into().unwrap()) as usize;
+    if count==0||meta.len()!=84+count as u64*50{return Err("STL binario invalido".into());}
+    let mut lo=[f64::INFINITY;2];let mut hi=[f64::NEG_INFINITY;2];let mut rec=[0;50];
+    for i in 0..count{if i%4096==0{check_cancel(Some(cancel))?;}r.read_exact(&mut rec).map_err(|e|e.to_string())?;for p in transformed_triangle(&rec,affine)?{lo[0]=lo[0].min(p.x);lo[1]=lo[1].min(p.y);hi[0]=hi[0].max(p.x);hi[1]=hi[1].max(p.y);}}
+    let scan=start.elapsed().as_secs_f64();let mut grid=Grid::new(lo,hi,step,budget)?;
+    eprintln!("[Z01] triangles={count} step={step} bounds={lo:?}..{hi:?} nx={} ny={} bytes={} scan_s={scan:.6}",grid.nx,grid.ny,grid.z.capacity()*4);
+    r.seek(SeekFrom::Start(84)).map_err(|e|e.to_string())?;let t=Instant::now();let mut visits=0u64;
+    for i in 0..count{if i%4096==0{check_cancel(Some(cancel))?;}r.read_exact(&mut rec).map_err(|e|e.to_string())?;visits=visits.checked_add(grid.raster_impl(transformed_triangle(&rec,affine)?,Some(cancel))?).ok_or("Contador fuera de rango")?;if (i+1)%5_000_000==0{eprintln!("[Z01] processed={}",i+1);}}
+    let raster=t.elapsed().as_secs_f64();let after=r.get_ref().metadata().map_err(|e|e.to_string())?;if after.len()!=meta.len()||after.modified().map_err(|e|e.to_string())?!=modified{return Err("STL cambiado".into());}
+    let mut filled=0;let mut zmin=f32::INFINITY;let mut zmax=f32::NEG_INFINITY;for (i,&z) in grid.z.iter().enumerate(){if i%65536==0{check_cancel(Some(cancel))?;}if z.is_finite(){filled+=1;zmin=zmin.min(z);zmax=zmax.max(z);}}
+    eprintln!("[Z01 PERF] filled={filled} empty={} cell_visits={visits} zmin={zmin} zmax={zmax} raster_s={raster:.6} total_s={:.6}",grid.z.len()-filled,start.elapsed().as_secs_f64());
+
+    check_cancel(Some(cancel))?;
+    Ok(Self{grid,hi,triangles:count,file:r.into_inner(),len:meta.len(),modified})
+    }
+}
+#[cfg(test)]
+mod tests {
+use super::*;
+fn p(x:f64,y:f64,z:f64)->P{P{x,y,z}}
+#[test]fn slope_and_empty(){let mut g=Grid::new([0.,0.],[3.,3.],1.,1024).unwrap();g.raster([p(0.,0.,0.),p(2.,0.,2.),p(0.,2.,0.)]).unwrap();assert_eq!(g.z[0],1.);assert_eq!(g.z[1],2.);assert_eq!(g.z[8],f32::NEG_INFINITY);}
+#[test]fn vertical_and_tiny(){let mut g=Grid::new([0.,0.],[2.,2.],1.,1024).unwrap();g.raster([p(0.2,0.2,1.),p(0.2,0.2,9.),p(0.2,0.3,2.)]).unwrap();assert_eq!(g.z[0],9.);g.raster([p(1.1,1.1,5.),p(1.2,1.1,5.),p(1.1,1.2,5.)]).unwrap();assert_eq!(g.z[3],5.);}
+#[test]fn contact_plane_and_edge(){
+    let mut g=Grid::new([0.,0.],[2.,2.],0.25,4096).unwrap();g.z.fill(5.0);
+    let bank=PhaseBank::new(CutterGeometry::BallNose{diameter_model:0.1},0.25).unwrap();
+    for x in [0.,0.013,0.125,0.24999,1.,2.] {for y in [0.,0.2,1.123,2.] {
+        let a=axis_position(x,0.,0.25).unwrap();let b=axis_position(y,0.,0.25).unwrap();
+        assert_eq!(contact(&g,&bank,a,b),Some(5.0));
+    }}
+    let a=axis_position(-1.,0.,0.25).unwrap();assert_eq!(contact(&g,&bank,a,a),None);
+    g.z.fill(f32::NEG_INFINITY);let a=axis_position(1.,0.,0.25).unwrap();assert_eq!(contact(&g,&bank,a,a),None);
+}
+#[test]fn contact_slope_bound(){
+    let mut g=Grid::new([0.,0.],[2.,2.],0.1,4096).unwrap();
+    g.raster([p(0.,0.,0.),p(2.,0.,2.),p(0.,2.,0.)]).unwrap();
+    g.raster([p(2.,2.,2.),p(2.,0.,2.),p(0.,2.,0.)]).unwrap();
+    let bank=PhaseBank::new(CutterGeometry::BallNose{diameter_model:0.1},0.1).unwrap();
+    for x in [0.31,0.4,0.499,0.523,1.1] {
+        let z=contact(&g,&bank,axis_position(x,0.,0.1).unwrap(),axis_position(0.9,0.,0.1).unwrap()).unwrap();
+        let exact=x+0.05*(2.0_f64.sqrt()-1.0);assert!(z+1e-10>=exact);assert!(z-exact<0.2);
+    }
+}
+#[test]fn z041_lower_bound_plane(){
+    let mut g=Grid::new([0.,0.],[2.,2.],0.025,100000).unwrap();g.z.fill(5.0);
+    let bank=PhaseBank::new(CutterGeometry::BallNose{diameter_model:0.1},0.025).unwrap();
+    for x in [0.,0.013,0.51,1.123,2.] {for y in [0.,0.2,1.123,2.] {
+        let a=axis_position(x,0.,0.025).unwrap();let b=axis_position(y,0.,0.025).unwrap();
+        if let Some(l)=lower_bound_ball(&g,&bank,a,b){assert!(l<=5.0);}
+    }}
+    let a=axis_position(1.0125,0.,0.025).unwrap();
+    let l=lower_bound_ball(&g,&bank,a,a).unwrap();assert!(l>4.99 && l<=5.0);
+    assert!(accept_bound(Some(5.0),Some(l),0.01));
+    assert!(!accept_bound(Some(5.0),None,0.01));
+    assert!(!accept_bound(Some(5.0),Some(5.1),0.1));
+    g.z.fill(f32::NEG_INFINITY);assert!(lower_bound_ball(&g,&bank,a,a).is_none());
+}
+#[test]fn z041_partial_cell_not_witness(){
+    let mut g=Grid::new([0.,0.],[2.,2.],0.1,4096).unwrap();g.z.fill(5.0);
+    let bank=PhaseBank::new(CutterGeometry::BallNose{diameter_model:0.1},0.1).unwrap();
+    let a=axis_position(1.05,0.,0.1).unwrap();
+    assert!(lower_bound_ball(&g,&bank,a,a).is_none());
+}
+#[test]fn budget(){assert!(Grid::new([0.,0.],[100.,100.],0.01,1024).is_err());}
+
+#[test]
+fn z051_transformed_source_and_cancel(){
+    use std::io::Write;
+    let path=std::env::temp_dir().join(format!("lagucam_z051_{}_{}.stl",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
+    let _cleanup=Cleanup(path.clone());
+    let mut f=OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+    let mut header=[0u8;84];header[80..84].copy_from_slice(&1u32.to_le_bytes());f.write_all(&header).unwrap();
+    let mut rec=[0u8;50];
+    for (i,p) in [[0f32,0.,2.],[1.,0.,2.],[0.,1.,2.]].iter().enumerate(){for (j,v) in p.iter().enumerate(){let k=12+i*12+j*4;rec[k..k+4].copy_from_slice(&v.to_le_bytes());}}
+    f.write_all(&rec).unwrap();drop(f);
+    let cancel=AtomicBool::new(false);
+    let affine=GeometryAffine{columns:[[2.,0.,0.],[0.,2.,0.],[0.,0.,2.]],offset:[10.,20.,3.]};
+    let source=GridSource::open(&path,0.25,4096,Some(affine),&cancel).unwrap();
+    assert_eq!(source.grid().origin(),[10.,20.]);assert_eq!(source.upper_xy(),[12.,22.]);assert_eq!(source.triangles(),1);assert_eq!(source.source_len(),134);
+    let bank=PhaseBank::new(CutterGeometry::BallNose{diameter_model:0.1},0.25).unwrap();
+    assert_eq!(source.grid().query(&bank,10.5,20.5).unwrap(),Some(7.));
+    let wrong=PhaseBank::new(CutterGeometry::BallNose{diameter_model:0.1},0.5).unwrap();assert!(source.grid().query(&wrong,10.5,20.5).is_err());
+    source.check_source().unwrap();drop(source);
+    cancel.store(true,Ordering::Relaxed);assert!(GridSource::open(&path,0.25,4096,None,&cancel).is_err());
+}
+}

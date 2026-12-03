@@ -1,6 +1,6 @@
 //! Z02: lower-envelope tool kernel for a cell-based upper-envelope grid.
 //! Cell-centred kernels and conservative subcell phase intervals.
-use cam_libre_visor::cam_geometry::contact_solver::CutterGeometry;
+use super::contact_solver::CutterGeometry;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tap { pub dx: i32, pub dy: i32, pub z: f64 }

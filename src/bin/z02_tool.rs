@@ -1,6 +1,5 @@
 //! Z02 diagnostic; does not generate toolpaths or NC.
-#[path = "../cam_geometry/zgrid_tool.rs"]
-mod zgrid_tool;
+use cam_libre_visor::cam_geometry::zgrid_tool;
 use cam_libre_visor::cam_geometry::contact_solver::CutterGeometry;
 use zgrid_tool::Kernel;
 fn run() -> Result<(), String> {
