@@ -72,9 +72,16 @@ Se ha observado anteriormente que `cargo test --locked --all-targets` puede fall
 
 ## 6. Próxima prioridad de trabajo
 
-**Prioridad principal: rendimiento y escalabilidad del núcleo CAM.** El acabado paralelo debe admitir separaciones entre pasadas de 0,1 mm o inferiores en modelos grandes. La separación transversal y el paso longitudinal son independientes; no confundirlos con la tolerancia geométrica ni con la resolución de simulación. El límite actual de 1.000.000 de consultas es provisional y no debe elevarse sin evaluar la memoria y los límites de toda la cadena CAM/NC.
+**Prioridad principal: completar y optimizar el núcleo geométrico CAM.** El acabado paralelo debe admitir separaciones entre pasadas de 0,1 mm o inferiores en modelos grandes. El paso transversal y el longitudinal son independientes entre sí y de la resolución geométrica y de simulación.
 
-Objetivos de desarrollo (no capacidades acreditadas): medir las fases del cálculo; reutilizar el índice BVH con invalidación correcta; separar estado mutable de consultas e índice compartido para paralelizar; procesar bloques ordenados con memoria acotada; revisar almacenamiento, planificación, NC, visor y simulación; estudiar muestreo adaptativo con control del error geométrico. Preservar precisión, determinismo, cancelación y portabilidad. Comparar resultados geométricos y tiempos antes y después de cada optimización. Las mediciones de desarrollo se mantienen fuera de la interfaz habitual.
+Decisión vigente de arquitectura:
+
+- Dos motores seleccionables únicamente en las opciones generales: BVH (geometría continua del STL) y Z-grid (geometría discretizada). La resolución geométrica de Z-grid también es una preferencia general, independiente de la estrategia.
+- Una biblioteca matemática continua para los seis perfiles: plana, esférica, toroidal, V-bit, cónica plana y cónica esférica; sobrematerial euclídeo y referencia en la punta nominal. Z-grid discretiza esta misma definición y BVH debe utilizarla sin discretizar el perfil.
+- El BVH definitivo utiliza **un único enfoque para las seis herramientas**: o todas con un solucionador continuo genérico, o todas con solucionadores específicos. La coexistencia temporal para validar el genérico es exclusivamente de desarrollo; no se adopta una arquitectura mixta como solución final. La tolerancia objetivo del genérico es 0,000001 mm en el contacto, no en la máquina ni en la trayectoria. Se debe demostrar la cota de error y medir el rendimiento antes de elegir.
+- Optimizar Z-grid con cotas jerárquicas de máximos, descartando regiones que no pueden mejorar el contacto sin cambiar el resultado del modelo discretizado. No reducir artificialmente el diámetro de corte. Reutilizar las estructuras geométricas con invalidación correcta y medir memoria, rendimiento y precisión.
+
+Los objetivos de desarrollo no son capacidades acreditadas. Preservar determinismo, cancelación, portabilidad y separación de responsabilidades CAM/NC; comparar resultados antes y después de cada optimización.
 
 Validaciones pendientes del simulador:
 

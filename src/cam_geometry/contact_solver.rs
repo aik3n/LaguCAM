@@ -18,37 +18,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Perfil geometrico matematico. No incluye UUID, nombre, avances ni RPM.
-///
-/// Solo `BallNose` y `Flat` disponen de solucion matematica. Las restantes
-/// variantes producen `UnsupportedGeometry`, nunca contacto ficticio.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum CutterGeometry {
-    BallNose {
-        diameter_model: f64,
-    },
-    Flat {
-        diameter_model: f64,
-    },
-    BullNose {
-        diameter_model: f64,
-        corner_radius_model: f64,
-    },
-    VBit {
-        diameter_model: f64,
-        included_angle_deg: f64,
-    },
-    ConicalFlat {
-        diameter_model: f64,
-        tip_diameter_model: f64,
-        included_angle_deg: f64,
-    },
-    ConicalBall {
-        diameter_model: f64,
-        tip_sphere_radius_model: f64,
-        included_angle_deg: f64,
-    },
-}
+pub use super::tool_profile::CutterGeometry;
 
 /// Consulta de posicionamiento vertical de una fresa sobre el STL.
 ///

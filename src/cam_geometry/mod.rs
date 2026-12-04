@@ -343,6 +343,7 @@ pub mod stl;
 
 pub mod bull;
 pub mod contact_solver;
+pub mod tool_profile;
 pub mod flat_allowance;
 /// Fachada del motor de contacto para futuras operaciones CAM.
 pub mod service;
