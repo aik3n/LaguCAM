@@ -1501,7 +1501,13 @@ impl App {
                     let mut mesh = renderer.lock();
                     mesh.set_model_color(model_color);
                     mesh.set_visual_transform(visual_transform);
-                    mesh.paint(painter.gl(), yaw, pitch, distance, aspect, pan, projection);
+                    let viewport = info.viewport_in_pixels();
+                    mesh.paint(painter.gl(), yaw, pitch, distance, aspect, pan, projection,
+                        render::CacheTarget {
+                            framebuffer: painter.intermediate_fbo(),
+                            viewport: [viewport.left_px, viewport.from_bottom_px, viewport.width_px, viewport.height_px],
+                            clip: [clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px],
+                        });
                 }
                 // Consultar la escena renderizada: no se relee el fichero ni se
                 // inspeccionan triángulos desde la UI. Solo una vez por clic sobre el modelo.

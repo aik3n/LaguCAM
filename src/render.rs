@@ -10,7 +10,121 @@ struct GpuChunk {
     elements: i32,
 }
 
+// Se conserva la imagen del STL, incluido el cielo que ya dibujo egui,
+// y la profundidad que necesitan el picking y los renderizadores posteriores.
+// La copia usa el mismo numero de muestras que el framebuffer de destino.
+#[derive(Clone, Copy, PartialEq)]
+struct SceneKey {
+    mvp: [f32; 16],
+    transform: [f32; 16],
+    color: [f32; 3],
+    viewport: [i32; 4],
+    clip: [i32; 4],
+    samples: i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct CacheTarget {
+    pub framebuffer: Option<glow::Framebuffer>,
+    pub viewport: [i32; 4],
+    pub clip: [i32; 4],
+}
+
+struct SceneCache {
+    fbo: glow::Framebuffer,
+    color: glow::Renderbuffer,
+    depth: glow::Renderbuffer,
+    size: [i32; 2],
+    samples: i32,
+    key: Option<SceneKey>,
+}
+
+impl SceneCache {
+    fn new(gl: &glow::Context, target: CacheTarget, samples: i32) -> Result<Self, String> {
+        let [_, _, w, h] = target.clip;
+        // Limitar memoria adicional de GPU (RGBA8 + profundidad de 24 bits).
+        let bytes = i64::from(w) * i64::from(h) * i64::from(samples.max(1)) * 8;
+        if w <= 0 || h <= 0 || bytes > 256 * 1024 * 1024 {
+            return Err("Dimensiones de cache fuera de presupuesto".into());
+        }
+        unsafe {
+            let fbo = gl.create_framebuffer()?;
+            let color = match gl.create_renderbuffer() {
+                Ok(v) => v,
+                Err(e) => { gl.delete_framebuffer(fbo); return Err(e); }
+            };
+            let depth = match gl.create_renderbuffer() {
+                Ok(v) => v,
+                Err(e) => { gl.delete_renderbuffer(color); gl.delete_framebuffer(fbo); return Err(e); }
+            };
+            let cache = Self { fbo, color, depth, size: [w, h], samples, key: None };
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            for (buffer, format, attachment) in [
+                (color, glow::RGBA8, glow::COLOR_ATTACHMENT0),
+                (depth, glow::DEPTH_COMPONENT24, glow::DEPTH_ATTACHMENT),
+            ] {
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(buffer));
+                if samples > 0 {
+                    gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, samples, format, w, h);
+                } else {
+                    gl.renderbuffer_storage(glow::RENDERBUFFER, format, w, h);
+                }
+                gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(buffer));
+            }
+            gl.draw_buffer(glow::COLOR_ATTACHMENT0);
+            gl.read_buffer(glow::COLOR_ATTACHMENT0);
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            let error = gl.get_error();
+            gl.bind_framebuffer(glow::FRAMEBUFFER, target.framebuffer);
+            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            if status != glow::FRAMEBUFFER_COMPLETE || error != glow::NO_ERROR {
+                cache.destroy(gl);
+                return Err(format!("FBO no compatible (status=0x{status:x}, error=0x{error:x})"));
+            }
+            Ok(cache)
+        }
+    }
+
+    fn copy(&self, gl: &glow::Context, target: CacheTarget, restore: bool) -> Result<(), String> {
+        let [x, y, w, h] = target.clip;
+        unsafe {
+            // La copia no debe verse recortada por el scissor ni convertir sRGB.
+            let srgb = gl.is_enabled(glow::FRAMEBUFFER_SRGB);
+            let scissor = gl.is_enabled(glow::SCISSOR_TEST);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::FRAMEBUFFER_SRGB);
+            let (src, dst, a, b) = if restore {
+                (Some(self.fbo), target.framebuffer, [0, 0, w, h], [x, y, x + w, y + h])
+            } else {
+                (target.framebuffer, Some(self.fbo), [x, y, x + w, y + h], [0, 0, w, h])
+            };
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, src);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, dst);
+            gl.blit_framebuffer(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
+                glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT, glow::NEAREST);
+            let error = gl.get_error();
+            gl.bind_framebuffer(glow::FRAMEBUFFER, target.framebuffer);
+            if srgb { gl.enable(glow::FRAMEBUFFER_SRGB); }
+            if scissor { gl.enable(glow::SCISSOR_TEST); }
+            if error != glow::NO_ERROR {
+                return Err(format!("Copia color/profundidad no compatible (0x{error:x})"));
+            }
+            Ok(())
+        }
+    }
+
+    fn destroy(self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_framebuffer(self.fbo);
+            gl.delete_renderbuffer(self.color);
+            gl.delete_renderbuffer(self.depth);
+        }
+    }
+}
+
 pub struct Render3d {
+    scene_cache: Option<SceneCache>,
+    cache_disabled: bool,
     program: glow::Program,
     model_color: [f32; 3],
     visual_transform: Mat4,
@@ -100,6 +214,8 @@ void main() {
                 .create_vertex_array()
                 .inspect_err(|_| gl.delete_program(program))?;
             Ok(Self {
+                scene_cache: None,
+                cache_disabled: false,
                 model_color: [160.0 / 255.0, 180.0 / 255.0, 150.0 / 255.0],
                 visual_transform: Mat4::IDENTITY,
                 program,
@@ -160,6 +276,12 @@ void main() {
         self.error.take()
     }
 
+    fn disable_cache(&mut self, gl: &glow::Context, error: String) {
+        if let Some(cache) = self.scene_cache.take() { cache.destroy(gl); }
+        self.cache_disabled = true;
+        eprintln!("[VIEW CACHE] Render directo: {error}");
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Contrato de render existente: camara y contexto explicitos; no modificar la geometria"
@@ -173,8 +295,12 @@ void main() {
         aspect: f32,
         pan: Vec3,
         projection: crate::navigation::Projection,
+        target: CacheTarget,
     ) {
         unsafe {
+            if self.clear_requested || (self.finishing && self.pending.is_none()) {
+                if let Some(cache) = self.scene_cache.as_mut() { cache.key = None; }
+            }
             if self.clear_requested {
                 for chunk in self.active.drain(..) {
                     gl.delete_buffer(chunk.buffer);
@@ -219,6 +345,7 @@ void main() {
                 }
             }
             if self.finishing && self.pending.is_none() {
+                if let Some(cache) = self.scene_cache.as_mut() { cache.key = None; }
                 for chunk in self.active.drain(..) {
                     gl.delete_buffer(chunk.buffer);
                 }
@@ -227,6 +354,54 @@ void main() {
                 self.completed = true;
             }
 
+            let mvp = crate::navigation::view_projection_mode(
+                yaw, pitch, distance, aspect, pan, projection,
+            );
+            let mut capture_key = None;
+            if !self.cache_disabled && !self.active.is_empty() {
+                let [_, _, w, h] = target.clip;
+                if w > 0 && h > 0 {
+                    let samples = gl.get_parameter_i32(glow::SAMPLES);
+                    let key = SceneKey {
+                        mvp: mvp.to_cols_array(),
+                        transform: self.visual_transform.to_cols_array(),
+                        color: self.model_color,
+                        viewport: target.viewport,
+                        clip: target.clip,
+                        samples,
+                    };
+                    if self.scene_cache.as_ref().is_some_and(|c| c.size != [w, h] || c.samples != samples) {
+                        if let Some(cache) = self.scene_cache.take() { cache.destroy(gl); }
+                    }
+                    if self.scene_cache.is_none() {
+                        match SceneCache::new(gl, target, samples) {
+                            Ok(cache) => {
+                                eprintln!("[VIEW CACHE] FBO {}x{} samples={samples}", w, h);
+                                self.scene_cache = Some(cache);
+                            }
+                            Err(error) => self.disable_cache(gl, error),
+                        }
+                    }
+                    if let Some(cache) = self.scene_cache.as_ref() {
+                        if cache.key == Some(key) {
+                            match cache.copy(gl, target, true) {
+                                Ok(()) => {
+                                    // Mismo estado que el final del render directo.
+                                    gl.enable(glow::SCISSOR_TEST);
+                                    gl.depth_mask(true);
+                                    gl.depth_func(glow::LEQUAL);
+                                    gl.disable(glow::CULL_FACE);
+                                    gl.disable(glow::DEPTH_TEST);
+                                    return;
+                                }
+                                Err(error) => self.disable_cache(gl, error),
+                            }
+                        } else {
+                            capture_key = Some(key);
+                        }
+                    }
+                }
+            }
             gl.enable(glow::SCISSOR_TEST);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_mask(true);
@@ -237,9 +412,6 @@ void main() {
             gl.clear_depth_f32(1.0);
             gl.clear(glow::DEPTH_BUFFER_BIT);
             if !self.active.is_empty() {
-                let mvp = crate::navigation::view_projection_mode(
-                    yaw, pitch, distance, aspect, pan, projection,
-                );
                 gl.use_program(Some(self.program));
                 gl.uniform_3_f32(
                     gl.get_uniform_location(self.program, "u_model_color")
@@ -271,10 +443,19 @@ void main() {
                 gl.bind_vertex_array(None);
             }
             gl.disable(glow::DEPTH_TEST);
+            if let Some(key) = capture_key {
+                if let Some(cache) = self.scene_cache.as_mut() {
+                    match cache.copy(gl, target, false) {
+                        Ok(()) => cache.key = Some(key),
+                        Err(error) => self.disable_cache(gl, error),
+                    }
+                }
+            }
         }
     }
 
     pub fn destroy(&mut self, gl: &glow::Context) {
+        if let Some(cache) = self.scene_cache.take() { cache.destroy(gl); }
         unsafe {
             for chunk in self.active.drain(..).chain(self.staging.drain(..)) {
                 gl.delete_buffer(chunk.buffer);
@@ -292,6 +473,35 @@ pub fn fit_distance(aspect: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scene_cache_key_tracks_visual_changes() {
+        let key = SceneKey {
+            mvp: Mat4::IDENTITY.to_cols_array(),
+            transform: Mat4::IDENTITY.to_cols_array(),
+            color: [0.5; 3], viewport: [0, 0, 800, 600],
+            clip: [0, 0, 800, 600], samples: 4,
+        };
+        assert!(key == key);
+        let mut changed = key;
+        changed.mvp[0] = 2.0;
+        assert!(key != changed);
+        changed = key;
+        changed.transform[12] = 1.0;
+        assert!(key != changed);
+        changed = key;
+        changed.color[0] = 1.0;
+        assert!(key != changed);
+        changed = key;
+        changed.viewport[2] += 1;
+        assert!(key != changed);
+        changed = key;
+        changed.clip[0] += 1;
+        assert!(key != changed);
+        changed = key;
+        changed.samples = 0;
+        assert!(key != changed);
+    }
+
     #[test]
     fn fit_contains_sphere_in_narrow_and_wide_windows() {
         for aspect in [0.1_f32, 0.5, 1.0, 2.0, 5.0] {
