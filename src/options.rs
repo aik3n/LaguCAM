@@ -278,7 +278,7 @@ impl Options {
                                 .speed(0.001).range(0.001..=1000.0).fixed_decimals(3));
                             ui.label("mm");
                         });
-                        ui.small("La resolución XY no equivale a una tolerancia Z. Actualmente: fresa esférica y sobreespesor cero.");
+                        ui.small("La resolución XY no equivale a una tolerancia Z.");
                     }
                 });
                 if !geometry_editable {

@@ -42,6 +42,45 @@ impl Profile {
             }
         }
     }
+
+    /// Lower surface of the Euclidean offset of the cutting profile.
+    /// `radius` is nominal; `rho` is within radius + allowance. The tool
+    /// reference remains the original tip. Radial symmetry reduces the
+    /// sphere dilation to a meridian; the offset remains nondecreasing.
+    fn offset_height(self, radius: f64, rho: f64, allowance: f64) -> f64 {
+        if allowance == 0.0 { return self.height(radius, rho); }
+        match self {
+            Self::Round(corner) => {
+                // Flat, ball and bull: same core, larger corner radius.
+                sphere_height(corner + allowance, (rho - (radius - corner)).max(0.0)) - allowance
+            }
+            Self::Cone { core, slope } => {
+                let c = slope / slope.hypot(1.0);
+                if rho <= core + allowance*c {
+                    sphere_height(allowance, (rho-core).max(0.0)) - allowance
+                } else {
+                    self.offset_cone_side(radius, rho, allowance, core, c)
+                }
+            }
+            Self::ConeBall { sphere, tangent, slope, .. } => {
+                let c = slope / slope.hypot(1.0);
+                if rho <= tangent + allowance*c {
+                    sphere_height(sphere + allowance, rho) - allowance
+                } else {
+                    self.offset_cone_side(radius, rho, allowance, tangent, c)
+                }
+            }
+        }
+    }
+
+    fn offset_cone_side(self, radius: f64, rho: f64, allowance: f64,
+                        start: f64, normal_radial: f64) -> f64 {
+        // Interior optimum of the straight flank; clamping at the outer
+        // cutting edge automatically gives its rounded offset cap.
+        let s = (rho - allowance*normal_radial).clamp(start, radius);
+        let u = ((rho-s)/allowance).clamp(-1.0, 1.0);
+        self.height(radius, s) - allowance*((1.0-u)*(1.0+u)).sqrt()
+    }
 }
 
 impl Kernel {
@@ -53,6 +92,14 @@ impl Kernel {
     /// A closed interval bounds all axis positions in a phase bin.
     pub fn build_phase(cutter: CutterGeometry, step: f64, budget: usize,
                        lo: [f64; 2], hi: [f64; 2]) -> Result<Self, String> {
+        Self::build_phase_with_allowance(cutter, step, budget, lo, hi, 0.0)
+    }
+
+    pub fn build_phase_with_allowance(cutter: CutterGeometry, step: f64, budget: usize,
+                       lo: [f64; 2], hi: [f64; 2], allowance: f64) -> Result<Self, String> {
+        if !allowance.is_finite() || allowance < 0.0 {
+            return Err("Sobreespesor invalido".into());
+        }
         if (0..2).any(|i| !lo[i].is_finite() || !hi[i].is_finite() || lo[i] < -0.5 || hi[i] > 0.5 || lo[i] > hi[i]) {
             return Err("Fase XY invalida".into());
         }
@@ -85,11 +132,13 @@ impl Kernel {
                 (diameter_model, Profile::ConeBall { sphere, tangent, height: sphere_height(sphere,tangent), slope: 1.0/a.tan() })
             }
         };
-        let radius = diameter * 0.5;
-        if !radius.is_finite() || radius <= 0.0 || !step.is_finite() || step <= 0.0 {
+        let nominal_radius = diameter * 0.5;
+        let radius = nominal_radius + allowance;
+        if !nominal_radius.is_finite() || nominal_radius <= 0.0 || !radius.is_finite() || !step.is_finite() || step <= 0.0 {
             return Err("Diametro o paso invalido".into());
         }
-        if !profile.height(radius, radius).is_finite() {
+        let max_height = profile.height(nominal_radius, nominal_radius);
+        if !max_height.is_finite() || !(radius + max_height.abs()).is_finite() {
             return Err("Altura del perfil fuera de rango".into());
         }
         // Include cells whose closed square touches the disk. Work in grid units
@@ -120,7 +169,11 @@ impl Kernel {
                 // The lower profile is nondecreasing in radial distance.
                 // Subtract a small floating-point margin at radial boundaries.
                 let rho = ((distance - tol).max(0.0) * step).min(radius);
-                let z = profile.height(radius, rho);
+                let mut z = profile.offset_height(nominal_radius, rho, allowance);
+                if allowance > 0.0 {
+                    // Roundoff margin on the lower envelope, never on nominal XY.
+                    z -= 32.0*f64::EPSILON*(radius + max_height.abs()).max(z.abs());
+                }
                 if !z.is_finite() { return Err("Altura fuera de rango".into()); }
                 taps.push(Tap { dx, dy, z });
             }
@@ -175,6 +228,58 @@ mod tests {
         let k=Kernel::build(CutterGeometry::ConicalBall{diameter_model:0.1,tip_sphere_radius_model:r,included_angle_deg:90.0},0.025,4096).unwrap();
         assert!((at(&k,1,0).unwrap()-sphere_height(r,0.0125)).abs()<1e-12);
         assert!((at(&k,2,0).unwrap()-(h+0.0375-t)).abs()<1e-12);
+    }
+    #[test] fn euclidean_offset_matches_round_profiles() {
+        let a = 0.2;
+        for corner in [0.0, 0.25, 1.0] {
+            let p = Profile::Round(corner);
+            let core = 1.0-corner;
+            assert_eq!(p.offset_height(1.0, 0.0, a), -a);
+            for rho in [0.0_f64, core, core+(corner+a)*0.5, 1.0+a] {
+                let d=(rho-core).max(0.0).min(corner+a);
+                let expected=corner-((corner+a-d)*(corner+a+d)).sqrt();
+                assert!((p.offset_height(1.0,rho,a)-expected).abs()<3e-8);
+            }
+        }
+    }
+    #[test] fn cone_offsets_match_independent_meridian_search() {
+        let slope=2.0_f64;
+        let c=slope/slope.hypot(1.0);
+        let sphere=0.25;
+        let tangent=sphere*c;
+        let profiles=[Profile::Cone{core:0.0,slope},Profile::Cone{core:0.2,slope},
+            Profile::ConeBall{sphere,tangent,height:sphere_height(sphere,tangent),slope}];
+        let a=0.2_f64;
+        for p in profiles {
+            let mut last=f64::NEG_INFINITY;
+            for i in 0..=120 {
+                let rho=1.2*i as f64/120.0;
+                let z=p.offset_height(1.0,rho,a);
+                assert!(z>=last-1e-12);
+                last=z;
+                let lo=(rho-a).max(0.0).min(1.0);
+                let hi=(rho+a).min(1.0);
+                let mut sampled=f64::INFINITY;
+                for j in 0..=10000 {
+                    let s=lo+(hi-lo)*j as f64/10000.0;
+                    let d=(rho-s).abs().min(a);
+                    sampled=sampled.min(p.height(1.0,s)-((a-d)*(a+d)).sqrt());
+                }
+                assert!(z<=sampled+1e-8, "offset above sampled minimum: {rho}: {z} > {sampled}");
+                assert!(sampled-z<1e-5, "offset too low: {rho}: {z} < {sampled}");
+            }
+        }
+    }
+    #[test] fn offset_kernel_extends_xy_and_retains_nominal_tip() {
+        let cutter=ball(1.0);
+        let zero=Kernel::build(cutter,0.1,100000).unwrap();
+        let offset=Kernel::build_phase_with_allowance(cutter,0.1,100000,[0.0;2],[0.0;2],0.2).unwrap();
+        assert_eq!(offset.radius,0.7);
+        assert!(offset.taps.len()>zero.taps.len());
+        assert!((at(&offset,0,0).unwrap()+0.2).abs()<1e-12);
+        assert!(at(&zero,6,0).is_none());
+        assert!(at(&offset,6,0).is_some());
+        assert!(Kernel::build_phase_with_allowance(cutter,0.1,100000,[0.0;2],[0.0;2],-0.1).is_err());
     }
     #[test] fn phase_interval_contains_endpoint_kernels() {
         let k=Kernel::build_phase(ball(0.1),0.025,4096,[-0.5,0.0],[-0.25,0.25]).unwrap();

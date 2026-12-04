@@ -51,7 +51,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct PendingSuccess {
@@ -178,6 +178,7 @@ struct App {
     test_parallel: test_parallel::TestParallelPanel,
     pending_cam_command: Option<project_ui::OperationCommand>,
     batch_calculation: Option<cam_batch::BatchCalculation>,
+    cam_progress_started: Option<Instant>,
     project_path: Option<PathBuf>,
     recent_projects: recent_projects::RecentProjects,
     current_stl_path: Option<PathBuf>,
@@ -256,6 +257,7 @@ impl App {
             test_parallel: test_parallel::TestParallelPanel::default(),
             pending_cam_command: None,
             batch_calculation: None,
+            cam_progress_started: None,
             project_path: None,
             recent_projects: recent_projects::RecentProjects::load(),
             current_stl_path: None,
@@ -1283,6 +1285,12 @@ impl App {
     }
 
     fn show_processing(&mut self, ctx: &egui::Context) {
+        let cam = self.test_parallel.calculation_progress();
+        if cam.is_some() || self.batch_calculation.is_some() {
+            self.cam_progress_started.get_or_insert_with(Instant::now);
+        } else {
+            self.cam_progress_started = None;
+        }
         if self.busy() {
             let cancelling = self.cancel.load(Ordering::Relaxed);
             let fraction = (self.progress.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 0.99);
@@ -1306,8 +1314,8 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(80));
             return;
         }
-        let cam = self.test_parallel.calculation_progress();
         if cam.is_none() && self.batch_calculation.is_none() { return; }
+        let elapsed = self.cam_progress_started.map_or(0, |start| start.elapsed().as_secs());
         let (fraction, cancelling) = cam.map_or((None, false), |(done, total, cancelling)| {
             ((total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0)), cancelling)
         });
@@ -1321,6 +1329,8 @@ impl App {
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
+                ui.label(format!("Tiempo transcurrido: {:02}:{:02}:{:02}",
+                    elapsed / 3600, (elapsed / 60) % 60, elapsed % 60));
                 cancel = Self::processing_content(ui, &detail, fraction, cancelling);
             });
         if cancel {

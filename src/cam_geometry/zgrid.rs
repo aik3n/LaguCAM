@@ -94,7 +94,7 @@ impl Grid {
 // is bounded over a narrow phase interval, never by snapping the toolpath.
 pub const PHASES: usize = 16;
 // Cada fase conserva su propia tabla de contactos.
-pub struct PhaseBank { kernels: Vec<Kernel>, cutter: CutterGeometry }
+pub struct PhaseBank { kernels: Vec<Kernel>, cutter: CutterGeometry, allowance: f64 }
 impl PhaseBank {
     /// Cota superior del almacenamiento reservado: maximo cuadrado de cada fase.
     pub fn estimated_bytes(diameter:f64,step:f64)->Result<usize,String>{
@@ -111,6 +111,10 @@ impl PhaseBank {
         Self::with_budget(cutter,step,isize::MAX as usize)
     }
     pub fn with_budget(cutter: CutterGeometry, step: f64, budget:usize) -> Result<Self,String> {
+        Self::with_allowance(cutter,step,budget,0.0)
+    }
+    pub fn with_allowance(cutter: CutterGeometry, step: f64, budget:usize, allowance:f64) -> Result<Self,String> {
+        if !allowance.is_finite() || allowance<0.0 {return Err("Sobreespesor invalido".into());}
         let mut kernels=Vec::new();
         kernels.try_reserve_exact(PHASES*PHASES).map_err(|_|"Memoria insuficiente para las fases")?;
         let mut remaining=budget.checked_sub(kernels.capacity()*std::mem::size_of::<Kernel>()).ok_or("Presupuesto de fases excedido")?;
@@ -120,11 +124,11 @@ impl PhaseBank {
             // Enlarge intervals slightly to cover ordinary coordinate roundoff.
             let lo=lo.map(|v|(v-1e-8).max(-0.5));
             let hi=hi.map(|v|(v+1e-8).min(0.5));
-            let k=Kernel::build_phase(cutter,step,remaining,lo,hi)?;
+            let k=Kernel::build_phase_with_allowance(cutter,step,remaining,lo,hi,allowance)?;
             remaining=remaining.checked_sub(k.taps.capacity()*std::mem::size_of::<zgrid_tool::Tap>()).ok_or("Memoria de kernels excedida")?;
             kernels.push(k);
         }}
-        Ok(Self{kernels,cutter})
+        Ok(Self{kernels,cutter,allowance})
     }
     pub fn tap_count(&self,x:Axis,y:Axis)->usize {self.kernels[y.phase*PHASES+x.phase].taps.len()}
     pub fn bytes(&self)->usize { self.kernels.capacity()*std::mem::size_of::<Kernel>()+self.kernels.iter().map(|k|k.taps.capacity()*std::mem::size_of::<zgrid_tool::Tap>()).sum::<usize>() }
@@ -154,7 +158,7 @@ pub fn contact(grid:&Grid, bank:&PhaseBank, x:Axis,y:Axis)->Option<f64>{
 // the original maximum from below (the grid rounds upwards).
 /// Experimental witness bound, valid only for a spherical cutter.
 pub fn lower_bound_ball(grid:&Grid,bank:&PhaseBank,x:Axis,y:Axis)->Option<f64>{
-    if !matches!(bank.cutter,CutterGeometry::BallNose{..}) {return None;}
+    if bank.allowance!=0.0 || !matches!(bank.cutter,CutterGeometry::BallNose{..}) {return None;}
 
     let k=&bank.kernels[y.phase*PHASES+x.phase];
     let radius=k.radius;

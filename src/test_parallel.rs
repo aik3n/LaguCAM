@@ -1,6 +1,6 @@
 //! Acabado paralelo — TEST. Previsualizacion geometrica, sin G-code ni movimientos CNC.
-//! El motor solo calcula alturas de contacto para una punta esferica; esta
-//! capa decide donde muestrear, y dibuja los segmentos entre esos puntos.
+//! El motor geometrico calcula alturas de contacto; esta capa define
+//! el muestreo y construye las trayectorias neutrales.
 use crate::tools::cam_adapter::ToolSignature;
 use crate::{
     project::{
@@ -137,9 +137,6 @@ impl SamplingPlan {
     /// Captura las preferencias efectivas sin acoplarlas a la estrategia.
     fn with_geometry(mut self, step: Option<f64>) -> Result<Self, String> {
         crate::options::validate_geometry_step(step)?;
-        if step.is_some() && self.params.allowance_mm != 0.0 {
-            return Err("Z-grid requiere sobreespesor cero".into());
-        }
         self.geometry_step_mm = step;
         Ok(self)
     }
@@ -153,7 +150,7 @@ impl SamplingPlan {
         if let Some(step) = self.geometry_step_mm {
             let b=self.model_bounds;
             let grid=Grid::required_bytes([b.min[0],b.min[1]],[b.max[0],b.max[1]],step)?;
-            let phases=PhaseBank::estimated_bytes(self.params.diameter,step)?;
+            let phases=PhaseBank::estimated_bytes(self.params.diameter+2.0*self.params.allowance_mm,step)?;
             grid.checked_add(phases).and_then(|n|n.checked_add(2*MIB)).ok_or_else(||"Estimacion Z-grid fuera de rango".into())
         } else {
             let index=BuildControl::estimated_index_bytes(triangles as usize).map_err(|e|format!("Estimacion BVH: {e:?}"))?;
@@ -598,14 +595,11 @@ fn ensure_geometry_supported(params: Parameters, geometry_step_mm: Option<f64>, 
     params.validate()?;
     crate::options::validate_geometry_step(geometry_step_mm)?;
     if geometry_step_mm.is_some() {
-        if params.allowance_mm != 0.0 {
-            return Err("Z-grid requiere sobreespesor cero".into());
-        }
-        if !matches!(tool.cutter, CutterGeometry::BallNose { .. }) {
-            return Err("Z-grid admite actualmente solo fresa esferica".into());
-        }
+        // All six validated library profiles have a Z-grid kernel.
+        Ok(())
+    } else {
+        tool.ensure_supported()
     }
-    tool.ensure_supported()
 }
 
 // Common planning/validation for both contact engines. Neither engine certifies collisions.
@@ -650,7 +644,7 @@ fn compute_zgrid(
 ) -> Result<Outcome, String> {
     plan.params.validate()?;
     crate::options::validate_geometry_step(Some(step))?;
-    if plan.geometry_step_mm != Some(step) || plan.params.allowance_mm != 0.0 || !matches!(cutter, CutterGeometry::BallNose { .. }) {
+    if plan.geometry_step_mm != Some(step) {
         return Err("Configuracion Z-grid no soportada".into());
     }
     if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
@@ -660,7 +654,7 @@ fn compute_zgrid(
     let grid_estimate=Grid::required_bytes([b.min[0],b.min[1]],[b.max[0],b.max[1]],step)?;
     let bank_budget=engine_budget.checked_sub(grid_estimate).and_then(|b|b.checked_sub(2*MIB))
         .ok_or("Presupuesto Z-grid insuficiente para la rejilla")?;
-    let bank = PhaseBank::with_budget(cutter, step, bank_budget)?;
+    let bank = PhaseBank::with_allowance(cutter, step, bank_budget, plan.params.allowance_mm)?;
     // Un mismo presupuesto para matrices, rejilla y buffers de origen.
     let grid_budget = engine_budget.checked_sub(bank.bytes()).and_then(|b| b.checked_sub(2*MIB))
         .ok_or("Presupuesto Z-grid excedido")?;
@@ -1232,11 +1226,11 @@ impl TestParallelPanel {
                                     if let Some(tool) = tool_library.get(id) {
                                         ui.small(format!("{} · Diametro Ø{} (biblioteca)",
                                             tool.geometry.kind().label(), units.length(tool.geometry.diameter_mm(), 3)));
-                                        if !matches!(&tool.geometry,
+                                        if self.geometry_step_mm.is_none() && !matches!(&tool.geometry,
                                             crate::tools::model::ToolGeometry::BallNose { .. }
                                             | crate::tools::model::ToolGeometry::Flat { .. }
                                             | crate::tools::model::ToolGeometry::BullNose { .. }) {
-                                            ui.small("Este tipo aun no dispone de solucion de contacto CAM.");
+                                            ui.small("Esta geometria requiere el motor Z-grid.");
                                         }
                                     } else {
                                         ui.colored_label(egui::Color32::YELLOW,
@@ -2434,7 +2428,9 @@ mod raster_pipeline_tests {
         assert_eq!(grid.total(), plan.total());
         assert!(plan.with_geometry(Some(0.0)).is_err());
         let positive = Parameters { allowance_mm: 0.1, ..params };
-        assert!(SamplingPlan::new(bounds, positive).unwrap().with_geometry(Some(0.025)).is_err());
+        let positive_grid=SamplingPlan::new(bounds, positive).unwrap().with_geometry(Some(0.025)).unwrap();
+        assert_eq!(positive_grid.params.allowance_mm,0.1);
+        assert!(positive_grid.engine_estimated_bytes(2).unwrap()>grid.engine_estimated_bytes(2).unwrap());
     }
 
     #[test]
@@ -2466,9 +2462,23 @@ mod raster_pipeline_tests {
             assert_eq!(progress.load(Ordering::Relaxed), plan.total());
             assert!(result.toolpath.segments.iter().flat_map(|s| s.points.iter()).all(|p| p[2] == 5.0));
             assert!(result.validation.is_structurally_valid());
-            let flat = CutterGeometry::Flat { diameter_model: 0.1 };
-            assert!(compute_with_workers(&path, bytes.len() as u64, 2, &plan,
-                flat, None, &cancel, &AtomicUsize::new(0), 1).is_err());
+            let cutters = [cutter,
+                CutterGeometry::Flat { diameter_model: 0.1 },
+                CutterGeometry::BullNose { diameter_model: 0.1, corner_radius_model: 0.025 },
+                CutterGeometry::VBit { diameter_model: 0.1, included_angle_deg: 90.0 },
+                CutterGeometry::ConicalFlat { diameter_model: 0.1, tip_diameter_model: 0.025, included_angle_deg: 60.0 },
+                CutterGeometry::ConicalBall { diameter_model: 0.1, tip_sphere_radius_model: 0.025, included_angle_deg: 60.0 }];
+            for geometry in cutters {
+                for allowance in [0.0,0.1] {
+                    let configured=SamplingPlan::new(bounds, Parameters{allowance_mm:allowance,..plan.params})
+                        .unwrap().with_geometry(Some(0.025)).unwrap();
+                    let result=compute_with_workers(&path, bytes.len() as u64, 2, &configured,
+                        geometry, None, &cancel, &AtomicUsize::new(0), 1).unwrap();
+                    assert_eq!(result.contacts, configured.total());
+                    assert!(result.toolpath.segments.iter().flat_map(|s|s.points.iter()).all(|p|(p[2]-(5.0+allowance)).abs()<1e-12));
+                    assert!(result.validation.is_structurally_valid());
+                }
+            }
             let stopped = AtomicBool::new(true);
             assert!(compute_with_workers(&path, bytes.len() as u64, 2, &plan,
                 cutter, None, &stopped, &AtomicUsize::new(0), 1).is_err());
