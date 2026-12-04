@@ -15,6 +15,8 @@ use std::sync::{
 #[derive(Default)]
 struct FinalDiagnostics {
     candidates: u64,
+    effective_radius_calls: u64,
+    effective_radius_candidates_pruned: u64,
     optimizer_calls: u64,
     optimizer_pruned: u64,
     spatial_groups: u64,
@@ -48,7 +50,7 @@ struct HfEntry { id: u32, lo: [f64; 3], hi: [f64; 3] }
 #[derive(Clone, Copy)]
 struct HfNode { lo: [f64; 3], hi: [f64; 3], begin: usize, end: usize, children: Option<[usize;2]> }
 #[derive(Default)]
-struct HfTreeStats { nodes: u64, pruned_nodes: u64, pruned_refs: u64, leaf_calls: u64, fallback_tiles: u64 }
+struct HfTreeStats { nodes: u64, pruned_nodes: u64, pruned_refs: u64, leaf_calls: u64, fallback_tiles: u64, effective_radius: bool }
 
 fn hf_build(entries: &mut [HfEntry], base: usize, nodes: &mut Vec<HfNode>) -> usize {
     let mut lo = [f64::INFINITY;3];
@@ -309,7 +311,10 @@ impl SparseMaterial {
         let mut candidate = Self::new(self.config)?;
         let mut diag = enabled.then(FinalDiagnostics::default);
         let mut done = 0usize;
-        let mut tree_stats = HfTreeStats::default();
+        let mut tree_stats = HfTreeStats {
+            effective_radius: !std::env::var_os("LAGUCAM_HEIGHTFIELD_NO_EFFECTIVE_RADIUS").is_some_and(|v| v == "1"),
+            ..HfTreeStats::default()
+        };
         for key in keys {
             // A tile can allocate at most TILE_BYTES. Do not start it if the
             // height budget would be exceeded (conservative for empty tiles).
@@ -327,7 +332,7 @@ impl SparseMaterial {
             if hierarchical { tree_stats.fallback_tiles+=1; }
             for &id in &index[&key] {
                 if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
-                candidate.apply_profiled_region(&segments[id as usize],0.0,1.0,diag.as_mut(),prune,spatial,Some(rect))?;
+                candidate.apply_profiled_region(&segments[id as usize],0.0,1.0,diag.as_mut(),prune,spatial,Some(rect),None)?;
                 done += 1;
                 // UI expects progress in units of NC moves, not index refs.
                 let scaled = ((done as u128 * segments.len() as u128)/refs.max(1) as u128) as usize;
@@ -339,7 +344,10 @@ impl SparseMaterial {
         candidate.cursor = segments.len() as f64;
         candidate.replayed_moves = segments.len();
         if let Some(d) = diag {
-            if hierarchical { eprintln!("[HF TREE] nodes={} pruned_nodes={} pruned_refs={} leaf_calls={} fallback_tiles={}",tree_stats.nodes,tree_stats.pruned_nodes,tree_stats.pruned_refs,tree_stats.leaf_calls,tree_stats.fallback_tiles); }
+            if hierarchical {
+                eprintln!("[HF TREE] nodes={} pruned_nodes={} pruned_refs={} leaf_calls={} fallback_tiles={}",tree_stats.nodes,tree_stats.pruned_nodes,tree_stats.pruned_refs,tree_stats.leaf_calls,tree_stats.fallback_tiles);
+                eprintln!("[HF RADIUS] enabled={} narrowed_calls={} candidates_pruned={}",tree_stats.effective_radius,d.effective_radius_calls,d.effective_radius_candidates_pruned);
+            }
             eprintln!("[HF TILED] seconds={:.6} index_s={index_s:.6} moves={} refs={refs} candidates={} updates={} optimizer_calls={} optimizer_pruned={} spatial_candidates_pruned={} height_bytes={}",
                 start.elapsed().as_secs_f64(),segments.len(),d.candidates,d.updates,d.optimizer_calls,d.optimizer_pruned,d.spatial_candidates_pruned,candidate.height_bytes());
             eprintln!("[HF HASH] fnv64={:016x}",candidate.height_fingerprint());
@@ -436,7 +444,11 @@ impl SparseMaterial {
             for e in &entries[n.begin..n.end] {
                 if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
                 stats.leaf_calls+=1;
-                self.apply_profiled_region(&segments[e.id as usize],0.0,1.0,diag.as_mut(),true,spatial,Some(rect))?;
+                // The rectangle maximum may be stale within this leaf, but
+                // heights only decrease, so it remains a conservative upper bound.
+                let effective = (stats.effective_radius && scale < 1e100 && guard.is_finite())
+                    .then_some((*top,guard));
+                self.apply_profiled_region(&segments[e.id as usize],0.0,1.0,diag.as_mut(),true,spatial,Some(rect),effective)?;
             }
             *top=self.hf_rect_max(key,rect);
         }
@@ -650,7 +662,7 @@ impl SparseMaterial {
         prune: bool,
         spatial: bool,
     ) -> Result<(), String> {
-        self.apply_profiled_region(segment,from_fraction,to_fraction,diag,prune,spatial,None)
+        self.apply_profiled_region(segment,from_fraction,to_fraction,diag,prune,spatial,None,None)
     }
 
     fn apply_profiled_region(
@@ -662,6 +674,7 @@ impl SparseMaterial {
         prune: bool,
         spatial: bool,
         region: Option<SampleRect>,
+        effective: Option<(f32,f64)>, // conservative rectangle maximum and numerical guard
     ) -> Result<(), String> {
         let delta: [f64; 3] =
             std::array::from_fn(|i| segment.to_model_mm[i] - segment.from_model_mm[i]);
@@ -721,6 +734,44 @@ impl SparseMaterial {
             x0=x0.max(rx0); x1=x1.min(rx1);
             y0=y0.max(ry0); y1=y1.min(ry1);
             if x0>x1 || y0>y1 { return Ok(()); }
+        }
+        // Narrow only the search rectangle, never the nominal cutter or its
+        // contact equations. Keep the unpruned and chronological paths intact.
+        if let Some((remaining_top,guard)) = effective {
+            if matches!(cutter.shape,CutterShape::Profile(_)) && prune && guard >= 0.0 {
+                let z0 = segment.from_model_mm[2] - stock.min_mm[2];
+                let z_floor = (z0+dz*from_fraction).min(z0+dz*to_fraction);
+                let limit = remaining_top as f64 - z_floor + guard;
+                if limit.is_finite() && profile.height_at(r).is_some_and(|h| h > limit) {
+                    // The upper bracket always has h(upper) > limit. No inverse
+                    // approximation is used as a contact height. Eight steps
+                    // merely control how tightly the search box is bounded.
+                    let mut lower = 0.0;
+                    let mut upper = r;
+                    for _ in 0..8 {
+                        let middle = lower + (upper-lower)*0.5;
+                        if profile.height_at(middle).is_some_and(|h| h > limit) {
+                            upper = middle;
+                        } else { lower = middle; }
+                    }
+                    let search = (upper+guard).min(r);
+                    if search < r {
+                        let before = (x1-x0+1) as u64 * (y1-y0+1) as u64;
+                        x0=x0.max(index(0,a[0].min(b[0])-search,false));
+                        x1=x1.min(index(0,a[0].max(b[0])+search,true));
+                        y0=y0.max(index(1,a[1].min(b[1])-search,false));
+                        y1=y1.min(index(1,a[1].max(b[1])+search,true));
+                        let after = if x0>x1 || y0>y1 {0} else {
+                            (x1-x0+1) as u64 * (y1-y0+1) as u64
+                        };
+                        if let Some(d)=diag.as_deref_mut() {
+                            d.effective_radius_calls+=1;
+                            d.effective_radius_candidates_pruned+=before-after;
+                        }
+                        if after==0 {return Ok(());}
+                    }
+                }
+            }
         }
         let horizontal2 = dx * dx + dy * dy;
         let horizontal = horizontal2.sqrt();
@@ -1099,6 +1150,43 @@ mod tests {
             assert_eq!(reference.height_fingerprint(),hierarchical.height_fingerprint());
             assert_eq!(progress.load(Ordering::Relaxed),moves.len());
             assert_eq!(tiled.stats().checkpoints,0);
+        }
+    }
+
+    #[test]
+    fn effective_radius_matches_nominal_sweep() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let shapes=[
+            CutterGeometry::BullNose{diameter_model:2.0,corner_radius_model:0.5},
+            CutterGeometry::VBit{diameter_model:2.0,included_angle_deg:9.0},
+            CutterGeometry::ConicalFlat{diameter_model:2.0,tip_diameter_model:0.2,included_angle_deg:9.0},
+            CutterGeometry::ConicalBall{diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0},
+        ];
+        for geometry in shapes {
+            let mut cfg=config(CutterShape::Profile(geometry),0.05);
+            cfg.cutter.cutting_length_mm=30.0;
+            cfg.stock.min_mm=[-4.0,3.0,-2.0];
+            let mut reference=SparseMaterial::new(cfg).unwrap();
+            let mut clipped=SparseMaterial::new(cfg).unwrap();
+            let rect=(0,127,0,127);
+            let mut diag=FinalDiagnostics::default();
+            let paths=[([1.0,2.0,7.9],[5.0,2.0,7.8]),
+                ([1.0,2.0,7.7],[5.0,2.0,7.7]),
+                ([3.0,3.0,8.0],[3.0,3.0,7.6]),
+                ([3.0,3.0,7.6],[3.00001,3.00001,7.5])];
+            for (i,(a,b)) in paths.into_iter().enumerate() {
+                let m=CutSegment{from_model_mm:std::array::from_fn(|j|a[j]+cfg.stock.min_mm[j]),
+                    to_model_mm:std::array::from_fn(|j|b[j]+cfg.stock.min_mm[j]),
+                    spindle_on:true,rapid:false,nc_line:i+1};
+                let top=clipped.hf_rect_max((0,0),rect);
+                reference.apply_profiled_region(&m,0.0,1.0,None,false,false,Some(rect),None).unwrap();
+                clipped.apply_profiled_region(&m,0.0,1.0,Some(&mut diag),true,true,Some(rect),Some((top,0.001))).unwrap();
+                for y in rect.2..=rect.3 {for x in rect.0..=rect.1 {
+                    assert_eq!(reference.height_at(x,y),clipped.height_at(x,y),"{geometry:?} {x},{y}");
+                }}
+            }
+            assert_eq!(reference.height_fingerprint(),clipped.height_fingerprint());
+            assert!(diag.effective_radius_candidates_pruned>0,"{geometry:?}");
         }
     }
 
