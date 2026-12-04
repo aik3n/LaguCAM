@@ -4,6 +4,7 @@
 //! Conserva la traza NC interpretada (CutSegment) como unica fuente de movimientos.
 //! No representa socavados, cavidades cerradas ni mecanizado de 5 ejes.
 //! Esta fase NO sustituye material_sim en la UI.
+use crate::cam_geometry::generic_contact::line_max;
 use crate::material_sim::{CutSegment, CutterShape, CutterSpec, MAX_SIM_MOVES, StockBox};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -360,7 +361,8 @@ impl SparseMaterial {
         let dz = delta[2];
         let stock = self.config.stock;
         let cutter = self.config.cutter;
-        let r = cutter.diameter_mm * 0.5;
+        let profile = cutter.nominal_profile()?;
+        let r = profile.radius();
         let r2 = r * r;
         let top = stock.size_mm[2] as f32;
         let absolute_top = stock.min_mm[2] + stock.size_mm[2];
@@ -413,6 +415,8 @@ impl SparseMaterial {
                     let bowl = match cutter.shape {
                         CutterShape::Flat => 0.0,
                         CutterShape::Ball => r - (r2 - rr).max(0.0).sqrt(),
+                        CutterShape::Profile(_) => profile.height_at(rr.sqrt().min(r))
+                            .ok_or("Perfil radial invalido")?,
                     };
                     a[2].min(b[2]) + bowl
                 } else {
@@ -431,6 +435,34 @@ impl SparseMaterial {
                     if lower > upper {
                         continue;
                     }
+                    if let CutterShape::Profile(_) = cutter.shape {
+                        // Interseccion real del disco con el intervalo temporal.
+                        let lo = (t0 - window).max(from_fraction);
+                        let hi = (t0 + window).min(to_fraction);
+                        if lo > hi || perpendicular2 > r2 {
+                            continue;
+                        }
+                        let perpendicular = perpendicular2.sqrt();
+                        let z0 = segment.from_model_mm[2] - stock.min_mm[2];
+                        let min_rel = if dz == 0.0 {
+                            let t = t0.clamp(lo, hi);
+                            let rho = perpendicular.hypot((t - t0) * horizontal).min(r);
+                            z0 + profile.height_at(rho).ok_or("Perfil radial invalido")?
+                        } else {
+                            // min(z+h) = -max(-z-h). Reutilizar el solver de aristas.
+                            // Coordenada longitudinal centrada para evitar cancelacion.
+                            let bounds = line_max(&profile, (lo-t0)*horizontal,
+                                (hi-t0)*horizontal, -(z0+dz*lo), -(z0+dz*hi),
+                                0.0, perpendicular, 1e-6)
+                                .map_err(|e| format!("Linea {}: barrido continuo: {e:?}", segment.nc_line))?;
+                            // Usar una estimacion superior de la altura minima para no
+                            // eliminar material adicional por la tolerancia del solver.
+                            -bounds.lower
+                        };
+                        let z = min_rel.clamp(0.0, stock.size_mm[2]) as f32;
+                        self.lower_sample(ix, iy, z, top);
+                        continue;
+                    }
                     let t = match cutter.shape {
                         CutterShape::Flat => {
                             if dz >= 0.0 {
@@ -443,6 +475,7 @@ impl SparseMaterial {
                             let optimal = t0 - (axial_slope * q / slope_div) / horizontal;
                             optimal.clamp(lower, upper)
                         }
+                        CutterShape::Profile(_) => unreachable!(),
                     };
                     let residual_x = px - dx * t;
                     let residual_y = py - dy * t;
@@ -456,25 +489,27 @@ impl SparseMaterial {
                     let bowl = match cutter.shape {
                         CutterShape::Flat => 0.0,
                         CutterShape::Ball => r - (r2 - rr).max(0.0).sqrt(),
+                        CutterShape::Profile(_) => unreachable!(),
                     };
                     segment.from_model_mm[2] + dz * t + bowl
                 };
                 let z = ((min_height - stock.min_mm[2]).clamp(0.0, stock.size_mm[2])) as f32;
-                if z >= top {
-                    continue;
-                }
-                let entry = self
-                    .tiles
-                    .entry((ix / TILE, iy / TILE))
-                    .or_insert_with(|| Arc::from(vec![top; SAMPLES_PER_TILE]));
-                let pixel = (iy % TILE) * TILE + (ix % TILE);
-                if z < entry[pixel] {
-                    Arc::make_mut(entry)[pixel] = z;
-                    self.dirty_tiles.insert((ix / TILE, iy / TILE));
-                }
+                self.lower_sample(ix, iy, z, top);
             }
         }
         Ok(())
+    }
+
+    fn lower_sample(&mut self, ix: usize, iy: usize, z: f32, top: f32) {
+        if z >= top { return; }
+        let key = (ix / TILE, iy / TILE);
+        let entry = self.tiles.entry(key)
+            .or_insert_with(|| Arc::from(vec![top; SAMPLES_PER_TILE]));
+        let pixel = (iy % TILE) * TILE + (ix % TILE);
+        if z < entry[pixel] {
+            Arc::make_mut(entry)[pixel] = z;
+            self.dirty_tiles.insert(key);
+        }
     }
     /// Posicion de reproduccion: parte entera = movimientos completos,
     /// fraccion = parte del movimiento siguiente.
@@ -685,6 +720,61 @@ mod tests {
         assert_eq!(field.height_at(1000, 10), height);
         assert!(field.take_dirty_regions().is_empty());
     }
+    #[test]
+    fn shared_profiles_sweep_horizontal_vertical_and_inclined() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let shapes = [
+            CutterGeometry::BullNose { diameter_model: 2.0, corner_radius_model: 0.3 },
+            CutterGeometry::VBit { diameter_model: 2.0, included_angle_deg: 90.0 },
+            CutterGeometry::ConicalFlat { diameter_model: 2.0, tip_diameter_model: 0.4, included_angle_deg: 90.0 },
+            CutterGeometry::ConicalBall { diameter_model: 2.0, tip_sphere_radius_model: 0.2, included_angle_deg: 60.0 },
+        ];
+        for geometry in shapes {
+            let cfg = config(CutterShape::Profile(geometry), 0.1);
+            let profile = cfg.cutter.nominal_profile().unwrap();
+            let mut field = SparseMaterial::new(cfg).unwrap();
+            let cancel = AtomicBool::new(false);
+            let progress = AtomicUsize::new(0);
+            let line = CutSegment { from_model_mm: [2.0, 10.0, 3.0],
+                to_model_mm: [18.0, 10.0, 3.0], spindle_on: true, rapid: false, nc_line: 1 };
+            field.calculate_final(&[line], &cancel, &progress).unwrap();
+            for i in [0, 2, 5, 10] {
+                let expected = 3.0 + profile.height_at(i as f64 * 0.1).unwrap();
+                assert!((field.height_at(100, 100+i).unwrap()-expected).abs()<2e-6, "{geometry:?}");
+            }
+            assert_eq!(field.height_at(100, 112), Some(8.0));
+            let vertical = CutSegment { from_model_mm: [10.0, 10.0, 7.0],
+                to_model_mm: [10.0, 10.0, 2.0], ..line };
+            let mut field = SparseMaterial::new(cfg).unwrap();
+            field.calculate_final(&[vertical], &cancel, &progress).unwrap();
+            assert!((field.height_at(100,105).unwrap()-2.0-profile.height_at(0.5).unwrap()).abs()<2e-6);
+            let ramp = CutSegment { from_model_mm: [8.0,10.0,3.0],
+                to_model_mm: [12.0,10.0,4.0], ..line };
+            let mut final_field = SparseMaterial::new(cfg).unwrap();
+            final_field.calculate_final(&[ramp], &cancel, &progress).unwrap();
+            let mut replay = SparseMaterial::new(cfg).unwrap();
+            replay.seek(&[ramp], 0.5).unwrap();
+            replay.seek(&[ramp], 1.0).unwrap();
+            let mut ops = SparseMaterial::new(cfg).unwrap();
+            ops.apply_operation(&[ramp], &cancel, &progress).unwrap();
+            for y in 90..=110 { for x in 70..=130 {
+                let z = final_field.height_at(x,y).unwrap();
+                assert!((z-replay.height_at(x,y).unwrap()).abs()<3e-6);
+                assert_eq!(Some(z),ops.height_at(x,y));
+            }}
+            // Independent dense temporal reference at a noncentral sample.
+            let mut reference = 8.0_f64;
+            for i in 0..=100_000 {
+                let t = i as f64 / 100_000.0;
+                let rho = (10.0_f64-(8.0+4.0*t)).hypot(0.5);
+                if let Some(h) = profile.height_at(rho) {
+                    reference = reference.min(3.0+t+h);
+                }
+            }
+            assert!((final_field.height_at(100,105).unwrap()-reference).abs()<1e-5);
+        }
+    }
+
     fn config(shape: CutterShape, spacing_mm: f64) -> SparseConfig {
         SparseConfig {
             stock: StockBox {
@@ -865,6 +955,7 @@ mod tests {
             let expected = match shape {
                 CutterShape::Flat => 3.0,
                 CutterShape::Ball => 3.0 + 1.0 - (1.0_f64 - 0.5_f64 * 0.5).sqrt(),
+                CutterShape::Profile(_) => unreachable!(),
             };
             assert!((off_center - expected).abs() < 1e-5);
             assert_eq!(s.height_at(100, 120), Some(8.0));

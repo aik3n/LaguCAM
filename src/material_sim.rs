@@ -3,6 +3,7 @@
 //! Una altura Z por XY: no representa socavados, cavidades cerradas ni 5 ejes.
 //! El barrido se discretiza sobre el segmento NC; es una aproximacion, no certificacion CNC.
 
+use crate::cam_geometry::tool_profile::{CutterGeometry, CutterProfile};
 use crate::nc_contract::{NcEventKind, NcMotionKind, NcSpindleMode, NcTrace};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -13,10 +14,11 @@ const MAX_DENSE_SIM_MOVES: usize = 100_000;
 
 const MAX_SWEEP_SAMPLES: usize = 8_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CutterShape {
     Flat,
     Ball,
+    Profile(CutterGeometry),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,7 +38,24 @@ impl CutterSpec {
         {
             return Err("Fresa plana o esferica no valida para simulacion".into());
         }
+        let profile = self.nominal_profile()?;
+        if self.cutting_length_mm < profile.nominal_max_height() {
+            return Err("Longitud de corte insuficiente para el perfil nominal".into());
+        }
         Ok(())
+    }
+
+    pub fn nominal_profile(self) -> Result<CutterProfile, String> {
+        let geometry = match self.shape {
+            CutterShape::Flat => CutterGeometry::Flat { diameter_model: self.diameter_mm },
+            CutterShape::Ball => CutterGeometry::BallNose { diameter_model: self.diameter_mm },
+            CutterShape::Profile(geometry) => geometry,
+        };
+        let profile = CutterProfile::new(geometry, 0.0)?;
+        if profile.radius() != self.diameter_mm * 0.5 {
+            return Err("Diametro del perfil incompatible con la fresa".into());
+        }
+        Ok(profile)
     }
 
     /// Altura minima de la superficie cortante sobre la punta para un radio XY.
@@ -48,6 +67,7 @@ impl CutterSpec {
         match self.shape {
             CutterShape::Flat => Some(0.0),
             CutterShape::Ball => Some(radius - (radius * radius - radius_sq).max(0.0).sqrt()),
+            CutterShape::Profile(_) => self.nominal_profile().ok()?.height_at(radius_sq.sqrt().min(radius)),
         }
     }
 }

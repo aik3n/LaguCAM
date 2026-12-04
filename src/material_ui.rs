@@ -9,6 +9,7 @@ use crate::{
     tools::model::{Tool, ToolGeometry, ToolLibrary},
 };
 use cam_libre_visor::sparse_material::MaterialRegion;
+use cam_libre_visor::cam_geometry::tool_profile::CutterGeometry;
 use cam_libre_visor::{
     material_sim::{
         CutSegment, CutterShape, CutterSpec, MaterialHeightfield, StockBox, segments_from_trace,
@@ -95,7 +96,14 @@ fn supported_spec(tool: &Tool) -> Option<CutterSpec> {
     let shape = match &tool.geometry {
         ToolGeometry::Flat { .. } => CutterShape::Flat,
         ToolGeometry::BallNose { .. } => CutterShape::Ball,
-        _ => return None,
+        ToolGeometry::BullNose { cutting_diameter_mm, corner_radius_mm } =>
+            CutterShape::Profile(CutterGeometry::BullNose { diameter_model: *cutting_diameter_mm, corner_radius_model: *corner_radius_mm }),
+        ToolGeometry::VBit { cutting_diameter_mm, included_angle_deg } =>
+            CutterShape::Profile(CutterGeometry::VBit { diameter_model: *cutting_diameter_mm, included_angle_deg: *included_angle_deg }),
+        ToolGeometry::ConicalFlat { cutting_diameter_mm, tip_diameter_mm, included_angle_deg } =>
+            CutterShape::Profile(CutterGeometry::ConicalFlat { diameter_model: *cutting_diameter_mm, tip_diameter_model: *tip_diameter_mm, included_angle_deg: *included_angle_deg }),
+        ToolGeometry::ConicalBall { cutting_diameter_mm, tip_sphere_radius_mm, included_angle_deg } =>
+            CutterShape::Profile(CutterGeometry::ConicalBall { diameter_model: *cutting_diameter_mm, tip_sphere_radius_model: *tip_sphere_radius_mm, included_angle_deg: *included_angle_deg }),
     };
     tool.validate().ok()?;
     Some(CutterSpec {
@@ -335,7 +343,7 @@ impl MaterialUi {
             .current_snapshot(project, library)
             .ok_or("Selecciona una fresa y define un bruto")?;
         let cutter = supported_spec(&snapshot.tool)
-            .ok_or("El prototipo 2.5D admite unicamente fresas planas o esfericas")?;
+            .ok_or("Geometria de fresa no valida para simulacion 2.5D")?;
         snapshot.stock.validate()?;
         let model = project.model.as_ref().ok_or("Abre un modelo STL")?;
         let stock = project.stock.as_ref().ok_or("Define un bruto")?;

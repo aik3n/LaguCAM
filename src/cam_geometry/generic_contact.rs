@@ -165,7 +165,7 @@ fn analytic_line_max(profile: &CutterProfile, lo: f64, hi: f64,
 // is affine. The objective is concave, because the radial lower envelope
 // is convex and nondecreasing. All six shared profiles have that property,
 // including their radial and axial offsets. No derivative is needed at a kink.
-fn line_max(profile: &CutterProfile, lo: f64, hi: f64, zlo: f64, zhi: f64,
+pub(crate) fn line_max(profile: &CutterProfile, lo: f64, hi: f64, zlo: f64, zhi: f64,
             centre: f64, perpendicular: f64, tolerance: f64) -> Result<ContactBounds, ContactError> {
     let scale = profile.radius().max(profile.nominal_max_height().abs())
         .max(profile.allowance()).max(zlo.abs()).max(zhi.abs()).max(1.0);
