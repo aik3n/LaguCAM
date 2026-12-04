@@ -42,7 +42,7 @@ La aplicación usa **Rust 2024**, `egui/eframe`, `glow/OpenGL` y configuración 
 - **NC individual y conjunto:** deben compartir motor interno sin imponer al individual restricciones del conjunto. Mantener las dos interfaces públicas, sus reglas de Start/End, despejes, T/M6 y la precedencia de errores.
 - **Exportación NC:** bloquear errores reales, no exigir casillas para aceptar riesgos; regenerar antes de guardar. El operador es responsable de máquina, origen, herramientas y fijaciones.
 - **Persistencia:** proyecto `.lagucam` con referencia externa al STL; no copiar gigabytes de malla en el proyecto ni crear backups automáticos de proyectos.
-- **Bibliotecas:** fresa global con UUID y SHA-256 de geometría; configuración portable y separada de máquina y postprocesador.
+- **Bibliotecas:** fresa global con UUID y SHA-256 de geometría; configuración portable y separada de máquina y postprocesador. En desarrollo, config/ en la raíz del proyecto, fuera de target y excluida de Git; en distribución, junto al ejecutable.
 - **Ayuda contextual:** un icono Lucide con tooltip abre una modal independiente, sin expandir el editor.
 - **Seguridad:** una trayectoria o un G-code que pasa pruebas estructurales **no demuestra** ausencia de colisiones ni autoriza mecanizado real.
 
@@ -80,6 +80,7 @@ Decisión vigente de arquitectura:
 - Dos motores seleccionables únicamente en las opciones generales: BVH (geometría continua del STL) y Z-grid (geometría discretizada). La resolución geométrica de Z-grid también es una preferencia general, independiente de la estrategia.
 - Una biblioteca matemática continua para los seis perfiles: plana, esférica, toroidal, V-bit, cónica plana y cónica esférica; sobrematerial radial y axial del mismo valor y referencia en la punta nominal. Para un perfil f(r), el perfil efectivo es f(max(0,r-a))-a con alcance R+a. Es conservador respecto a un offset uniforme ideal; un plano a 45° recibe una separación normal de a·sqrt(2). Z-grid discretiza esta definición y BVH la utiliza directamente.
 - BVH usa el solucionador continuo genérico para las seis herramientas. La tolerancia objetivo de contacto es 0,000001 mm, no una tolerancia de máquina ni trayectoria. Validar geometría, rendimiento y comportamiento real antes de retirar las referencias nominales de comparación.
+- BVH descarta nodos y primitivas mediante cotas superiores de contacto dependientes del perfil y de la distancia XY mínima. Comparar contra contacto exhaustivo dentro de la tolerancia antes de acreditar rendimiento.
 - Optimizar Z-grid con cotas jerárquicas de máximos, descartando regiones que no pueden mejorar el contacto sin cambiar el resultado del modelo discretizado. No reducir artificialmente el diámetro de corte. Reutilizar las estructuras geométricas con invalidación correcta y medir memoria, rendimiento y precisión.
 
 Los objetivos de desarrollo no son capacidades acreditadas. Preservar determinismo, cancelación, portabilidad y separación de responsabilidades CAM/NC; comparar resultados antes y después de cada optimización.

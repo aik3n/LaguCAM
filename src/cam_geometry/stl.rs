@@ -1100,6 +1100,26 @@ impl FileBvh {
             let z = f64::from(zmax);
             if allowance == 0.0 { z } else { (z+allowance).next_up() }
         };
+        // Lower distance to an outward-rounded XY box. Round each positive
+        // subtraction down, then allow for error in the Euclidean norm.
+        // The profile is nondecreasing. Its height uncertainty includes the
+        // square-root endpoint sensitivity of circular components.
+        let scale = radius.max(profile.nominal_max_height().abs()).max(allowance).max(1.0);
+        let height_guard = 16.0 * f64::EPSILON.sqrt() * scale;
+        let upper_at = |bounds: [f32;4], zmax: f32| -> f64 {
+            let dx = (f64::from(bounds[0])-x).max(x-f64::from(bounds[1])).max(0.0);
+            let dy = (f64::from(bounds[2])-y).max(y-f64::from(bounds[3])).max(0.0);
+            let dx = dx.next_down().max(0.0);
+            let dy = dy.next_down().max(0.0);
+            let distance = dx.hypot(dy);
+            let r = (distance * (1.0-8.0*f64::EPSILON)).max(0.0);
+            if r > radius.next_up() { return f64::NEG_INFINITY; }
+            let coarse = z_upper(zmax);
+            if let Some(h) = profile.height_at(r.min(radius)) {
+                let fine = ((f64::from(zmax)-h).next_up()+height_guard).next_up();
+                coarse.min(fine)
+            } else { coarse }
+        };
         let mut stats = FileQueryStats::default();
         let mut io = G15IoStats::default();
         let mut best_lower = f64::NEG_INFINITY;
@@ -1109,18 +1129,25 @@ impl FileBvh {
             let node = self.index.nodes[id as usize];
             stats.nodes_visited += 1;
             if stats.nodes_visited.is_multiple_of(1024) { g17_check_cancel(Some(cancel))?; }
-            if z_upper(node.zmax) <= best_lower || !disk_could_intersect(node.bounds,x,y,radius) {
+            if upper_at(node.bounds,node.zmax) <= best_lower {
                 continue;
             }
             if node.left != NO_CHILD {
-                let left = self.index.nodes[node.left as usize].zmax;
-                let right = self.index.nodes[node.right as usize].zmax;
-                if left >= right { stack.push(node.right); stack.push(node.left); }
-                else { stack.push(node.left); stack.push(node.right); }
+                let l = self.index.nodes[node.left as usize];
+                let r = self.index.nodes[node.right as usize];
+                let left = upper_at(l.bounds,l.zmax);
+                let right = upper_at(r.bounds,r.zmax);
+                if left >= right {
+                    if right > best_lower { stack.push(node.right); }
+                    if left > best_lower { stack.push(node.left); }
+                } else {
+                    if left > best_lower { stack.push(node.left); }
+                    if right > best_lower { stack.push(node.right); }
+                }
             } else {
                 for p in &self.index.records[node.start as usize..node.end as usize] {
                     let upper = z_upper(p.zmax);
-                    if upper <= best_lower || !disk_could_intersect(p.bounds(),x,y,radius) { continue; }
+                    if upper <= best_lower || upper_at(p.bounds(),p.zmax) <= best_lower { continue; }
                     stats.candidates += 1;
                     if stats.candidates.is_multiple_of(256) { g17_check_cancel(Some(cancel))?; }
                     let record = cache.record(&mut self.source,self.index.records.len(),p.id,&mut io)?;

@@ -1,4 +1,4 @@
-//! Configuración portable: misma carpeta que el ejecutable, sin AppData ni Registro.
+//! Configuración portable: fuera de target en desarrollo, junto al ejecutable distribuido.
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -22,7 +22,16 @@ fn path_for(executable: &Path, file: &str) -> Result<PathBuf, String> {
     let parent = executable
         .parent()
         .ok_or("No se puede determinar la carpeta del ejecutable")?;
-    Ok(parent.join("config").join(file))
+    // Only the build tree of this source checkout is special. A copied
+    // portable executable continues to use its own adjacent configuration.
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let build = source.join("target");
+    let root = match (executable.canonicalize(), build.canonicalize(), source.canonicalize()) {
+        (Ok(exe), Ok(target), Ok(project)) if exe.starts_with(&target)
+            && project.join("Cargo.toml").is_file() => project,
+        _ => parent.to_path_buf(),
+    };
+    Ok(root.join("config").join(file))
 }
 
 pub fn config_file(file: &str) -> Result<PathBuf, String> {

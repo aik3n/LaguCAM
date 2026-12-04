@@ -327,8 +327,8 @@ impl Options {
                 }
                 ui.separator();
                 ui.label("Configuración portable");
-                ui.monospace("config/settings.json");
-                ui.small("Las preferencias se guardan junto al ejecutable, no en AppData.");
+                if let Some(path) = self.path.as_ref() { ui.monospace(path.display().to_string()); }
+                ui.small("Configuración local: fuera de target en desarrollo; junto al ejecutable en distribución.");
                 if let Some(error) = &self.error {
                     ui.colored_label(egui::Color32::RED, error.as_str());
                 }
