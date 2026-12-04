@@ -1,0 +1,274 @@
+//! Continuous contact with a convex radial cutting profile on one STL triangle.
+//! No sampling grid: optimize on the clipped edges and on the radial ray of
+//! the planar face gradient. Bounds describe the numerical optimization in
+//! model units; floating-point geometric predicates are not exact predicates.
+use super::{tool_profile::CutterProfile, ContactError, Vec3};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContactBounds {
+    pub lower: f64,
+    pub upper: f64,
+}
+
+fn finite(v: f64) -> Result<f64, ContactError> {
+    if v.is_finite() { Ok(v) } else { Err(ContactError::ArithmeticRange) }
+}
+
+fn merge(best: &mut Option<ContactBounds>, next: ContactBounds) {
+    *best = Some(match *best {
+        None => next,
+        Some(b) => ContactBounds { lower: b.lower.max(next.lower), upper: b.upper.max(next.upper) },
+    });
+}
+
+// On a line in the disk, radius is hypot(perpendicular, s-centre) and Z
+// is affine. The objective is concave, because the radial lower envelope
+// is convex and nondecreasing. All six shared profiles have that property,
+// including their Euclidean offsets. No derivative is needed at a kink.
+fn line_max(profile: &CutterProfile, lo: f64, hi: f64, zlo: f64, zhi: f64,
+            centre: f64, perpendicular: f64, tolerance: f64) -> Result<ContactBounds, ContactError> {
+    let scale = profile.radius().max(profile.nominal_max_height().abs())
+        .max(profile.allowance()).max(zlo.abs()).max(zhi.abs()).max(1.0);
+    // Ordinary roundoff guard on function values. This is not a formal
+    // interval-arithmetic guarantee for geometry predicates or sqrt at tangency.
+    let guard = 128.0 * f64::EPSILON * scale;
+    if guard > tolerance / 16.0 { return Err(ContactError::ArithmeticRange); }
+    let span = finite(hi-lo)?;
+    let dz = finite(zhi-zlo)?;
+    let z = |t: f64| if t == 0.0 { zlo } else if t == 1.0 { zhi } else { zlo + dz*t };
+    let radius = |t: f64| perpendicular.hypot((lo + span*t)-centre).min(profile.radius());
+    let value = |t: f64| -> Result<f64, ContactError> {
+        finite(z(t) - profile.height_at(radius(t)).ok_or(ContactError::ArithmeticRange)?)
+    };
+    let closest = if span == 0.0 { 0.0 } else { ((centre-lo)/span).clamp(0.0,1.0) };
+    let mut best = value(0.0)?.max(value(1.0)?).max(value(closest)?);
+    if span == 0.0 {
+        return Ok(ContactBounds { lower: best-guard, upper: best+guard });
+    }
+    let (mut a, mut b) = (0.0, 1.0);
+    let mut discarded_upper = f64::NEG_INFINITY;
+    for _ in 0..192 {
+        // Independent upper bound: greatest linear Z minus smallest radial
+        // profile height on the remaining interval.
+        let rmin = radius(closest.clamp(a,b));
+        let upper = finite(z(a).max(z(b)) - profile.height_at(rmin).ok_or(ContactError::ArithmeticRange)? + guard)?;
+        let total_upper = upper.max(discarded_upper).max(best+guard);
+        if total_upper-(best-guard) <= tolerance {
+            return Ok(ContactBounds { lower: best-guard, upper: total_upper });
+        }
+        let t1 = a+(b-a)/3.0;
+        let t2 = b-(b-a)/3.0;
+        if !(a < t1 && t1 < t2 && t2 < b) { break; }
+        let v1 = value(t1)?;
+        let v2 = value(t2)?;
+        best = best.max(v1).max(v2);
+        // For a concave function, the secant between t1 and t2 bounds the
+        // two outer thirds from above. Include a value uncertainty guard in
+        // the secant before discarding either side, even for near-equal values.
+        let gap = t2-t1;
+        let delta = v2-v1;
+        let left = finite(v1+guard + ((2.0*guard-delta)/gap).max(0.0)*(t1-a))?;
+        let right = finite(v2+guard + ((delta+2.0*guard)/gap).max(0.0)*(b-t2))?;
+        if left <= best-guard+tolerance && right <= best-guard+tolerance {
+            discarded_upper = discarded_upper.max(left).max(right);
+            a=t1; b=t2;
+        } else if delta >= 0.0 && left <= best-guard+tolerance {
+            discarded_upper = discarded_upper.max(left);
+            a=t1;
+        } else if right <= best-guard+tolerance {
+            discarded_upper = discarded_upper.max(right);
+            b=t2;
+        } else if left <= best-guard+tolerance {
+            discarded_upper = discarded_upper.max(left);
+            a=t1;
+        } else {
+            return Err(ContactError::ArithmeticRange);
+        }
+    }
+    Err(ContactError::ArithmeticRange)
+}
+
+fn edge_max(a: Vec3, b: Vec3, profile: &CutterProfile, tolerance: f64) -> Result<Option<ContactBounds>, ContactError> {
+    let dx=finite(b.x-a.x)?;
+    let dy=finite(b.y-a.y)?;
+    let length=finite(dx.hypot(dy))?;
+    let r=profile.radius();
+    if length==0.0 {
+        let rho=finite(a.x.hypot(a.y))?;
+        if rho>r { return Ok(None); }
+        return line_max(profile,0.0,0.0,a.z.max(b.z),a.z.max(b.z),0.0,rho,tolerance).map(Some);
+    }
+    let ux=dx/length;
+    let uy=dy/length;
+    let centre=finite(-a.x.mul_add(ux,a.y*uy))?;
+    let perpendicular=finite(a.x.mul_add(uy,-a.y*ux).abs())?;
+    if perpendicular>r { return Ok(None); }
+    let half=finite(((r-perpendicular)*(r+perpendicular)).sqrt())?;
+    let lo=(centre-half).max(0.0);
+    let hi=(centre+half).min(length);
+    if lo>hi { return Ok(None); }
+    let dz=finite(b.z-a.z)?;
+    let z_at=|s:f64| if s==0.0 { a.z } else if s==length { b.z } else { a.z+dz*(s/length) };
+    line_max(profile,lo,hi,finite(z_at(lo))?,finite(z_at(hi))?,centre,perpendicular,tolerance).map(Some)
+}
+
+fn cross(ax:f64,ay:f64,bx:f64,by:f64)->f64 { ax.mul_add(by,-ay*bx) }
+
+// Clip s*d, s>=0, against the three oriented face half-planes, then
+// interpolate Z using the plane's barycentric coordinates. Any maximum
+// not on an edge must be on this ray: at fixed radius the linear face Z
+// is maximal in the gradient direction. A constant-Z face only needs
+// the origin if it lies inside, or the boundary otherwise.
+fn face_max(p:[Vec3;3], profile:&CutterProfile, tolerance:f64)->Result<Option<ContactBounds>,ContactError>{
+    let a=p[0];
+    let e1=(finite(p[1].x-a.x)?,finite(p[1].y-a.y)?,finite(p[1].z-a.z)?);
+    let e2=(finite(p[2].x-a.x)?,finite(p[2].y-a.y)?,finite(p[2].z-a.z)?);
+    let det=finite(cross(e1.0,e1.1,e2.0,e2.1))?;
+    if det==0.0 { return Ok(None); } // vertical/degenerate projection: edges cover its envelope
+    let sign=det.signum();
+    let gx=finite(cross(e1.2,e1.1,e2.2,e2.1)*sign)?;
+    let gy=finite(cross(e1.0,e1.2,e2.0,e2.2)*sign)?;
+    let g=finite(gx.hypot(gy))?;
+    let (ux,uy)=if g==0.0 {(1.0,0.0)} else {(gx/g,gy/g)};
+    let mut lo=0.0_f64;
+    let mut hi=if g==0.0 {0.0} else {profile.radius()};
+    for i in 0..3 {
+        let a=p[i]; let b=p[(i+1)%3];
+        let dx=finite(b.x-a.x)?; let dy=finite(b.y-a.y)?;
+        let c=finite(sign*cross(dx,dy,-a.x,-a.y))?;
+        let m=finite(sign*cross(dx,dy,ux,uy))?;
+        if m==0.0 { if c<0.0 {return Ok(None);} }
+        else if m>0.0 {lo=lo.max(-c/m);} else {hi=hi.min(-c/m);}
+        if lo>hi {return Ok(None);}
+    }
+    let z_at=|s:f64|->Result<f64,ContactError>{
+        let qx=finite(ux*s-a.x)?; let qy=finite(uy*s-a.y)?;
+        let u=finite(cross(qx,qy,e2.0,e2.1)/det)?;
+        let v=finite(cross(e1.0,e1.1,qx,qy)/det)?;
+        // Reject badly conditioned interpolation rather than producing a
+        // fictitious face contact. Small endpoint roundoff is expected.
+        if u < -1e-8 || v < -1e-8 || u+v > 1.0+1e-8 {return Err(ContactError::ArithmeticRange);}
+        finite(e2.2.mul_add(v,e1.2.mul_add(u,a.z)))
+    };
+    line_max(profile,lo,hi,z_at(lo)?,z_at(hi)?,0.0,0.0,tolerance).map(Some)
+}
+
+/// Maximum tip Z over the part of a triangle inside the cutter disk.
+/// `tolerance` is an absolute optimization tolerance in model units.
+/// `None` means no triangle contact, not a safe machine movement.
+/// On inability to meet the numerical tolerance return an error, never a
+/// knowingly unconverged approximation. This reference solver is not yet
+/// wired into BVH or the production CAM pipeline.
+pub fn continuous_tip_bounds_triangle(triangle:[Vec3;3], x:f64,y:f64,
+    profile:&CutterProfile,tolerance:f64)->Result<Option<ContactBounds>,ContactError>{
+    if !x.is_finite() || !y.is_finite() || !tolerance.is_finite() || tolerance<=0.0
+        || triangle.iter().any(|v|!v.finite()) {return Err(ContactError::InvalidInput);}
+    let mut p=triangle;
+    for v in &mut p {v.x=finite(v.x-x)?;v.y=finite(v.y-y)?;}
+    // Cheap rejection, also avoids unnecessary plane arithmetic.
+    let r=profile.radius();
+    if p.iter().all(|v|v.x>r)||p.iter().all(|v|v.x< -r)||p.iter().all(|v|v.y>r)||p.iter().all(|v|v.y< -r){return Ok(None);}
+    let mut best=None;
+    for i in 0..3 {if let Some(b)=edge_max(p[i],p[(i+1)%3],profile,tolerance)? {merge(&mut best,b);}}
+    if let Some(b)=face_max(p,profile,tolerance)? {merge(&mut best,b);}
+    if let Some(b)=best {if b.upper-b.lower>tolerance {return Err(ContactError::ArithmeticRange);}}
+    Ok(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{ball_tip_height_triangle, flat_tip_height_triangle, bull::bull_tip_height_triangle, tool_profile::CutterGeometry};
+    const TOL:f64=1e-6;
+    fn v(x:f64,y:f64,z:f64)->Vec3 {Vec3{x,y,z}}
+    fn cutters()->[CutterGeometry;6]{[
+        CutterGeometry::Flat{diameter_model:6.0},
+        CutterGeometry::BallNose{diameter_model:6.0},
+        CutterGeometry::BullNose{diameter_model:6.0,corner_radius_model:0.5},
+        CutterGeometry::VBit{diameter_model:6.0,included_angle_deg:30.0},
+        CutterGeometry::ConicalFlat{diameter_model:6.0,tip_diameter_model:0.2,included_angle_deg:30.0},
+        CutterGeometry::ConicalBall{diameter_model:6.0,tip_sphere_radius_model:0.1,included_angle_deg:30.0},
+    ]}
+    fn check(b:ContactBounds, expected:f64){
+        assert!(b.upper-b.lower<=TOL,"{b:?}");
+        assert!((b.upper-expected).abs()<=TOL+1e-9,"{b:?} expected {expected}");
+        assert!(b.lower<=expected+1e-9 && b.upper>=expected-1e-9,"{b:?} expected {expected}");
+    }
+    #[test]fn all_profiles_horizontal_and_allowance(){
+        let t=[v(-10.,-10.,5.),v(10.,-10.,5.),v(0.,10.,5.)];
+        for c in cutters(){for a in [0.,0.2,1.0]{
+            let p=CutterProfile::new(c,a).unwrap();
+            check(continuous_tip_bounds_triangle(t,0.,0.,&p,TOL).unwrap().unwrap(),5.+a);
+            assert_eq!(continuous_tip_bounds_triangle(t,100.,100.,&p,TOL).unwrap(),None);
+        }}
+    }
+    #[test]fn ramp_known_support_for_six_profiles(){
+        for m in [0.5_f64,5.0]{
+            let t=[v(-20.,-20.,10.-20.*m),v(20.,-20.,10.+20.*m),v(0.,20.,10.)];
+            let norm=m.hypot(1.0);
+            let cone=1.0/15_f64.to_radians().tan();
+            let tangent=0.1*15_f64.to_radians().cos();
+            let h_t=0.1*(1.0-15_f64.to_radians().sin());
+            let expected=[3.*m,3.*(norm-1.),2.5*m+0.5*(norm-1.),
+                if m<=cone {0.}else{3.*(m-cone)},
+                if m<=cone {0.1*m}else{3.*m-2.9*cone},
+                if m<=cone {0.1*(norm-1.)}else{3.*m-h_t-(3.-tangent)*cone}];
+            for (c,e) in cutters().into_iter().zip(expected){for a in [0.,0.2]{
+                let p=CutterProfile::new(c,a).unwrap();
+                check(continuous_tip_bounds_triangle(t,0.,0.,&p,TOL).unwrap().unwrap(),10.+e+a*norm);
+            }}
+        }
+    }
+    #[test]fn compare_existing_specialized_contacts(){
+        let cases=[
+            [v(-2.,-1.,1.),v(4.,0.5,5.),v(0.,3.,2.)],
+            [v(2.,-5.,0.),v(2.,5.,8.),v(2.,0.,12.)],
+            [v(-4.,-4.,1.),v(-4.,4.,5.),v(-2.,0.,3.)],
+            [v(3.,-4.,2.),v(3.,4.,6.),v(5.,0.,8.)],
+            [v(1.,1.,2.);3],
+        ];
+        for t in cases {for (x,y) in [(0.,0.),(1.,-0.5),(-2.,1.),(20.,20.)] {
+            for (c,r) in [
+                (cutters()[0],flat_tip_height_triangle(t,x,y,3.).unwrap()),
+                (cutters()[1],ball_tip_height_triangle(t,x,y,3.).unwrap()),
+                (cutters()[2],bull_tip_height_triangle(t,x,y,3.,0.5,0.).unwrap()),
+            ]{
+                let p=CutterProfile::new(c,0.).unwrap();
+                match (continuous_tip_bounds_triangle(t,x,y,&p,TOL).unwrap(),r){
+                    (Some(b),Some(e))=>check(b,e),
+                    (None,None)=>{},
+                    other=>panic!("contact presence mismatch {other:?}"),
+                }
+            }
+        }}
+    }
+    #[test]fn sphere_and_bull_positive_allowance_against_specialized(){
+        let t=[v(-4.,-2.,1.),v(4.,-1.,5.),v(1.,4.,2.)];
+        for a in [0.1,0.5]{
+            let p=CutterProfile::new(cutters()[1],a).unwrap();
+            let r=ball_tip_height_triangle(t,0.,0.,3.+a).unwrap().unwrap()+a;
+            check(continuous_tip_bounds_triangle(t,0.,0.,&p,TOL).unwrap().unwrap(),r);
+            let p=CutterProfile::new(cutters()[2],a).unwrap();
+            let r=bull_tip_height_triangle(t,0.,0.,3.,0.5,a).unwrap().unwrap();
+            check(continuous_tip_bounds_triangle(t,0.,0.,&p,TOL).unwrap().unwrap(),r);
+        }
+    }
+    #[test]fn reversed_orientation_and_translation(){
+        let t=[v(-2.,-1.,1.),v(4.,0.5,5.),v(0.,3.,2.)];
+        for c in cutters(){
+            let p=CutterProfile::new(c,0.2).unwrap();
+            let a=continuous_tip_bounds_triangle(t,0.,0.,&p,TOL).unwrap().unwrap();
+            let mut s=[t[2],t[1],t[0]];
+            for v in &mut s {v.x+=1000.;v.y-=2000.;v.z+=100.;}
+            let b=continuous_tip_bounds_triangle(s,1000.,-2000.,&p,TOL).unwrap().unwrap();
+            assert!((a.upper+100.-b.upper).abs()<=2.*TOL);
+        }
+    }
+    #[test]fn invalid_inputs_and_tangency(){
+        let p=CutterProfile::new(cutters()[0],0.).unwrap();
+        let t=[v(3.,-1.,1.),v(3.,1.,3.),v(4.,0.,5.)];
+        check(continuous_tip_bounds_triangle(t,0.,0.,&p,TOL).unwrap().unwrap(),2.);
+        assert_eq!(continuous_tip_bounds_triangle(t,0.,0.,&p,0.),Err(ContactError::InvalidInput));
+        assert_eq!(continuous_tip_bounds_triangle(t,f64::NAN,0.,&p,TOL),Err(ContactError::InvalidInput));
+    }
+}
