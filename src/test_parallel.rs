@@ -306,8 +306,8 @@ impl CamCalculationReport {
     }
 
     fn full_text(&self) -> String {
-        format!("[CAM PARAMETERS] engine={} workers={} geometry_step_mm={:?} cutter={:?} allowance_mm={} stepover_mm={} longitudinal_mm={} direction={} pattern={:?}\n{}\n{}\n{}",
-            self.engine(), self.workers, self.geometry_step_mm, self.cutter, self.params.allowance_mm,
+        format!("[CAM PARAMETERS] engine={} workers={} geometry_step_mm={:?} cutter={:?} allowance_mm={} offset_z_mm={} stepover_mm={} longitudinal_mm={} direction={} pattern={:?}\n{}\n{}\n{}",
+            self.engine(), self.workers, self.geometry_step_mm, self.cutter, self.params.allowance_mm, self.params.offset_z_mm,
             self.params.stepover, self.params.longitudinal, if self.params.along_x { "X" } else { "Y" },
             self.params.pass_pattern.label(), self.memory, self.diagnostics, self.perf_text())
     }
@@ -377,6 +377,7 @@ struct Job {
     grid_cache: Arc<std::sync::Mutex<Option<CachedGrid>>>,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicUsize>,
+    eta_sample: std::sync::Mutex<Option<(std::time::Instant, usize, f64)>>,
     total: usize,
     receiver: Receiver<Result<Outcome, String>>,
     provenance: CamProvenance,
@@ -433,6 +434,7 @@ impl Job {
             grid_cache,
             cancel,
             progress,
+            eta_sample: std::sync::Mutex::new(None),
             total,
             receiver,
             provenance,
@@ -631,7 +633,7 @@ fn compute_with_workers_cached(
                 cam_libre_visor::cam_geometry::stl::G16AccessMode::Blocks => stats.blocks_queries += 1,
                 cam_libre_visor::cam_geometry::stl::G16AccessMode::Cached => stats.cached_queries += 1,
             }
-            let point = hit.tip_z_model.map(|z| [x, y, z]);
+            let point = hit.tip_z_model.map(|z| [x, y, z + plan.params.offset_z_mm]);
             stats.contacts += usize::from(point.is_some());
             row.push(point);
             // Reduce atomic cache-line contention between workers.
@@ -880,7 +882,7 @@ fn compute_zgrid(
             let [x, y] = plan.xy(line, sample);
             let (height,stats)=grid.query_with_stats(&bank,x,y)?;
             row_stats.accumulate(stats);
-            let hit=height.map(|z| [x,y,z]);
+            let hit=height.map(|z| [x,y,z + plan.params.offset_z_mm]);
             hits += usize::from(hit.is_some());
             row.push(hit);
             if (sample + 1) % 256 == 0 { progress.fetch_add(256, Ordering::Relaxed); }
@@ -1136,6 +1138,28 @@ impl TestParallelPanel {
         self.active_job.as_ref().map(|(_, job)| (
             job.progress.load(Ordering::Relaxed), job.total, self.cancelling
         ))
+    }
+
+    /// Estimate from observed contact progress, never from total job elapsed time.
+    pub fn calculation_eta_seconds(&self) -> Option<u64> {
+        let (_, job) = self.active_job.as_ref()?;
+        let done = job.progress.load(Ordering::Relaxed);
+        if done == 0 || done >= job.total || self.cancelling { return None; }
+        let now = std::time::Instant::now();
+        let mut sample = job.eta_sample.lock().ok()?;
+        let Some((previous, count, rate)) = *sample else {
+            *sample = Some((now, done, 0.0));
+            return None;
+        };
+        let dt = now.duration_since(previous).as_secs_f64();
+        let mut speed = rate;
+        if dt >= 1.0 {
+            let measured = done.saturating_sub(count) as f64 / dt;
+            speed = if rate > 0.0 { 0.65 * rate + 0.35 * measured } else { measured };
+            *sample = Some((now, done, speed));
+        }
+        if speed <= 0.0 || !speed.is_finite() { return None; }
+        Some(((job.total - done) as f64 / speed).ceil() as u64)
     }
 
     pub fn calculation_message(&self) -> &str {
@@ -1655,6 +1679,15 @@ impl TestParallelPanel {
                                                     "El sobrematerial se aplica radialmente (XY) y axialmente (Z), con el mismo valor en ambas direcciones.\n\nEn superficies planas horizontales o verticales, la separación geométrica ideal es el valor indicado. En superficies inclinadas puede quedar más material: por ejemplo, 0,2 mm producen aproximadamente 0,283 mm de separación normal en un plano a 45°.\n\nEsta definición es común a BVH y Z-grid. La trayectoria, la resolución de la rejilla y la máquina pueden introducir diferencias; no es una certificación de colisiones ni de material restante real.");
                                             });
                                             ui.end_row();
+                                            operation_editor_label(ui, "Offset Z:");
+                                            units.drag_mm_sized(ui, &mut p.offset_z_mm, 0.1, Some((-1_000_000.0, 1_000_000.0)), 112.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(units.symbol());
+                                                crate::icons::help_button(ui,"offset_z_help","Offset Z",
+                                                    "Desplazamiento vertical de los contactos.",
+                                                    "Independiente del sobrematerial radial y axial. Un valor negativo puede provocar sobremecanizado.");
+                                            });
+                                            ui.end_row();
                                             operation_editor_label(ui, "Direccion:");
                                             ui.horizontal(|ui| {
                                                 ui.radio_value(&mut p.along_x, true, "Eje X");
@@ -1682,6 +1715,9 @@ impl TestParallelPanel {
                                         }
                                         if !p.longitudinal.is_finite() || p.longitudinal <= 0.0 || p.longitudinal > 1_000_000.0 {
                                             ui.colored_label(egui::Color32::YELLOW, "Paso longitudinal invalido");
+                                        }
+                                        if p.offset_z_mm < 0.0 {
+                                            ui.colored_label(egui::Color32::YELLOW, "Offset Z negativo: riesgo de sobremecanizado");
                                         }
                                         if !p.allowance_mm.is_finite() || !(0.0..=1_000_000.0).contains(&p.allowance_mm) {
                                             ui.colored_label(egui::Color32::YELLOW, "Sobrematerial inválido");
@@ -2320,6 +2356,7 @@ mod tests {
                 longitudinal: 3.0,
                 along_x: true,
                 allowance_mm: 0.0,
+                offset_z_mm: 0.0,
                 pass_pattern: RasterPattern::Unidirectional,
                 clearance_mm: 10.0,
                 approach_mm: 2.0,
@@ -2345,6 +2382,7 @@ mod tests {
                 longitudinal: 3.0,
                 along_x: false,
                 allowance_mm: 0.0,
+                offset_z_mm: 0.0,
                 pass_pattern: RasterPattern::Unidirectional,
                 clearance_mm: 10.0,
                 approach_mm: 2.0,

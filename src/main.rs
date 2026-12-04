@@ -1337,7 +1337,23 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(format!("Tiempo transcurrido: {:02}:{:02}:{:02}",
                     elapsed / 3600, (elapsed / 60) % 60, elapsed % 60));
-                cancel = Self::processing_content(ui, &detail, fraction, cancelling);
+                if let Some((done, total, _)) = cam {
+                    if done == 0 {
+                        ui.label("Preparando geometría…");
+                    } else if done >= total {
+                        ui.label("Finalizando…");
+                    } else if let Some(eta) = self.test_parallel.calculation_eta_seconds() {
+                        ui.label(format!("Tiempo restante estimado: {:02}:{:02}:{:02}",
+                            eta / 3600, (eta / 60) % 60, eta % 60));
+                    } else {
+                        ui.label("Tiempo restante: estimando…");
+                    }
+                }
+                if !detail.is_empty() { ui.label(&detail); }
+                if let Some(value) = fraction {
+                    ui.add(egui::ProgressBar::new(value).show_percentage());
+                }
+                cancel = ui.add_enabled(!cancelling, egui::Button::new(if cancelling { "Cancelando…" } else { "Cancelar" })).clicked();
             });
         if cancel {
             self.test_parallel.cancel_current_calculation();

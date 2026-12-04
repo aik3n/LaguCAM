@@ -38,6 +38,8 @@ pub struct ParallelTestParameters {
     /// La estrategia TEST presupone que las coordenadas del STL son milimetros.
     #[serde(default, skip_serializing_if = "allowance_is_zero")]
     pub allowance_mm: f64,
+    #[serde(default, skip_serializing_if = "allowance_is_zero")]
+    pub offset_z_mm: f64,
     /// Avance F propio de la estrategia. None = pendiente; nunca asumir uno.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutting_feed_mm_min: Option<f64>,
@@ -88,6 +90,7 @@ impl Default for ParallelTestParameters {
             longitudinal: 2.0,
             along_x: true,
             allowance_mm: 0.0,
+            offset_z_mm: 0.0,
             cutting_feed_mm_min: Some(1000.0),
             spindle_rpm: Some(5000.0),
             pass_pattern: RasterPattern::Unidirectional,
@@ -117,6 +120,9 @@ impl ParallelTestParameters {
             || self.allowance_mm > 1_000_000.0
         {
             return Err("Sobreespesor de la estrategia paralelo TEST invalido".into());
+        }
+        if !self.offset_z_mm.is_finite() || self.offset_z_mm.abs() > 1_000_000.0 {
+            return Err("Offset Z invalido".into());
         }
         if !self.approach_mm.is_finite()
             || !self.clearance_mm.is_finite()
