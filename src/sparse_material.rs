@@ -143,6 +143,9 @@ impl SparseMaterial {
         if segments.len() > MAX_SIM_MOVES {
             return Err("El programa NC excede el limite de movimientos".into());
         }
+        if std::env::var_os("LAGUCAM_HEIGHTFIELD_TILED").is_some_and(|v| v == "1") {
+            return self.calculate_final_tiled(segments, cancel, progress);
+        }
         let enabled = std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1");
         let mut diag = enabled.then(FinalDiagnostics::default);
         let prune = !std::env::var_os("LAGUCAM_HEIGHTFIELD_NO_PRUNE").is_some_and(|v| v == "1");
@@ -188,6 +191,112 @@ impl SparseMaterial {
         }
         Ok(())
     }
+    /// Experimental: index by tile, preserving the chronological order inside
+    /// every tile. Same sweep and global sample coordinates as the reference.
+    fn calculate_final_tiled(
+        &mut self, segments: &[CutSegment], cancel: &AtomicBool,
+        progress: &AtomicUsize,
+    ) -> Result<(), String> {
+        if self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty()
+            || segments.len() > MAX_SIM_MOVES {
+            return Err("Estado inicial o longitud NC invalida".into());
+        }
+        progress.store(0, Ordering::Relaxed);
+        if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
+        let start = std::time::Instant::now();
+        let enabled = std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1");
+        let prune = !std::env::var_os("LAGUCAM_HEIGHTFIELD_NO_PRUNE").is_some_and(|v| v == "1");
+        let spatial = prune && !std::env::var_os("LAGUCAM_HEIGHTFIELD_NO_SPATIAL").is_some_and(|v| v == "1");
+        let stock = self.config.stock;
+        let r = self.config.cutter.nominal_profile()?.radius();
+        // Bound index payload separately from height storage. HashMap and Vec
+        // metadata/allocator overhead are not included in this payload limit.
+        const MAX_INDEX_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_INDEX_TILES: usize = 65_536;
+        let mut index: HashMap<Key, Vec<u32>> = HashMap::new();
+        let mut refs = 0usize;
+        let mut index_bytes = 0usize;
+        let cell = |axis: usize, p: f64, upper: bool| {
+            let q = ((p-stock.min_mm[axis])/self.spacing[axis])
+                .clamp(0.0, (self.cells[axis]-1) as f64);
+            if upper { q.ceil() as usize } else { q.floor() as usize }
+        };
+        for (i, segment) in segments.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) { return Err("Indice NC cancelado".into()); }
+            let a = segment.from_model_mm;
+            let delta: [f64;3] = std::array::from_fn(|j| segment.to_model_mm[j]-a[j]);
+            let b: [f64;3] = std::array::from_fn(|j| a[j]+delta[j]);
+            if a.iter().chain(delta.iter()).chain(b.iter()).any(|v| !v.is_finite()) {
+                return Err(format!("Linea {}: movimiento NC no finito",segment.nc_line));
+            }
+            if a[2].min(b[2]) >= stock.min_mm[2]+stock.size_mm[2]
+                || a[2].max(b[2])+self.config.cutter.cutting_length_mm <= stock.min_mm[2] { continue; }
+            let lo = [a[0].min(b[0])-r,a[1].min(b[1])-r];
+            let hi = [a[0].max(b[0])+r,a[1].max(b[1])+r];
+            if lo.iter().chain(hi.iter()).any(|v| !v.is_finite()) {
+                return Err("Limites del indice NC no finitos".into());
+            }
+            if (0..2).any(|j| hi[j]<stock.min_mm[j] || lo[j]>stock.min_mm[j]+stock.size_mm[j]) { continue; }
+            let id = u32::try_from(i).map_err(|_| "Indice NC fuera de rango")?;
+            for ty in cell(1,lo[1],false)/TILE..=cell(1,hi[1],true)/TILE {
+                for tx in cell(0,lo[0],false)/TILE..=cell(0,hi[0],true)/TILE {
+                    if cancel.load(Ordering::Relaxed) { return Err("Indice NC cancelado".into()); }
+                    let key = (tx,ty);
+                    if !index.contains_key(&key) {
+                        if index.len() >= MAX_INDEX_TILES { return Err("Demasiados tiles en indice NC experimental".into()); }
+                        index.try_reserve(1).map_err(|_| "Memoria insuficiente para indice NC")?;
+                    }
+                    let list = index.entry(key).or_default();
+                    if list.len()==list.capacity() {
+                        let old = list.capacity();
+                        let grow = old.max(4);
+                        let target = old.checked_add(grow).ok_or("Indice NC demasiado grande")?;
+                        if index_bytes.saturating_add(grow*4)>MAX_INDEX_BYTES { return Err("Indice NC supera 128 MiB de referencias".into()); }
+                        list.try_reserve_exact(target-list.len()).map_err(|_| "Memoria insuficiente para referencias NC")?;
+                        index_bytes = index_bytes.saturating_add((list.capacity()-old)*4);
+                        if index_bytes>MAX_INDEX_BYTES { return Err("Indice NC supera 128 MiB de referencias".into()); }
+                    }
+                    list.push(id);
+                    refs += 1;
+                }
+            }
+        }
+        let index_s = start.elapsed().as_secs_f64();
+        if enabled { eprintln!("[HF INDEX] seconds={index_s:.6} moves={} tiles={} refs={refs} index_payload_bytes={index_bytes}",segments.len(),index.len()); }
+        let mut keys: Vec<_> = index.keys().copied().collect();
+        keys.sort_unstable();
+        let mut candidate = Self::new(self.config)?;
+        let mut diag = enabled.then(FinalDiagnostics::default);
+        let mut done = 0usize;
+        for key in keys {
+            // A tile can allocate at most TILE_BYTES. Do not start it if the
+            // height budget would be exceeded (conservative for empty tiles).
+            if candidate.tiles.len().saturating_add(1).saturating_mul(TILE_BYTES)>self.budget_bytes() {
+                return Err("Presupuesto de alturas insuficiente para calculo por tiles".into());
+            }
+            for &id in &index[&key] {
+                if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
+                candidate.apply_profiled_region(&segments[id as usize],0.0,1.0,diag.as_mut(),prune,spatial,Some(key))?;
+                done += 1;
+                // UI expects progress in units of NC moves, not index refs.
+                let scaled = ((done as u128 * segments.len() as u128)/refs.max(1) as u128) as usize;
+                progress.store(scaled.min(segments.len().saturating_sub(1)),Ordering::Relaxed);
+            }
+        }
+        if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
+        candidate.trim_snapshots()?;
+        candidate.cursor = segments.len() as f64;
+        candidate.replayed_moves = segments.len();
+        if let Some(d) = diag {
+            eprintln!("[HF TILED] seconds={:.6} index_s={index_s:.6} moves={} refs={refs} candidates={} updates={} optimizer_calls={} optimizer_pruned={} spatial_candidates_pruned={} height_bytes={}",
+                start.elapsed().as_secs_f64(),segments.len(),d.candidates,d.updates,d.optimizer_calls,d.optimizer_pruned,d.spatial_candidates_pruned,candidate.height_bytes());
+            eprintln!("[HF HASH] fnv64={:016x}",candidate.height_fingerprint());
+        }
+        *self = candidate;
+        progress.store(segments.len(),Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Aplica una operacion sobre el material restante sin modificar el estado
     /// de entrada en caso de error o cancelacion. El resultado se publica solo
     /// despues de completar todos los movimientos y verificar el presupuesto.
@@ -391,9 +500,22 @@ impl SparseMaterial {
         segment: &CutSegment,
         from_fraction: f64,
         to_fraction: f64,
+        diag: Option<&mut FinalDiagnostics>,
+        prune: bool,
+        spatial: bool,
+    ) -> Result<(), String> {
+        self.apply_profiled_region(segment,from_fraction,to_fraction,diag,prune,spatial,None)
+    }
+
+    fn apply_profiled_region(
+        &mut self,
+        segment: &CutSegment,
+        from_fraction: f64,
+        to_fraction: f64,
         mut diag: Option<&mut FinalDiagnostics>,
         prune: bool,
         spatial: bool,
+        region: Option<Key>,
     ) -> Result<(), String> {
         let delta: [f64; 3] =
             std::array::from_fn(|i| segment.to_model_mm[i] - segment.from_model_mm[i]);
@@ -445,10 +567,15 @@ impl SparseMaterial {
                 q.floor() as usize
             }
         };
-        let x0 = index(0, lo_x, false);
-        let x1 = index(0, hi_x, true);
-        let y0 = index(1, lo_y, false);
-        let y1 = index(1, hi_y, true);
+        let mut x0 = index(0, lo_x, false);
+        let mut x1 = index(0, hi_x, true);
+        let mut y0 = index(1, lo_y, false);
+        let mut y1 = index(1, hi_y, true);
+        if let Some((tx,ty)) = region {
+            x0=x0.max(tx*TILE); x1=x1.min(tx*TILE+TILE-1);
+            y0=y0.max(ty*TILE); y1=y1.min(ty*TILE+TILE-1);
+            if x0>x1 || y0>y1 { return Ok(()); }
+        }
         let horizontal2 = dx * dx + dy * dy;
         let horizontal = horizontal2.sqrt();
         let axial_slope = if horizontal > 1e-8 {
@@ -787,6 +914,56 @@ impl SparseMaterial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiled_final_matches_sequential_all_profiles() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let shapes = [CutterShape::Flat,CutterShape::Ball,
+            CutterShape::Profile(CutterGeometry::BullNose{diameter_model:2.0,corner_radius_model:0.3}),
+            CutterShape::Profile(CutterGeometry::VBit{diameter_model:2.0,included_angle_deg:60.0}),
+            CutterShape::Profile(CutterGeometry::ConicalFlat{diameter_model:2.0,tip_diameter_model:0.2,included_angle_deg:60.0}),
+            CutterShape::Profile(CutterGeometry::ConicalBall{diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0})];
+        let cancel=AtomicBool::new(false);
+        let progress=AtomicUsize::new(0);
+        for shape in shapes {
+            let mut cfg=config(shape,0.1);
+            cfg.cutter.cutting_length_mm=30.0;
+            cfg.stock.min_mm=[-4.0,3.0,-2.0];
+            let paths=[([0.,0.,9.],[0.,0.,3.]),([0.,0.,3.],[20.,20.,2.]),
+                ([20.,20.,2.],[0.,20.,4.]),([0.,12.8,2.],[20.,12.8,2.]),
+                ([12.8,12.8,7.],[12.8,12.8,1.]),([-3.,5.,2.],[-3.,15.,1.]),
+                ([20.,0.,9.],[0.,20.,9.])];
+            let moves:Vec<_>=paths.into_iter().enumerate().map(|(i,(a,b))| CutSegment{
+                from_model_mm:std::array::from_fn(|j|a[j]+cfg.stock.min_mm[j]),
+                to_model_mm:std::array::from_fn(|j|b[j]+cfg.stock.min_mm[j]),
+                spindle_on:true,rapid:false,nc_line:i+1}).collect();
+            let mut reference=SparseMaterial::new(cfg).unwrap();
+            for m in &moves { reference.apply_profiled(m,0.0,1.0,None,false,false).unwrap(); }
+            let mut tiled=SparseMaterial::new(cfg).unwrap();
+            tiled.calculate_final_tiled(&moves,&cancel,&progress).unwrap();
+            for y in 0..tiled.cells()[1] { for x in 0..tiled.cells()[0] {
+                assert_eq!(reference.height_at(x,y),tiled.height_at(x,y),"{shape:?} {x},{y}");
+            }}
+            assert_eq!(reference.height_fingerprint(),tiled.height_fingerprint());
+            assert_eq!(progress.load(Ordering::Relaxed),moves.len());
+            assert_eq!(tiled.stats().checkpoints,0);
+        }
+    }
+
+    #[test]
+    fn tiled_final_rejects_invalid_and_cancelled_without_publication() {
+        let mut field=SparseMaterial::new(config(CutterShape::Flat,0.1)).unwrap();
+        let cancel=AtomicBool::new(true);
+        let progress=AtomicUsize::new(0);
+        assert!(field.calculate_final_tiled(&movements(),&cancel,&progress).is_err());
+        assert_eq!(field.stats().tiles,0);
+        cancel.store(false,Ordering::Relaxed);
+        let mut moves=movements();
+        moves[3].to_model_mm[0]=f64::NAN;
+        assert!(field.calculate_final_tiled(&moves,&cancel,&progress).is_err());
+        assert_eq!(field.stats().tiles,0);
+        assert_eq!(field.stats().cursor,0.0);
+    }
 
     #[test]
     fn final_without_history_matches_full_seek() {
