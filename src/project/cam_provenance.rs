@@ -180,6 +180,29 @@ impl CamProvenance {
                 .is_ok_and(|date| date == self.source_modified)
     }
 
+    /// Identidad de la geometria objetivo, independiente de la operacion.
+    pub(crate) fn same_target_geometry(&self, other: &Self) -> bool {
+        self.source_path == other.source_path
+            && self.source_len == other.source_len
+            && self.source_triangles == other.source_triangles
+            && self.source_modified == other.source_modified
+            && self.source_sample_fnv64 == other.source_sample_fnv64
+            && self.model_transform == other.model_transform
+            && self.model_bounds_min == other.model_bounds_min
+            && self.model_bounds_max == other.model_bounds_max
+            && self.geometry_step_mm == other.geometry_step_mm
+    }
+
+    pub(crate) fn target_geometry_current(&self, project: &Project, step: Option<f64>) -> bool {
+        project.model.as_ref().is_some_and(|model| {
+            model.size_bytes == self.source_len && model.triangles == self.source_triangles
+                && model.bounds.min == self.model_bounds_min && model.bounds.max == self.model_bounds_max
+                && project.model_transform == self.model_transform && step == self.geometry_step_mm
+        }) && fs::metadata(&self.source_path).is_ok_and(|m| {
+            m.len() == self.source_len && m.modified().is_ok_and(|t| t == self.source_modified)
+        })
+    }
+
     /// Revision de la firma muestreada del STL antes de aceptar el resultado.
     /// No es un hash completo ni una comprobacion anticolisiones.
     pub fn source_samples_current(&self) -> bool {
@@ -247,6 +270,29 @@ mod tests {
         let signature = resolve_cutter(&library, Some(&id), 1.0).unwrap().signature;
         let provenance = CamProvenance::capture(&project, index, &path, signature, None).unwrap();
         (project, library, path, provenance)
+    }
+
+    #[test]
+    fn target_geometry_ignores_operation_and_stock_but_tracks_transform_and_step() {
+        let (mut project, _library, path, original) = sample_fixture();
+        let tool = original.tool_signature().clone();
+        let first = CamProvenance::capture(&project, 0, &path, tool.clone(), Some(0.025)).unwrap();
+        project.stock.as_mut().unwrap().min[2] += 1.0;
+        if let OperationKind::ParallelTest(ref mut p) = project.operations.items[0].kind {
+            p.stepover += 0.1;
+            p.allowance_mm += 0.1;
+        }
+        let second = CamProvenance::capture(&project, 0, &path, tool.clone(), Some(0.025)).unwrap();
+        assert!(first.same_target_geometry(&second));
+        assert!(first.target_geometry_current(&project, Some(0.025)));
+        assert!(!first.target_geometry_current(&project, Some(0.05)));
+        let different_step = CamProvenance::capture(&project, 0, &path, tool.clone(), Some(0.05)).unwrap();
+        assert!(!first.same_target_geometry(&different_step));
+        project.model_transform.rotation_degrees[2] = 180.0;
+        assert!(!first.target_geometry_current(&project, Some(0.025)));
+        let transformed = CamProvenance::capture(&project, 0, &path, tool, Some(0.025)).unwrap();
+        assert!(!first.same_target_geometry(&transformed));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

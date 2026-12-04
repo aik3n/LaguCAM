@@ -362,7 +362,15 @@ fn validation_label(report: &ValidationReport) -> &'static str {
     }
 }
 
+// Una sola rejilla por panel. El trabajo posee la cache durante el calculo;
+// solo un resultado aceptado puede devolverla al panel.
+struct CachedGrid {
+    provenance: CamProvenance,
+    source: GridSource,
+}
+
 struct Job {
+    grid_cache: Arc<std::sync::Mutex<Option<CachedGrid>>>,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicUsize>,
     total: usize,
@@ -390,6 +398,7 @@ impl Job {
         provenance: CamProvenance,
         affine: Option<GeometryAffine>,
         ctx: egui::Context,
+        cached_grid: Option<CachedGrid>,
     ) -> Result<Self, String> {
         let cutter = tool.cutter;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -398,24 +407,26 @@ impl Job {
         let worker_progress = Arc::clone(&progress);
         let total = plan.total();
         let (sender, receiver) = mpsc::sync_channel(1);
+        let grid_cache = Arc::new(std::sync::Mutex::new(None));
+        let returned_cache = Arc::clone(&grid_cache);
+        let cache_provenance = provenance.clone();
         thread::Builder::new()
             .name("lagucam-parallel-test".into())
             .spawn(move || {
-                let result = compute(
-                    &path,
-                    expected_size,
-                    expected_triangles,
-                    &plan,
-                    cutter,
-                    affine,
-                    &token,
-                    &worker_progress,
+                let mut cached_grid = cached_grid;
+                let result = compute_cached(
+                    &path, expected_size, expected_triangles, &plan, cutter, affine,
+                    &token, &worker_progress, Some((&cache_provenance, &mut cached_grid)),
                 );
+                if result.is_ok() && !token.load(Ordering::Relaxed) {
+                    *returned_cache.lock().expect("Cache CAM") = cached_grid;
+                }
                 let _ = sender.try_send(result);
                 ctx.request_repaint();
             })
             .map_err(|e| format!("No se pudo iniciar el hilo de calculo: {e}"))?;
         Ok(Self {
+            grid_cache,
             cancel,
             progress,
             total,
@@ -439,6 +450,7 @@ impl Job {
     clippy::too_many_arguments,
     reason = "Contrato existente del nucleo CAM; no alterar calculo en una limpieza UI"
 )]
+#[cfg(test)]
 fn compute(
     path: &Path,
     expected_size: u64,
@@ -449,6 +461,16 @@ fn compute(
     cancelled: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<Outcome, String> {
+    compute_cached(path, expected_size, expected_triangles, plan, cutter, affine,
+        cancelled, progress, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_cached(
+    path: &Path, expected_size: u64, expected_triangles: u32, plan: &SamplingPlan,
+    cutter: CutterGeometry, affine: Option<GeometryAffine>, cancelled: &AtomicBool,
+    progress: &AtomicUsize, cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
+) -> Result<Outcome, String> {
     // Opt-in override for repeatable A/B benchmarks; no UI/config change.
     let available = thread::available_parallelism().map_or(1, |n| n.get());
     let requested = match std::env::var("LAGUCAM_CAM_THREADS") {
@@ -457,11 +479,12 @@ fn compute(
         Err(std::env::VarError::NotPresent) => available.min(8),
         Err(_) => return Err("LAGUCAM_CAM_THREADS no valido".into()),
     };
-    compute_with_workers(path, expected_size, expected_triangles, plan, cutter, affine,
-        cancelled, progress, requested)
+    compute_with_workers_cached(path, expected_size, expected_triangles, plan, cutter, affine,
+        cancelled, progress, requested, cache)
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn compute_with_workers(
     path: &Path,
     expected_size: u64,
@@ -472,6 +495,17 @@ fn compute_with_workers(
     cancelled: &AtomicBool,
     progress: &AtomicUsize,
     requested: usize,
+) -> Result<Outcome, String> {
+    compute_with_workers_cached(path, expected_size, expected_triangles, plan, cutter, affine,
+        cancelled, progress, requested, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_with_workers_cached(
+    path: &Path, expected_size: u64, expected_triangles: u32, plan: &SamplingPlan,
+    cutter: CutterGeometry, affine: Option<GeometryAffine>, cancelled: &AtomicBool,
+    progress: &AtomicUsize, requested: usize,
+    cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
 ) -> Result<Outcome, String> {
     let total_start = std::time::Instant::now();
     if cancelled.load(Ordering::Relaxed) {
@@ -488,7 +522,7 @@ fn compute_with_workers(
     }
     if let Some(step) = plan.geometry_step_mm {
         return compute_zgrid(path, expected_size, expected_triangles, plan, cutter, affine,
-            cancelled, progress, step, total_start, requested);
+            cancelled, progress, step, total_start, requested, cache);
     }
     let engine_budget = plan.engine_budget()?;
     let limits = ContactEngineLimits {
@@ -735,6 +769,7 @@ fn compute_zgrid(
     step: f64,
     total_start: std::time::Instant,
     requested: usize,
+    mut cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
 ) -> Result<Outcome, String> {
     plan.params.validate()?;
     crate::options::validate_geometry_step(Some(step))?;
@@ -747,17 +782,35 @@ fn compute_zgrid(
     let b=plan.model_bounds;
     let grid_estimate=Grid::required_indexed_bytes([b.min[0],b.min[1]],[b.max[0],b.max[1]],step)?;
     let workspace = plan.zgrid_workspace_bytes()?;
+    if let Some((stamp, slot)) = cache.as_mut() {
+        if slot.as_ref().is_some_and(|entry| !entry.provenance.same_target_geometry(stamp)
+            || entry.source.grid().bytes() > grid_estimate || entry.source.check_source().is_err()) {
+            **slot = None;
+        }
+    }
     let bank_budget=engine_budget.checked_sub(grid_estimate).and_then(|b|b.checked_sub(workspace))
         .ok_or("Presupuesto Z-grid insuficiente para la rejilla")?;
     let bank = PhaseBank::with_allowance(cutter, step, bank_budget, plan.params.allowance_mm)?;
     // Un mismo presupuesto para matrices, rejilla y buffers de origen.
     let grid_budget = engine_budget.checked_sub(bank.bytes()).and_then(|b| b.checked_sub(workspace))
         .ok_or("Presupuesto Z-grid excedido")?;
-    let source = if requested<=1 {
+    let cached = cache.as_mut().and_then(|(stamp, slot)| {
+        slot.take().filter(|entry| entry.provenance.same_target_geometry(stamp)
+            && entry.source.grid().bytes() <= grid_budget
+            && entry.source.check_source().is_ok()
+            && stamp.source_samples_current())
+    });
+    let hit = cached.is_some();
+    let source = if let Some(entry) = cached {
+        entry.source
+    } else if requested<=1 {
         GridSource::open(path, step, grid_budget, affine, cancelled)?
     } else {
         GridSource::open_with_workers(path, step, grid_budget, affine, cancelled, requested)?
     };
+    let cache_diagnostics = format!("[ZGRID CACHE] cache={} grid_bytes={}",
+        if hit { "hit" } else { "miss" }, source.grid().bytes());
+    eprintln!("{cache_diagnostics}");
     if source.source_len() != expected_size || source.triangles() != expected_triangles as usize {
         return Err("El STL no coincide con el modelo abierto".into());
     }
@@ -850,9 +903,16 @@ fn compute_zgrid(
         grid_stats.blocks_tested,grid_stats.taps_tested,grid_stats.exhaustive_taps,
         grid_stats.taps_tested as f64/plan.total() as f64);
     eprintln!("{contact_diagnostics}");
-    let diagnostics = format!("{}\n{engine_diagnostics}\n{contact_diagnostics}", source.preparation_diagnostics());
+    let preparation = if hit { cache_diagnostics } else {
+        format!("{cache_diagnostics}\n{}", source.preparation_diagnostics())
+    };
+    let diagnostics = format!("{preparation}\n{engine_diagnostics}\n{contact_diagnostics}");
     drop(bank);
-    drop(source);
+    if let Some((stamp, slot)) = cache {
+        *slot = Some(CachedGrid { provenance: stamp.clone(), source });
+    } else {
+        drop(source);
+    }
     let (mut outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;
     if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
     let calculation_report = CamCalculationReport::new(plan, expected_triangles, cutter, workers, contacts,
@@ -933,6 +993,7 @@ impl OperationEditorDraft {
 
 #[derive(Default)]
 pub struct TestParallelPanel {
+    grid_cache: Option<CachedGrid>,
     geometry_step_mm: Option<f64>,
     memory: crate::options::MemorySettings,
     editing: Option<usize>,
@@ -953,12 +1014,14 @@ pub struct TestParallelPanel {
 impl TestParallelPanel {
     /// Las preferencias de memoria no modifican la geometria de un resultado.
     pub(crate) fn set_memory(&mut self, memory: crate::options::MemorySettings) {
+        if self.memory != memory { self.grid_cache = None; }
         self.memory = memory;
     }
 
     /// Actualiza las preferencias efectivas y descarta resultados de otra geometria.
     pub fn set_geometry(&mut self, step: Option<f64>, project: &mut Project, library: &ToolLibrary) -> bool {
         if self.geometry_step_mm == step { return false; }
+        self.grid_cache = None;
         self.geometry_step_mm = step;
         self.sync_tools(project, library);
         true
@@ -1082,6 +1145,9 @@ impl TestParallelPanel {
         } else {
             Some(project.model_transform.affine(&model.raw_bounds)?)
         };
+        if self.grid_cache.as_ref().is_some_and(|entry| !entry.provenance.same_target_geometry(&provenance)) {
+            self.grid_cache = None;
+        }
         let mut effective = params;
         effective.diameter = tool.diameter_model();
         let plan =
@@ -1097,6 +1163,7 @@ impl TestParallelPanel {
             provenance,
             affine,
             ctx.clone(),
+            self.grid_cache.take(),
         )?;
         self.active_job = Some((index, job));
         self.cancelling = false;
@@ -1139,6 +1206,7 @@ impl TestParallelPanel {
     }
 
     pub fn clear_source(&mut self) {
+        self.grid_cache = None;
         // Drop del Job solicita cancelacion; el receptor se descarta.
         self.active_job = None;
         self.cancelling = false;
@@ -1158,6 +1226,9 @@ impl TestParallelPanel {
     /// Contrasta cada resultado (y el trabajo en curso) con sus entradas reales.
     /// Los calculos sin procedencia nunca se conservan como vigentes.
     pub fn sync_tools(&mut self, project: &mut Project, library: &ToolLibrary) {
+        if self.grid_cache.as_ref().is_some_and(|entry| !entry.provenance.target_geometry_current(project, self.geometry_step_mm)) {
+            self.grid_cache = None;
+        }
         let stale: Vec<usize> = self
             .results
             .keys()
@@ -1218,6 +1289,9 @@ impl TestParallelPanel {
                         self.message =
                             "El STL cambio durante el calculo: resultado descartado".into();
                         return;
+                    }
+                    if job.provenance.target_geometry_current(project, self.geometry_step_mm) {
+                        self.grid_cache = job.grid_cache.lock().expect("Cache CAM").take();
                     }
                     let status = validation_operation_status(&outcome.validation);
                     let first_issue = outcome
