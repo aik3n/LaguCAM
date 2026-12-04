@@ -21,7 +21,7 @@ use cam_libre_visor::cam_geometry::{
     contact_solver::{ContactQuery, ContactSolver, CutterGeometry},
     service::ContactEngineLimits,
     stl::{BuildControl, GeometryAffine},
-    zgrid::{Grid, GridSource, PhaseBank},
+    zgrid::{Grid, GridContactStats, GridSource, PhaseBank},
 };
 use cam_libre_visor::toolpath::{ContactRasterBuilder, RasterPattern, Toolpath};
 use cam_libre_visor::toolpath_links::{PlannedMoveKind, PlannedToolpath};
@@ -149,7 +149,7 @@ impl SamplingPlan {
     fn engine_estimated_bytes(&self, triangles:u32) -> Result<usize,String> {
         if let Some(step) = self.geometry_step_mm {
             let b=self.model_bounds;
-            let grid=Grid::required_bytes([b.min[0],b.min[1]],[b.max[0],b.max[1]],step)?;
+            let grid=Grid::required_indexed_bytes([b.min[0],b.min[1]],[b.max[0],b.max[1]],step)?;
             let phases=PhaseBank::estimated_bytes(self.params.diameter+2.0*self.params.allowance_mm,step)?;
             grid.checked_add(phases).and_then(|n|n.checked_add(2*MIB)).ok_or_else(||"Estimacion Z-grid fuera de rango".into())
         } else {
@@ -647,7 +647,7 @@ fn compute_zgrid(
     let prepare_start = std::time::Instant::now();
     let engine_budget = plan.engine_budget()?;
     let b=plan.model_bounds;
-    let grid_estimate=Grid::required_bytes([b.min[0],b.min[1]],[b.max[0],b.max[1]],step)?;
+    let grid_estimate=Grid::required_indexed_bytes([b.min[0],b.min[1]],[b.max[0],b.max[1]],step)?;
     let bank_budget=engine_budget.checked_sub(grid_estimate).and_then(|b|b.checked_sub(2*MIB))
         .ok_or("Presupuesto Z-grid insuficiente para la rejilla")?;
     let bank = PhaseBank::with_allowance(cutter, step, bank_budget, plan.params.allowance_mm)?;
@@ -659,20 +659,23 @@ fn compute_zgrid(
         return Err("El STL no coincide con el modelo abierto".into());
     }
     let grid = source.grid();
-    eprintln!("[CAM ZGRID] step_mm={step} workers=1 grid_bytes={} phase_bytes={} dimensions={:?}", grid.bytes(), bank.bytes(), grid.dimensions());
+    eprintln!("[CAM ZGRID] step_mm={step} workers=1 grid_bytes={} hierarchy_bytes={} phase_bytes={} dimensions={:?}", grid.bytes(), grid.hierarchy_bytes(), bank.bytes(), grid.dimensions());
     let prepare_secs = prepare_start.elapsed().as_secs_f64();
     let contacts_start = std::time::Instant::now();
     let mut builder = ContactRasterBuilder::new(plan.lines, plan.samples, plan.total(), plan.params.pass_pattern)
         .map_err(|e| format!("Error preparando trayectoria CAM: {e}"))?;
     let mut assembly_time = Duration::ZERO;
     let mut contacts = 0usize;
+    let mut grid_stats=GridContactStats::default();
     for line in 0..plan.lines {
         let mut row = Vec::new();
         row.try_reserve_exact(plan.samples).map_err(|_| "Memoria insuficiente para una pasada CAM".to_string())?;
         for sample in 0..plan.samples {
             if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
             let [x, y] = plan.xy(line, sample);
-            let hit = grid.query(&bank, x, y)?.map(|z| [x, y, z]);
+            let (height,stats)=grid.query_with_stats(&bank,x,y)?;
+            grid_stats.accumulate(stats);
+            let hit=height.map(|z| [x,y,z]);
             contacts += usize::from(hit.is_some());
             row.push(hit);
             if (sample + 1) % 256 == 0 { progress.fetch_add(256, Ordering::Relaxed); }
@@ -689,6 +692,9 @@ fn compute_zgrid(
     let toolpath = builder.finish().map_err(|e| format!("Error construyendo trayectoria CAM: {e}"))?;
     debug_assert_eq!(contacts, toolpath.contact_points);
     let trajectory_secs = (assembly_time + trajectory_start.elapsed()).as_secs_f64();
+    eprintln!("[CAM ZGRID CONTACT] blocks_tested={} taps_tested={} exhaustive_taps={} taps_mean={:.1}",
+        grid_stats.blocks_tested,grid_stats.taps_tested,grid_stats.exhaustive_taps,
+        grid_stats.taps_tested as f64/plan.total() as f64);
     drop(bank);
     drop(source);
     let (outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;

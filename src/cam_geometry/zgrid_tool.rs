@@ -6,7 +6,15 @@ use super::tool_profile::{CutterGeometry, CutterProfile};
 pub struct Tap { pub dx: i32, pub dy: i32, pub z: f64 }
 
 #[derive(Debug)]
-pub struct Kernel { pub step: f64, pub radius: f64, pub taps: Vec<Tap> }
+pub struct Kernel {
+    pub step: f64,
+    pub radius: f64,
+    pub taps: Vec<Tap>,
+    // One contiguous run of taps per integer Y offset.
+    rows: Vec<(usize, usize)>,
+    pub(super) extent: i32,
+    pub(super) monotone: bool,
+}
 
 impl Kernel {
     pub fn build(cutter: CutterGeometry, step: f64, budget: usize) -> Result<Self, String> {
@@ -41,12 +49,20 @@ impl Kernel {
         let n = extent as i32;
         let side = (n as usize).checked_mul(2).and_then(|v| v.checked_add(1)).ok_or("Dimension fuera de rango")?;
         let count = side.checked_mul(side).ok_or("Dimension fuera de rango")?;
-        if count.checked_mul(std::mem::size_of::<Tap>()).ok_or("Memoria fuera de rango")? > budget {
-            return Err("Presupuesto de matriz de herramienta excedido".into());
-        }
+        let required = count.checked_mul(std::mem::size_of::<Tap>())
+            .and_then(|b| side.checked_mul(std::mem::size_of::<(usize, usize)>()).and_then(|r| b.checked_add(r)))
+            .ok_or("Memoria fuera de rango")?;
+        if required > budget { return Err("Presupuesto de matriz de herramienta excedido".into()); }
         let mut taps = Vec::new();
+        let mut rows = Vec::new();
         taps.try_reserve_exact(count).map_err(|_| "Memoria insuficiente")?;
+        rows.try_reserve_exact(side).map_err(|_| "Memoria insuficiente para filas de herramienta")?;
+        let allocated = taps.capacity().checked_mul(std::mem::size_of::<Tap>())
+            .and_then(|b| rows.capacity().checked_mul(std::mem::size_of::<(usize, usize)>()).and_then(|r| b.checked_add(r)))
+            .ok_or("Memoria fuera de rango")?;
+        if allocated > budget { return Err("Presupuesto de matriz de herramienta excedido".into()); }
         for dy in -n..=n {
+            let start = taps.len();
             for dx in -n..=n {
                 let gap = |d: i32, axis: usize| {
                     let d = f64::from(d);
@@ -67,8 +83,49 @@ impl Kernel {
                 if !z.is_finite() { return Err("Altura fuera de rango".into()); }
                 taps.push(Tap { dx, dy, z });
             }
+            rows.push((start, taps.len()));
         }
-        Ok(Self { step, radius, taps })
+        let mut kernel = Self { step, radius, taps, rows, extent: n, monotone: false };
+        // Verify the actual floating-point samples, not only the mathematical
+        // radial profile. Each inward step must exist and must not raise Z.
+        // This proves that the nearest integer offset to (0,0) in an
+        // axis-aligned rectangle is a minimum among its taps, or that the
+        // rectangle has no taps if that nearest offset is absent.
+        kernel.monotone = kernel.verify_monotone();
+        Ok(kernel)
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.taps.capacity()*std::mem::size_of::<Tap>()
+            + self.rows.capacity()*std::mem::size_of::<(usize, usize)>()
+    }
+
+    pub(super) fn row(&self, dy: i64) -> &[Tap] {
+        let n = i64::from(self.extent);
+        if dy < -n || dy > n { return &[]; }
+        let (start, end) = self.rows[(dy+n) as usize];
+        &self.taps[start..end]
+    }
+
+    pub(super) fn tap(&self, dx: i64, dy: i64) -> Option<&Tap> {
+        let row = self.row(dy);
+        let start = i64::from(row.first()?.dx);
+        let i = usize::try_from(dx-start).ok()?;
+        row.get(i).filter(|t| i64::from(t.dx)==dx)
+    }
+
+    fn verify_monotone(&self) -> bool {
+        // Validate row layout first; query-time row slicing relies on it.
+        for &(start,end) in &self.rows {
+            if self.taps[start..end].windows(2).any(|p| p[1].dx!=p[0].dx+1) {
+                return false;
+            }
+        }
+        self.taps.iter().all(|t| {
+            let (x,y) = (i64::from(t.dx), i64::from(t.dy));
+            (x==0 || self.tap(x-x.signum(),y).is_some_and(|p|p.z<=t.z)) &&
+            (y==0 || self.tap(x,y-y.signum()).is_some_and(|p|p.z<=t.z))
+        })
     }
 }
 

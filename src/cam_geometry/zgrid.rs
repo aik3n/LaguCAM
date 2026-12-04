@@ -38,16 +38,46 @@ fn triangle(r:&[u8;50])->Result<[P;3],String>{
         if !v.x.is_finite()||!v.y.is_finite()||!v.z.is_finite(){return Err("STL no finito".into());}
     } Ok(p)
 }
-pub struct Grid { origin:[f64;2], step:f64, nx:usize, ny:usize, z:Vec<f32> }
+// The bottom level summarizes 4x4 grid cells, then each successive level
+// summarizes 2x2 children. The original f32 cells remain unchanged.
+const GRID_BLOCK: usize = 4;
+struct MaxLevel { nx: usize, ny: usize, span: usize, z: Vec<f32> }
+
+fn hierarchy_layout(mut nx: usize, mut ny: usize) -> Result<(usize,usize),String> {
+    let mut count=0usize;
+    let mut bytes=0usize;
+    let mut factor=GRID_BLOCK;
+    loop {
+        nx=nx.div_ceil(factor); ny=ny.div_ceil(factor);
+        count+=1;
+        bytes=nx.checked_mul(ny).and_then(|n|n.checked_mul(std::mem::size_of::<f32>()))
+            .and_then(|n|bytes.checked_add(n))
+            .and_then(|n|n.checked_add(std::mem::size_of::<MaxLevel>()))
+            .ok_or("Memoria de jerarquia fuera de rango")?;
+        if nx==1 && ny==1 {break;}
+        factor=2;
+    }
+    if bytes>isize::MAX as usize {return Err("Jerarquia fuera del rango de asignacion".into());}
+    Ok((count,bytes))
+}
+
+pub struct Grid { origin:[f64;2], step:f64, nx:usize, ny:usize, z:Vec<f32>, levels:Vec<MaxLevel> }
 impl Grid {
     pub fn origin(&self) -> [f64;2] { self.origin }
     pub fn step(&self) -> f64 { self.step }
     pub fn dimensions(&self) -> [usize;2] { [self.nx,self.ny] }
-    pub fn bytes(&self) -> usize { self.z.capacity()*std::mem::size_of::<f32>() }
+    pub fn hierarchy_bytes(&self)->usize {
+        self.levels.capacity()*std::mem::size_of::<MaxLevel>()
+            +self.levels.iter().map(|l|l.z.capacity()*std::mem::size_of::<f32>()).sum::<usize>()
+    }
+    pub fn bytes(&self) -> usize { self.z.capacity()*std::mem::size_of::<f32>()+self.hierarchy_bytes() }
     /// A point contact only; does not certify tool motion or shank clearance.
     pub fn query(&self, bank:&PhaseBank, x:f64, y:f64) -> Result<Option<f64>,String> {
+        self.query_with_stats(bank,x,y).map(|(z,_)|z)
+    }
+    pub fn query_with_stats(&self, bank:&PhaseBank, x:f64, y:f64) -> Result<(Option<f64>,GridContactStats),String> {
         if bank.kernels.first().is_none_or(|k|k.step!=self.step) {return Err("Paso de herramienta distinto de la rejilla".into());}
-        Ok(contact(self,bank,axis_position(x,self.origin[0],self.step)?,axis_position(y,self.origin[1],self.step)?))
+        Ok(contact_counted(self,bank,axis_position(x,self.origin[0],self.step)?,axis_position(y,self.origin[1],self.step)?))
     }
     fn layout(lo:[f64;2],hi:[f64;2],step:f64)->Result<(usize,usize,usize),String>{
         if !step.is_finite()||step<=0.||lo.iter().chain(hi.iter()).any(|x|!x.is_finite()){return Err("Paso o limites invalidos".into());}
@@ -60,12 +90,67 @@ impl Grid {
     pub fn required_bytes(lo:[f64;2],hi:[f64;2],step:f64)->Result<usize,String>{
         Self::layout(lo,hi,step).map(|(_,_,bytes)|bytes)
     }
+    /// Includes the spatial maxima and all per-level metadata.
+    pub fn required_indexed_bytes(lo:[f64;2],hi:[f64;2],step:f64)->Result<usize,String>{
+        let (nx,ny,base)=Self::layout(lo,hi,step)?;
+        let (_,index)=hierarchy_layout(nx,ny)?;
+        let total=base.checked_add(index).ok_or("Memoria Z-grid fuera de rango")?;
+        if total>isize::MAX as usize {return Err("Z-grid fuera del rango de asignacion".into());}
+        Ok(total)
+    }
+
+    // Called only after rasterization. No cell mutations after construction.
+    fn build_hierarchy(&mut self, budget:usize, cancel:Option<&AtomicBool>)->Result<(),String>{
+        self.levels=Vec::new();
+        check_cancel(cancel)?;
+        let (count,estimate)=hierarchy_layout(self.nx,self.ny)?;
+        if self.bytes().checked_add(estimate).is_none_or(|b|b>budget) {
+            return Err("Presupuesto de jerarquia Z-grid excedido".into());
+        }
+        let mut levels=Vec::<MaxLevel>::new();
+        levels.try_reserve_exact(count).map_err(|_|"Memoria insuficiente para jerarquia Z-grid")?;
+        let metadata=levels.capacity().checked_mul(std::mem::size_of::<MaxLevel>()).ok_or("Memoria de jerarquia fuera de rango")?;
+        let mut remaining=budget.checked_sub(self.bytes()).and_then(|b|b.checked_sub(metadata)).ok_or("Presupuesto de jerarquia Z-grid excedido")?;
+        for level in 0..count {
+            check_cancel(cancel)?;
+            let (sx,sy,source,factor,span)=if level==0 {
+                (self.nx,self.ny,self.z.as_slice(),GRID_BLOCK,GRID_BLOCK)
+            } else {
+                let prev=levels.last().unwrap();
+                (prev.nx,prev.ny,prev.z.as_slice(),2usize,prev.span.checked_mul(2).ok_or("Extension de jerarquia fuera de rango")?)
+            };
+            let nx=sx.div_ceil(factor);let ny=sy.div_ceil(factor);
+            let n=nx.checked_mul(ny).ok_or("Dimension de jerarquia fuera de rango")?;
+            if n.checked_mul(4).is_none_or(|b|b>remaining) {return Err("Presupuesto de jerarquia Z-grid excedido".into());}
+            let mut z=Vec::new();
+            z.try_reserve_exact(n).map_err(|_|"Memoria insuficiente para nivel Z-grid")?;
+            remaining=remaining.checked_sub(z.capacity().checked_mul(4).ok_or("Memoria de jerarquia fuera de rango")?)
+                .ok_or("Presupuesto de jerarquia Z-grid excedido")?;
+            for by in 0..ny {
+                check_cancel(cancel)?;
+                let y0=by*factor;let y1=y0.saturating_add(factor).min(sy);
+                for bx in 0..nx {
+                    if bx%4096==0 {check_cancel(cancel)?;}
+                    let x0=bx*factor;let x1=x0.saturating_add(factor).min(sx);
+                    let mut high=f32::NEG_INFINITY;
+                    for y in y0..y1 {
+                        for &v in &source[y*sx+x0..y*sx+x1] {high=high.max(v);}
+                    }
+                    z.push(high);
+                }
+            }
+            levels.push(MaxLevel{nx,ny,span,z});
+        }
+        check_cancel(cancel)?;
+        self.levels=levels;
+        Ok(())
+    }
     fn new(lo:[f64;2],hi:[f64;2],step:f64,budget:usize)->Result<Self,String>{
         let (nx,ny,bytes)=Self::layout(lo,hi,step)?;
         if bytes>budget{return Err(format!("Rejilla requiere {:.2} GiB; presupuesto {:.2} GiB",bytes as f64/1073741824.,budget as f64/1073741824.));}
         let count=nx*ny;
         let mut z=Vec::new();z.try_reserve_exact(count).map_err(|_|"Memoria insuficiente")?;z.resize(count,f32::NEG_INFINITY);
-        Ok(Self{origin:lo,step,nx,ny,z})
+        Ok(Self{origin:lo,step,nx,ny,z,levels:Vec::new()})
     }
     #[cfg(test)]
     fn raster(&mut self,p:[P;3])->Result<u64,String>{self.raster_impl(p,None)}
@@ -103,7 +188,9 @@ impl PhaseBank {
         let extent=(ratio+1.0+32.0*f64::EPSILON*ratio.max(1.0)).floor();
         if extent>=i32::MAX as f64{return Err("Extension de herramienta fuera de rango".into());}
         let side=(extent as usize).checked_mul(2).and_then(|n|n.checked_add(1)).ok_or("Dimension de herramienta fuera de rango")?;
-        let bytes=side.checked_mul(side).and_then(|n|n.checked_mul(std::mem::size_of::<zgrid_tool::Tap>())).and_then(|n|n.checked_add(std::mem::size_of::<Kernel>())).and_then(|n|n.checked_mul(PHASES*PHASES)).ok_or("Memoria de herramienta fuera de rango")?;
+        let bytes=side.checked_mul(side).and_then(|n|n.checked_mul(std::mem::size_of::<zgrid_tool::Tap>()))
+            .and_then(|n|side.checked_mul(std::mem::size_of::<(usize,usize)>()).and_then(|r|n.checked_add(r)))
+            .and_then(|n|n.checked_add(std::mem::size_of::<Kernel>())).and_then(|n|n.checked_mul(PHASES*PHASES)).ok_or("Memoria de herramienta fuera de rango")?;
         if bytes>isize::MAX as usize{return Err("Matrices de herramienta fuera del rango de asignacion".into());}
         Ok(bytes)
     }
@@ -125,13 +212,13 @@ impl PhaseBank {
             let lo=lo.map(|v|(v-1e-8).max(-0.5));
             let hi=hi.map(|v|(v+1e-8).min(0.5));
             let k=Kernel::build_phase_with_allowance(cutter,step,remaining,lo,hi,allowance)?;
-            remaining=remaining.checked_sub(k.taps.capacity()*std::mem::size_of::<zgrid_tool::Tap>()).ok_or("Memoria de kernels excedida")?;
+            remaining=remaining.checked_sub(k.bytes()).ok_or("Memoria de kernels excedida")?;
             kernels.push(k);
         }}
         Ok(Self{kernels,cutter,allowance})
     }
     pub fn tap_count(&self,x:Axis,y:Axis)->usize {self.kernels[y.phase*PHASES+x.phase].taps.len()}
-    pub fn bytes(&self)->usize { self.kernels.capacity()*std::mem::size_of::<Kernel>()+self.kernels.iter().map(|k|k.taps.capacity()*std::mem::size_of::<zgrid_tool::Tap>()).sum::<usize>() }
+    pub fn bytes(&self)->usize { self.kernels.capacity()*std::mem::size_of::<Kernel>()+self.kernels.iter().map(Kernel::bytes).sum::<usize>() }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Axis { cell:i64, phase:usize }
@@ -142,8 +229,24 @@ pub fn axis_position(value:f64,origin:f64,step:f64)->Result<Axis,String>{
     let phase=(((u-cell)*PHASES as f64).floor() as usize).min(PHASES-1);
     Ok(Axis{cell:cell as i64,phase})
 }
-pub fn contact(grid:&Grid, bank:&PhaseBank, x:Axis,y:Axis)->Option<f64>{
-    let k=&bank.kernels[y.phase*PHASES+x.phase];
+/// Work counters for the same discrete contact model, not machine accuracy.
+#[derive(Clone,Copy,Debug,Default)]
+pub struct GridContactStats {
+    pub blocks_tested: u64,
+    pub taps_tested: u64,
+    pub exhaustive_taps: u64,
+}
+impl GridContactStats {
+    pub fn accumulate(&mut self, other:Self) {
+        self.blocks_tested=self.blocks_tested.saturating_add(other.blocks_tested);
+        self.taps_tested=self.taps_tested.saturating_add(other.taps_tested);
+        self.exhaustive_taps=self.exhaustive_taps.saturating_add(other.exhaustive_taps);
+    }
+}
+
+// The short-kernel path is the same exact reduction without spatial indexing.
+// Also used if the actual kernel samples fail the monotonicity check.
+fn contact_linear(grid:&Grid,k:&Kernel,x:Axis,y:Axis)->Option<f64>{
     let mut best=f64::NEG_INFINITY;
     for t in &k.taps {
         let ix=x.cell+i64::from(t.dx);let iy=y.cell+i64::from(t.dy);
@@ -152,6 +255,119 @@ pub fn contact(grid:&Grid, bank:&PhaseBank, x:Axis,y:Axis)->Option<f64>{
         if z.is_finite(){best=best.max(f64::from(z)-t.z);}
     }
     best.is_finite().then_some(best)
+}
+
+#[derive(Clone,Copy)]
+struct BlockCandidate { bx:usize, by:usize, upper:f64 }
+impl BlockCandidate {
+    const EMPTY:Self=Self{bx:0,by:0,upper:f64::NEG_INFINITY};
+}
+
+struct GridSearch<'a> {
+    grid:&'a Grid,
+    kernel:&'a Kernel,
+    x:i64,
+    y:i64,
+    best:f64,
+    stats:GridContactStats,
+}
+impl GridSearch<'_> {
+    fn bound(&mut self,level:usize,bx:usize,by:usize)->Option<BlockCandidate>{
+        let l=&self.grid.levels[level];
+        if bx>=l.nx || by>=l.ny {return None;}
+        self.stats.blocks_tested+=1;
+        let z=l.z[by*l.nx+bx];
+        if !z.is_finite(){return None;}
+        let x0=bx*l.span;let y0=by*l.span;
+        let x1=x0.saturating_add(l.span).min(self.grid.nx);
+        let y1=y0.saturating_add(l.span).min(self.grid.ny);
+        // The nearest offset to the origin in the rectangle is an exact
+        // minimum of the stored taps (validated when building the kernel).
+        // No recomputation of the tool shape or subcell phase is involved.
+        let dx=0_i64.clamp(x0 as i64-self.x,x1 as i64-1-self.x);
+        let dy=0_i64.clamp(y0 as i64-self.y,y1 as i64-1-self.y);
+        let t=self.kernel.tap(dx,dy)?;
+        // Both extrema are stored values, and subtraction is monotone in
+        // its operands, so this bounds every identical f64 leaf subtraction.
+        let upper=f64::from(z)-t.z;
+        (upper>self.best).then_some(BlockCandidate{bx,by,upper})
+    }
+
+    fn visit(&mut self,level:usize,node:BlockCandidate){
+        if node.upper<=self.best {return;}
+        if level==0 {
+            self.leaf(node.bx,node.by);
+            return;
+        }
+        let mut children=[BlockCandidate::EMPTY;4];
+        let mut n=0;
+        for by in node.by*2..node.by*2+2 {for bx in node.bx*2..node.bx*2+2 {
+            if let Some(c)=self.bound(level-1,bx,by) {children[n]=c;n+=1;}
+        }}
+        children[..n].sort_unstable_by(|a,b|b.upper.total_cmp(&a.upper));
+        for &c in &children[..n] {self.visit(level-1,c);}
+    }
+
+    fn leaf(&mut self,bx:usize,by:usize){
+        let x0=bx*GRID_BLOCK;let y0=by*GRID_BLOCK;
+        let x1=x0.saturating_add(GRID_BLOCK).min(self.grid.nx);
+        let y1=y0.saturating_add(GRID_BLOCK).min(self.grid.ny);
+        for iy in y0..y1 {
+            let row=self.kernel.row(iy as i64-self.y);
+            let Some(first)=row.first() else {continue;};
+            let start=self.x+i64::from(first.dx);
+            let lo=(x0 as i64-start).clamp(0,row.len() as i64) as usize;
+            let hi=(x1 as i64-start).clamp(0,row.len() as i64) as usize;
+            if lo>=hi {continue;}
+            let ix=(start+lo as i64) as usize;
+            let values=&self.grid.z[iy*self.grid.nx+ix..iy*self.grid.nx+ix+hi-lo];
+            self.stats.taps_tested+=(hi-lo) as u64;
+            for (&z,t) in values.iter().zip(&row[lo..hi]) {
+                if z.is_finite(){self.best=self.best.max(f64::from(z)-t.z);}
+            }
+        }
+    }
+}
+
+fn contact_counted(grid:&Grid,bank:&PhaseBank,x:Axis,y:Axis)->(Option<f64>,GridContactStats){
+    let k=&bank.kernels[y.phase*PHASES+x.phase];
+    let stats=GridContactStats{exhaustive_taps:k.taps.len() as u64,..Default::default()};
+    // For small cutters, an index costs more than a short sequential scan.
+    if grid.levels.is_empty() || k.taps.len()<=64 || !k.monotone {
+        return (contact_linear(grid,k,x,y),GridContactStats{taps_tested:stats.exhaustive_taps,..stats});
+    }
+    let n=i64::from(k.extent);
+    let x0=(x.cell-n).max(0);let y0=(y.cell-n).max(0);
+    let x1=(x.cell+n+1).min(grid.nx as i64);let y1=(y.cell+n+1).min(grid.ny as i64);
+    if x0>=x1 || y0>=y1 {return (None,stats);}
+    let mut s=GridSearch{grid,kernel:k,x:x.cell,y:y.cell,best:f64::NEG_INFINITY,stats};
+    // Seed with a real contact at the closest grid cell to the axis.
+    // This often discards whole flat regions before any descent.
+    let ix=x.cell.clamp(x0,x1-1);let iy=y.cell.clamp(y0,y1-1);
+    if let Some(t)=k.tap(ix-x.cell,iy-y.cell) {
+        s.stats.taps_tested+=1;
+        let z=grid.z[iy as usize*grid.nx+ix as usize];
+        if z.is_finite(){s.best=f64::from(z)-t.z;}
+    }
+    // Start near the tool scale, rather than at the global grid root.
+    // A footprint of width 2*n+1 meets at most three blocks per axis at
+    // this level (unless the whole grid is already a single block).
+    let width=(2*n+1) as u64;
+    let level=grid.levels.iter().rposition(|l|l.span as u64<=width).unwrap_or(0);
+    let span=grid.levels[level].span;
+    let mut roots=[BlockCandidate::EMPTY;9];let mut count=0;
+    for by in y0 as usize/span..=(y1 as usize-1)/span {
+        for bx in x0 as usize/span..=(x1 as usize-1)/span {
+            if let Some(c)=s.bound(level,bx,by) {roots[count]=c;count+=1;}
+        }
+    }
+    roots[..count].sort_unstable_by(|a,b|b.upper.total_cmp(&a.upper));
+    for &c in &roots[..count] {s.visit(level,c);}
+    (s.best.is_finite().then_some(s.best),s.stats)
+}
+
+pub fn contact(grid:&Grid,bank:&PhaseBank,x:Axis,y:Axis)->Option<f64>{
+    contact_counted(grid,bank,x,y).0
 }
 // Lower bound from a witnessed maximum in a cell entirely inside
 // the cutter disk. No additional grid storage. The next lower f32 bounds
@@ -209,7 +425,9 @@ impl GridSource {
     if count==0||meta.len()!=84+count as u64*50{return Err("STL binario invalido".into());}
     let mut lo=[f64::INFINITY;2];let mut hi=[f64::NEG_INFINITY;2];let mut rec=[0;50];
     for i in 0..count{if i%4096==0{check_cancel(Some(cancel))?;}r.read_exact(&mut rec).map_err(|e|e.to_string())?;for p in transformed_triangle(&rec,affine)?{lo[0]=lo[0].min(p.x);lo[1]=lo[1].min(p.y);hi[0]=hi[0].max(p.x);hi[1]=hi[1].max(p.y);}}
-    let scan=start.elapsed().as_secs_f64();let mut grid=Grid::new(lo,hi,step,budget)?;
+    let scan=start.elapsed().as_secs_f64();
+    if Grid::required_indexed_bytes(lo,hi,step)?>budget {return Err("Presupuesto Z-grid con jerarquia excedido".into());}
+    let mut grid=Grid::new(lo,hi,step,budget)?;
     eprintln!("[ZGRID] triangles={count} step={step} bounds={lo:?}..{hi:?} nx={} ny={} bytes={} scan_s={scan:.6}",grid.nx,grid.ny,grid.z.capacity()*4);
     r.seek(SeekFrom::Start(84)).map_err(|e|e.to_string())?;let t=Instant::now();let mut visits=0u64;
     for i in 0..count{if i%4096==0{check_cancel(Some(cancel))?;}r.read_exact(&mut rec).map_err(|e|e.to_string())?;visits=visits.checked_add(grid.raster_impl(transformed_triangle(&rec,affine)?,Some(cancel))?).ok_or("Contador fuera de rango")?;if (i+1)%5_000_000==0{eprintln!("[ZGRID] processed={}",i+1);}}
@@ -217,7 +435,12 @@ impl GridSource {
     let mut filled=0;let mut zmin=f32::INFINITY;let mut zmax=f32::NEG_INFINITY;for (i,&z) in grid.z.iter().enumerate(){if i%65536==0{check_cancel(Some(cancel))?;}if z.is_finite(){filled+=1;zmin=zmin.min(z);zmax=zmax.max(z);}}
     eprintln!("[ZGRID PERF] filled={filled} empty={} cell_visits={visits} zmin={zmin} zmax={zmax} raster_s={raster:.6} total_s={:.6}",grid.z.len()-filled,start.elapsed().as_secs_f64());
 
+    let hierarchy_start=Instant::now();
+    grid.build_hierarchy(budget,Some(cancel))?;
+    eprintln!("[ZGRID INDEX] levels={} hierarchy_bytes={} build_s={:.6}",grid.levels.len(),grid.hierarchy_bytes(),hierarchy_start.elapsed().as_secs_f64());
     check_cancel(Some(cancel))?;
+    let after=r.get_ref().metadata().map_err(|e|e.to_string())?;
+    if after.len()!=meta.len()||after.modified().map_err(|e|e.to_string())?!=modified{return Err("STL cambiado".into());}
     Ok(Self{grid,hi,triangles:count,file:r.into_inner(),len:meta.len(),modified})
     }
 }
@@ -279,6 +502,80 @@ fn p(x:f64,y:f64,z:f64)->P{P{x,y,z}}
      assert!(bank.bytes()<=estimate);
      assert!(PhaseBank::with_budget(cutter,0.025,1).is_err());
  }
+
+
+#[test]
+fn hierarchical_contact_matches_exhaustive_for_all_profiles_and_phases(){
+    let step=0.1;
+    let mut g=Grid::new([0.,0.],[3.7,2.9],step,100000).unwrap();
+    let cutters=[
+        CutterGeometry::Flat{diameter_model:2.0},
+        CutterGeometry::BallNose{diameter_model:2.0},
+        CutterGeometry::BullNose{diameter_model:2.0,corner_radius_model:0.25},
+        CutterGeometry::VBit{diameter_model:2.0,included_angle_deg:60.0},
+        CutterGeometry::ConicalFlat{diameter_model:2.0,tip_diameter_model:0.2,included_angle_deg:60.0},
+        CutterGeometry::ConicalBall{diameter_model:2.0,tip_sphere_radius_model:0.15,included_angle_deg:60.0},
+    ];
+    let banks:Vec<_>=cutters.into_iter().flat_map(|c|[0.0,0.2].into_iter().map(move |a|(c,a)))
+        .map(|(c,a)|PhaseBank::with_allowance(c,step,20_000_000,a).unwrap()).collect();
+    for bank in &banks {
+        assert!(bank.kernels.iter().all(|k|k.monotone && k.taps.len()>64));
+    }
+    let cancel=AtomicBool::new(false);
+    // Odd grid dimensions, holes, negative and positive heights, equal
+    // maxima, sharp peaks, near edges, and axes outside the grid.
+    for pattern in 0..4 {
+        for (i,z) in g.z.iter_mut().enumerate(){
+            let x=(i%g.nx) as f32;let y=(i/g.nx) as f32;
+            *z=match pattern {
+                0=>5.0,
+                1=>x*0.07-y*0.09-1.0,
+                2=>if i%13==0 {f32::NEG_INFINITY}else{((i.wrapping_mul(2654435761usize)%997) as f32)*0.013-7.0},
+                _=>f32::NEG_INFINITY,
+            };
+        }
+        g.build_hierarchy(100000,Some(&cancel)).unwrap();
+        for bank in &banks {for py in 0..PHASES {for px in 0..PHASES {
+            let k=&bank.kernels[py*PHASES+px];
+            for (ix,iy) in [(-12,10),(-1,-1),(0,0),(3,4),(8,7),(18,13),(36,28),(39,30),(50,50)] {
+                let x=Axis{cell:ix,phase:px};let y=Axis{cell:iy,phase:py};
+                let expected=contact_linear(&g,k,x,y);
+                let (actual,_)=contact_counted(&g,bank,x,y);
+                // Equal signed zeros are geometrically identical; f64::max
+                // need not preserve their representation when order changes.
+                assert_eq!(actual,expected,"pattern={pattern}, phase={px},{py}, cell={ix},{iy}");
+                if let (Some(a),Some(b))=(actual,expected) {
+                    if a!=0.0 {assert_eq!(a.to_bits(),b.to_bits());}
+                }
+            }
+        }}}
+    }
+}
+
+#[test]
+fn hierarchy_reduces_work_and_respects_budget_and_cancellation(){
+    let step=0.05;
+    let lo=[0.,0.];let hi=[5.15,4.35];
+    let estimate=Grid::required_indexed_bytes(lo,hi,step).unwrap();
+    let mut g=Grid::new(lo,hi,step,estimate).unwrap();
+    g.z.fill(5.0);
+    assert!(g.build_hierarchy(Grid::required_bytes(lo,hi,step).unwrap(),None).is_err());
+    let cancelled=AtomicBool::new(true);
+    assert!(g.build_hierarchy(estimate,Some(&cancelled)).is_err());
+    cancelled.store(false,Ordering::Relaxed);
+    g.build_hierarchy(estimate,Some(&cancelled)).unwrap();
+    assert!(g.bytes()<=estimate);
+    let bank=PhaseBank::new(CutterGeometry::BallNose{diameter_model:4.0},step).unwrap();
+    let a=Axis{cell:42,phase:9};let b=Axis{cell:45,phase:4};
+    let (z,stats)=contact_counted(&g,&bank,a,b);
+    assert_eq!(z,Some(5.0));
+    assert!(stats.blocks_tested>0);
+    assert!(stats.taps_tested<stats.exhaustive_taps/10,"{stats:?}");
+    let small=PhaseBank::new(CutterGeometry::Flat{diameter_model:0.1},step).unwrap();
+    let (z,stats)=contact_counted(&g,&small,a,b);
+    assert_eq!(z,Some(5.0));assert_eq!(stats.blocks_tested,0);
+    assert_eq!(stats.taps_tested,stats.exhaustive_taps);
+}
 
 #[test]
 fn transformed_source_and_cancel(){
