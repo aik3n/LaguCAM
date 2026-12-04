@@ -154,6 +154,11 @@ impl SamplingPlan {
             .ok_or_else(|| "Memoria de trabajadores Z-grid fuera de rango".into())
     }
 
+    fn memory_log(&self, triangles: u32) -> Result<String, String> {
+        Ok(format!("[CAM MEMORY] estimated_bytes={} engine_estimated_bytes={} path_estimated_bytes={} budget_bytes={}",
+            self.estimated_bytes(triangles)?, self.engine_estimated_bytes(triangles)?, self.path_bytes(), self.memory_budget))
+    }
+
     fn engine_estimated_bytes(&self, triangles:u32) -> Result<usize,String> {
         if let Some(step) = self.geometry_step_mm {
             let b=self.model_bounds;
@@ -238,8 +243,91 @@ impl SamplingPlan {
     }
 }
 
+// Diagnostico transitorio: se construye con los datos del calculo, no leyendo la consola.
+#[derive(Debug)]
+struct CamTimings {
+    prepare: f64,
+    contacts: f64,
+    trajectory: f64,
+    planning: f64,
+    validation: f64,
+    total: f64,
+}
+
+#[derive(Debug)]
+struct CamCalculationReport {
+    geometry_step_mm: Option<f64>,
+    cutter: CutterGeometry,
+    params: Parameters,
+    workers: usize,
+    triangles: u32,
+    passes: usize,
+    samples: usize,
+    queries: usize,
+    hits: usize,
+    timings: CamTimings,
+    memory: String,
+    diagnostics: String,
+}
+
+impl CamCalculationReport {
+    fn new(plan: &SamplingPlan, triangles: u32, cutter: CutterGeometry, workers: usize,
+           hits: usize, timings: CamTimings, diagnostics: String) -> Result<Self, String> {
+        Ok(Self { geometry_step_mm: plan.geometry_step_mm, cutter, params: plan.params,
+            workers, triangles, passes: plan.lines, samples: plan.samples,
+            queries: plan.total(), hits, timings, memory: plan.memory_log(triangles)?, diagnostics })
+    }
+
+    fn engine(&self) -> &'static str {
+        if self.geometry_step_mm.is_some() { "Z-grid" } else { "BVH" }
+    }
+
+    fn tool_label(&self) -> String {
+        let kind = match self.cutter {
+            CutterGeometry::Flat { .. } => "Plana",
+            CutterGeometry::BallNose { .. } => "Esférica",
+            CutterGeometry::BullNose { .. } => "Toroidal",
+            CutterGeometry::VBit { .. } => "V-bit",
+            CutterGeometry::ConicalFlat { .. } => "Cónica plana",
+            CutterGeometry::ConicalBall { .. } => "Cónica esférica",
+        };
+        format!("{kind} Ø{} mm", self.params.diameter)
+    }
+
+    fn queries_per_sec(&self) -> f64 {
+        self.queries as f64 / self.timings.contacts.max(f64::MIN_POSITIVE)
+    }
+
+    fn perf_text(&self) -> String {
+        let t = &self.timings;
+        format!("[CAM PERF] triangles={} passes={} samples_per_pass={} queries={} hits={}\n[CAM PERF] prepare_s={:.6} contacts_s={:.6} trajectory_s={:.6} planning_s={:.6} validation_s={:.6} total_s={:.6} queries_per_s={:.1}",
+            self.triangles, self.passes, self.samples, self.queries, self.hits,
+            t.prepare, t.contacts, t.trajectory, t.planning, t.validation, t.total, self.queries_per_sec())
+    }
+
+    fn full_text(&self) -> String {
+        format!("[CAM PARAMETERS] engine={} workers={} geometry_step_mm={:?} cutter={:?} allowance_mm={} stepover_mm={} longitudinal_mm={} direction={} pattern={:?}\n{}\n{}\n{}",
+            self.engine(), self.workers, self.geometry_step_mm, self.cutter, self.params.allowance_mm,
+            self.params.stepover, self.params.longitudinal, if self.params.along_x { "X" } else { "Y" },
+            self.params.pass_pattern.label(), self.memory, self.diagnostics, self.perf_text())
+    }
+}
+
+struct NamedCamReport {
+    operation: String,
+    validation: String,
+    report: CamCalculationReport,
+}
+
+impl NamedCamReport {
+    fn full_text(&self) -> String {
+        format!("[CAM OPERATION] name={:?} validation={:?}\n{}", self.operation, self.validation, self.report.full_text())
+    }
+}
+
 #[derive(Debug)]
 struct Outcome {
+    calculation_report: Option<CamCalculationReport>,
     toolpath: Toolpath,
     linked: PlannedToolpath,
     // Informe de la MISMA secuencia calculada; no se persiste en .lagucam.
@@ -431,8 +519,9 @@ fn compute_with_workers(
     let group_rows = (buffered_rows / workers).clamp(1, 16);
     let (mut engines, worker_memory) = engine.split_workers(workers, limits)
         .map_err(|e| format!("Error preparando trabajadores CAM: {e}"))?;
-    eprintln!("[CAM BVH] workers={} rows_per_worker={} index_bytes={} cache_requested_per_worker={} engine_budget={}",
+    let engine_diagnostics = format!("[CAM BVH] workers={} rows_per_worker={} index_bytes={} cache_requested_per_worker={} engine_budget={}",
         workers, group_rows, index_bytes, CACHE_BYTES / workers, engine_budget);
+    eprintln!("{engine_diagnostics}");
     let prepare_secs = prepare_start.elapsed().as_secs_f64();
     let contacts_start = std::time::Instant::now();
     let mut builder = ContactRasterBuilder::new(plan.lines, plan.samples, plan.total(), plan.params.pass_pattern)
@@ -577,12 +666,10 @@ fn compute_with_workers(
     // Solo previsualizacion; ningun G0 real ni certificacion de colision.
     let trajectory_secs = (assembly_time + trajectory_start.elapsed()).as_secs_f64();
     drop(engines);
-    let (outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;
+    let (mut outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;
     let total_secs = total_start.elapsed().as_secs_f64();
-    let queries = plan.total();
-    let queries_per_sec = queries as f64 / contacts_secs.max(f64::MIN_POSITIVE);
-    let n = queries.max(1) as f64;
-    eprintln!(
+    let n = plan.total().max(1) as f64;
+    let contact_diagnostics = format!(
         "[CAM CONTACT] cutter={cutter:?} nodes_index={} memory={:?}\n[CAM CONTACT] nodes_total={} nodes_mean={:.1} nodes_max={} candidates_total={} candidates_mean={:.1} candidates_max={}\n[CAM CONTACT] block_reads_total={} block_reads_mean={:.1} block_reads_max={} mode_blocks={} mode_cached={}",
         report.nodes, worker_memory,
         total_nodes, total_nodes as f64 / n, max_nodes,
@@ -590,12 +677,13 @@ fn compute_with_workers(
         total_block_reads, total_block_reads as f64 / n, max_block_reads,
         blocks_queries, cached_queries,
     );
-    eprintln!(
-        "[CAM PERF] triangles={} passes={} samples_per_pass={} queries={} hits={}\n[CAM PERF] prepare_s={:.6} contacts_s={:.6} trajectory_s={:.6} planning_s={:.6} validation_s={:.6} total_s={:.6} queries_per_s={:.1}",
-        report.triangles, plan.lines, plan.samples, queries, contacts,
-        prepare_secs, contacts_secs, trajectory_secs, planning_secs, validation_secs,
-        total_secs, queries_per_sec,
-    );
+    eprintln!("{contact_diagnostics}");
+    let calculation_report = CamCalculationReport::new(plan, expected_triangles, cutter, workers, contacts,
+        CamTimings { prepare: prepare_secs, contacts: contacts_secs, trajectory: trajectory_secs,
+            planning: planning_secs, validation: validation_secs, total: total_secs },
+        format!("{engine_diagnostics}\n{contact_diagnostics}"))?;
+    eprintln!("{}", calculation_report.perf_text());
+    outcome.calculation_report = Some(calculation_report);
     Ok(outcome)
 }
 
@@ -628,6 +716,7 @@ fn finish_contact_path(toolpath: Toolpath, plan: &SamplingPlan) -> Result<(Outco
         .map_err(|e| format!("Condiciones CAM invalidas: {e}"))?;
     let validation_secs = validation_start.elapsed().as_secs_f64();
     Ok((Outcome {
+        calculation_report: None,
         toolpath, linked, validation, conditions, contacts,
         lines_count: plan.lines, samples_per_line: plan.samples,
     }, planning_secs, validation_secs))
@@ -673,7 +762,8 @@ fn compute_zgrid(
     let buffered_rows = (16*MIB / row_bytes.max(1)).max(1);
     let workers = requested.clamp(1,8).min(plan.lines).min(buffered_rows).max(1);
     let group_rows = (buffered_rows / workers).clamp(1,16);
-    eprintln!("[CAM ZGRID] step_mm={step} workers={workers} rows_per_worker={group_rows} grid_bytes={} hierarchy_bytes={} phase_bytes={} workspace_bytes={workspace} dimensions={:?}", grid.bytes(), grid.hierarchy_bytes(), bank.bytes(), grid.dimensions());
+    let engine_diagnostics = format!("[CAM ZGRID] step_mm={step} workers={workers} rows_per_worker={group_rows} grid_bytes={} hierarchy_bytes={} phase_bytes={} workspace_bytes={workspace} dimensions={:?}", grid.bytes(), grid.hierarchy_bytes(), bank.bytes(), grid.dimensions());
+    eprintln!("{engine_diagnostics}");
     let prepare_secs = prepare_start.elapsed().as_secs_f64();
     let contacts_start = std::time::Instant::now();
     let mut builder = ContactRasterBuilder::new(plan.lines, plan.samples, plan.total(), plan.params.pass_pattern)
@@ -752,18 +842,20 @@ fn compute_zgrid(
     let toolpath = builder.finish().map_err(|e| format!("Error construyendo trayectoria CAM: {e}"))?;
     debug_assert_eq!(contacts, toolpath.contact_points);
     let trajectory_secs = (assembly_time + trajectory_start.elapsed()).as_secs_f64();
-    eprintln!("[CAM ZGRID CONTACT] blocks_tested={} taps_tested={} exhaustive_taps={} taps_mean={:.1}",
+    let contact_diagnostics = format!("[CAM ZGRID CONTACT] blocks_tested={} taps_tested={} exhaustive_taps={} taps_mean={:.1}",
         grid_stats.blocks_tested,grid_stats.taps_tested,grid_stats.exhaustive_taps,
         grid_stats.taps_tested as f64/plan.total() as f64);
+    eprintln!("{contact_diagnostics}");
+    let diagnostics = format!("{}\n{engine_diagnostics}\n{contact_diagnostics}", source.preparation_diagnostics());
     drop(bank);
     drop(source);
-    let (outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;
+    let (mut outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;
     if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
-    let queries = plan.total();
-    eprintln!("[CAM PERF] triangles={} passes={} samples_per_pass={} queries={} hits={}\n[CAM PERF] prepare_s={:.6} contacts_s={:.6} trajectory_s={:.6} planning_s={:.6} validation_s={:.6} total_s={:.6} queries_per_s={:.1}",
-        expected_triangles, plan.lines, plan.samples, queries, contacts, prepare_secs, contacts_secs,
-        trajectory_secs, planning_secs, validation_secs, total_start.elapsed().as_secs_f64(),
-        queries as f64 / contacts_secs.max(f64::MIN_POSITIVE));
+    let calculation_report = CamCalculationReport::new(plan, expected_triangles, cutter, workers, contacts,
+        CamTimings { prepare: prepare_secs, contacts: contacts_secs, trajectory: trajectory_secs,
+            planning: planning_secs, validation: validation_secs, total: total_start.elapsed().as_secs_f64() }, diagnostics)?;
+    eprintln!("{}", calculation_report.perf_text());
+    outcome.calculation_report = Some(calculation_report);
     Ok(outcome)
 }
 
@@ -849,6 +941,9 @@ pub struct TestParallelPanel {
     results: HashMap<usize, Outcome>,
     result_provenances: HashMap<usize, CamProvenance>,
     message: String,
+    last_reports: Vec<NamedCamReport>,
+    report_open: bool,
+    report_copied: bool,
 }
 
 impl TestParallelPanel {
@@ -988,8 +1083,7 @@ impl TestParallelPanel {
         let plan =
             SamplingPlan::new(model.bounds, effective)?.with_geometry(self.geometry_step_mm)?.with_stock(project.stock.as_ref())?
                 .with_memory_budget(self.memory.budget_bytes()?, model.triangles)?;
-        eprintln!("[CAM MEMORY] estimated_bytes={} engine_estimated_bytes={} path_estimated_bytes={} budget_bytes={}",
-            plan.estimated_bytes(model.triangles)?, plan.engine_estimated_bytes(model.triangles)?, plan.path_bytes(), plan.memory_budget);
+        eprintln!("{}", plan.memory_log(model.triangles)?);
         let job = Job::start(
             path.to_path_buf(),
             model.size_bytes,
@@ -1046,6 +1140,9 @@ impl TestParallelPanel {
         self.cancelling = false;
         self.results.clear();
         self.result_provenances.clear();
+        self.last_reports.clear();
+        self.report_open = false;
+        self.report_copied = false;
         self.editing = None;
         self.editor_draft = None;
         self.editor_tab = OperationEditorTab::General;
@@ -1107,7 +1204,7 @@ impl TestParallelPanel {
                 return;
             }
             match result {
-                Ok(outcome) => {
+                Ok(mut outcome) => {
                     if !job.provenance.source_samples_current() {
                         self.results.remove(&index);
                         self.result_provenances.remove(&index);
@@ -1136,6 +1233,15 @@ impl TestParallelPanel {
                         validation_label(&outcome.validation),
                         first_issue,
                     );
+                    if let Some(report) = outcome.calculation_report.take() {
+                        if !self.report_open { self.last_reports.clear(); }
+                        let operation = project.operations.items.get(index)
+                            .map_or_else(|| format!("Operación {}", index+1), |op| op.name.clone());
+                        self.last_reports.push(NamedCamReport { operation,
+                            validation: format!("{}{}", validation_label(&outcome.validation), first_issue), report });
+                        self.report_open = true;
+                        self.report_copied = false;
+                    }
                     self.results.insert(index, outcome);
                     self.result_provenances
                         .insert(index, job.provenance.clone());
@@ -1155,6 +1261,83 @@ impl TestParallelPanel {
         } else if self.active_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
+    }
+
+    pub fn has_calculation_report(&self) -> bool {
+        !self.last_reports.is_empty() && self.active_job.is_none()
+    }
+
+    pub fn open_calculation_report(&mut self) {
+        if self.has_calculation_report() {
+            self.report_open = true;
+            self.report_copied = false;
+        }
+    }
+
+    pub fn show_calculation_report(&mut self, ctx: &egui::Context) {
+        if !self.report_open || !self.has_calculation_report() { return; }
+        let mut copied = self.report_copied;
+        let modal = egui::Modal::new(egui::Id::new("lagucam_cam_calculation_report")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            let mut close = false;
+            ui.horizontal(|ui| {
+                ui.heading("Resumen de cálculo CAM");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = crate::icons::button(ui, crate::icons::CLOSE, true, "Cerrar").clicked();
+                });
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                for (i, entry) in self.last_reports.iter().enumerate() {
+                    ui.push_id(i, |ui| {
+                        let r = &entry.report;
+                        let t = &r.timings;
+                        ui.strong(entry.operation.as_str());
+                        ui.heading(format!("{:.2} s", t.total));
+                        let resolution = r.geometry_step_mm.map_or_else(|| "Continua (STL)".to_owned(), |v| format!("{v} mm"));
+                        egui::Grid::new("cam_report_summary").num_columns(2).striped(true).show(ui, |ui| {
+                            for (label, value) in [
+                                ("Motor", r.engine().to_owned()),
+                                ("Trabajadores", r.workers.to_string()),
+                                ("Resolución geométrica", resolution),
+                                ("Herramienta", r.tool_label()),
+                                ("Sobrematerial", format!("{} mm", r.params.allowance_mm)),
+                                ("Paso transversal / longitudinal", format!("{} / {} mm", r.params.stepover, r.params.longitudinal)),
+                                ("Pasadas", r.passes.to_string()),
+                                ("Contactos / consultas", format!("{} / {}", r.hits, r.queries)),
+                                ("Preparación", format!("{:.2} s", t.prepare)),
+                                ("Contactos", format!("{:.2} s", t.contacts)),
+                                ("Trayectoria", format!("{:.2} s", t.trajectory)),
+                                ("Planificación", format!("{:.2} s", t.planning)),
+                                ("Validación", format!("{:.2} s", t.validation)),
+                                ("Consultas/s", format!("{:.0}", r.queries_per_sec())),
+                            ] {
+                                ui.label(label); ui.label(value); ui.end_row();
+                            }
+                        });
+                        ui.label(entry.validation.as_str());
+                        ui.collapsing("Detalles técnicos", |ui| {
+                            ui.monospace(entry.full_text());
+                        });
+                    });
+                    if i+1 < self.last_reports.len() { ui.separator(); }
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Copiar al portapapeles").clicked() {
+                    ctx.copy_text(self.last_reports.iter().map(NamedCamReport::full_text).collect::<Vec<_>>().join("\n\n"));
+                    copied = true;
+                }
+                if copied { ui.small("Copiado"); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close |= ui.button("Cerrar").clicked();
+                });
+            });
+            close
+        });
+        self.report_copied = copied;
+        if modal.inner || modal.should_close() { self.report_open = false; }
     }
 
     pub fn show_editor(
@@ -2304,6 +2487,7 @@ mod library_sync_tests {
         panel.results.insert(
             index,
             Outcome {
+                calculation_report: None,
                 toolpath: Toolpath::default(),
                 linked: PlannedToolpath::default(),
                 validation: ValidationReport::default(),
@@ -2527,6 +2711,15 @@ mod raster_pipeline_tests {
                 cutter, None, &cancel, &progress, 1).unwrap();
             assert_eq!(result.contacts, plan.total());
             assert_eq!(progress.load(Ordering::Relaxed), plan.total());
+            let report = result.calculation_report.as_ref().unwrap();
+            assert_eq!(report.engine(), "Z-grid");
+            assert_eq!(report.workers, 1);
+            assert_eq!(report.queries, plan.total());
+            assert_eq!(report.hits, result.contacts);
+            let text = report.full_text();
+            for key in ["[CAM PARAMETERS]", "[CAM MEMORY]", "[ZGRID PERF]", "[ZGRID INDEX]", "[CAM ZGRID CONTACT]", "[CAM PERF]"] {
+                assert!(text.contains(key), "Falta {key} en el informe CAM");
+            }
             assert!(result.toolpath.segments.iter().flat_map(|s| s.points.iter()).all(|p| p[2] == 5.0));
             assert!(result.validation.is_structurally_valid());
             let cutters = [cutter,
@@ -2636,6 +2829,17 @@ mod raster_pipeline_tests {
                 assert_eq!(a.contacts, b.contacts);
                 assert_eq!(p1.load(Ordering::Relaxed), plan.total());
                 assert_eq!(p2.load(Ordering::Relaxed), plan.total());
+                for (outcome, workers) in [(&a, 1usize), (&b, 2usize)] {
+                    let report = outcome.calculation_report.as_ref().unwrap();
+                    assert_eq!(report.engine(), "BVH");
+                    assert_eq!(report.workers, workers);
+                    assert_eq!(report.queries, plan.total());
+                    assert_eq!(report.hits, outcome.contacts);
+                    let text = report.full_text();
+                    for key in ["[CAM PARAMETERS]", "[CAM MEMORY]", "[CAM BVH]", "[CAM CONTACT]", "[CAM PERF]"] {
+                        assert!(text.contains(key), "Falta {key} en el informe CAM");
+                    }
+                }
                 for (x,y) in a.toolpath.segments.iter().zip(&b.toolpath.segments) {
                     for (p,q) in x.points.iter().zip(&y.points) {
                         assert_eq!(p.map(f64::to_bits), q.map(f64::to_bits));
@@ -2797,6 +3001,7 @@ mod validation_integration_tests {
         let linked = PlannedToolpath::from_toolpath(&toolpath, 4.0, 2.0, 10.0).unwrap();
         let validation = validate_planned_toolpath(&linked);
         Outcome {
+            calculation_report: None,
             toolpath,
             linked,
             validation,

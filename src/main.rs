@@ -955,6 +955,12 @@ impl App {
                 }
             });
             ui.menu_button("Vista", |ui| {
+                if ui.add_enabled(self.test_parallel.has_calculation_report() && self.batch_calculation.is_none(),
+                    egui::Button::new("Último resumen CAM…")).clicked() {
+                    self.test_parallel.open_calculation_report();
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Centrar vista").clicked() {
                     self.center_view();
                     ui.ctx().request_repaint();
@@ -1902,6 +1908,10 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
         self.show_processing(ui.ctx());
+        if !self.busy() && self.batch_calculation.is_none() && self.pending_cam_command.is_none()
+            && !self.ask_unsaved {
+            self.test_parallel.show_calculation_report(ui.ctx());
+        }
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {

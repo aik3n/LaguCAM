@@ -403,9 +403,10 @@ pub fn accept_bound(upper:Option<f64>,lower:Option<f64>,tol:f64)->bool{
 /// Owns the geometry and keeps the original STL handle alive. On Windows the
 /// handle denies sharing for writes/deletion. Elsewhere only metadata checks
 /// are performed; this is not an immutable snapshot on those platforms.
-pub struct GridSource {grid:Grid,hi:[f64;2],triangles:usize,file:File,len:u64,modified:SystemTime}
+pub struct GridSource {grid:Grid,hi:[f64;2],triangles:usize,file:File,len:u64,modified:SystemTime,preparation_diagnostics:String}
 impl GridSource {
     pub fn grid(&self)->&Grid{&self.grid}
+    pub fn preparation_diagnostics(&self)->&str{&self.preparation_diagnostics}
     pub fn upper_xy(&self)->[f64;2]{self.hi}
     pub fn triangles(&self)->usize{self.triangles}
     pub fn source_len(&self)->u64{self.len}
@@ -428,20 +429,24 @@ impl GridSource {
     let scan=start.elapsed().as_secs_f64();
     if Grid::required_indexed_bytes(lo,hi,step)?>budget {return Err("Presupuesto Z-grid con jerarquia excedido".into());}
     let mut grid=Grid::new(lo,hi,step,budget)?;
-    eprintln!("[ZGRID] triangles={count} step={step} bounds={lo:?}..{hi:?} nx={} ny={} bytes={} scan_s={scan:.6}",grid.nx,grid.ny,grid.z.capacity()*4);
+    let scan_diagnostics = format!("[ZGRID] triangles={count} step={step} bounds={lo:?}..{hi:?} nx={} ny={} bytes={} scan_s={scan:.6}",grid.nx,grid.ny,grid.z.capacity()*4);
+    eprintln!("{scan_diagnostics}");
     r.seek(SeekFrom::Start(84)).map_err(|e|e.to_string())?;let t=Instant::now();let mut visits=0u64;
     for i in 0..count{if i%4096==0{check_cancel(Some(cancel))?;}r.read_exact(&mut rec).map_err(|e|e.to_string())?;visits=visits.checked_add(grid.raster_impl(transformed_triangle(&rec,affine)?,Some(cancel))?).ok_or("Contador fuera de rango")?;if (i+1)%5_000_000==0{eprintln!("[ZGRID] processed={}",i+1);}}
     let raster=t.elapsed().as_secs_f64();let after=r.get_ref().metadata().map_err(|e|e.to_string())?;if after.len()!=meta.len()||after.modified().map_err(|e|e.to_string())?!=modified{return Err("STL cambiado".into());}
     let mut filled=0;let mut zmin=f32::INFINITY;let mut zmax=f32::NEG_INFINITY;for (i,&z) in grid.z.iter().enumerate(){if i%65536==0{check_cancel(Some(cancel))?;}if z.is_finite(){filled+=1;zmin=zmin.min(z);zmax=zmax.max(z);}}
-    eprintln!("[ZGRID PERF] filled={filled} empty={} cell_visits={visits} zmin={zmin} zmax={zmax} raster_s={raster:.6} total_s={:.6}",grid.z.len()-filled,start.elapsed().as_secs_f64());
+    let raster_diagnostics = format!("[ZGRID PERF] filled={filled} empty={} cell_visits={visits} zmin={zmin} zmax={zmax} raster_s={raster:.6} total_s={:.6}",grid.z.len()-filled,start.elapsed().as_secs_f64());
+    eprintln!("{raster_diagnostics}");
 
     let hierarchy_start=Instant::now();
     grid.build_hierarchy(budget,Some(cancel))?;
-    eprintln!("[ZGRID INDEX] levels={} hierarchy_bytes={} build_s={:.6}",grid.levels.len(),grid.hierarchy_bytes(),hierarchy_start.elapsed().as_secs_f64());
+    let index_diagnostics = format!("[ZGRID INDEX] levels={} hierarchy_bytes={} build_s={:.6}",grid.levels.len(),grid.hierarchy_bytes(),hierarchy_start.elapsed().as_secs_f64());
+    eprintln!("{index_diagnostics}");
     check_cancel(Some(cancel))?;
     let after=r.get_ref().metadata().map_err(|e|e.to_string())?;
     if after.len()!=meta.len()||after.modified().map_err(|e|e.to_string())?!=modified{return Err("STL cambiado".into());}
-    Ok(Self{grid,hi,triangles:count,file:r.into_inner(),len:meta.len(),modified})
+    let preparation_diagnostics = format!("{scan_diagnostics}\n{raster_diagnostics}\n{index_diagnostics}");
+    Ok(Self{grid,hi,triangles:count,file:r.into_inner(),len:meta.len(),modified,preparation_diagnostics})
     }
 }
 #[cfg(test)]

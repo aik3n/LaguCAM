@@ -44,6 +44,7 @@ La aplicación usa **Rust 2024**, `egui/eframe`, `glow/OpenGL` y configuración 
 - **Persistencia:** proyecto `.lagucam` con referencia externa al STL; no copiar gigabytes de malla en el proyecto ni crear backups automáticos de proyectos.
 - **Bibliotecas:** fresa global con UUID y SHA-256 de geometría; configuración portable y separada de máquina y postprocesador. En desarrollo, config/ en la raíz del proyecto, fuera de target y excluida de Git; en distribución, junto al ejecutable.
 - **Ayuda contextual:** un icono Lucide con tooltip abre una modal independiente, sin expandir el editor.
+- **Resumen CAM:** una modal muestra las estadísticas del cálculo aceptado (motor, trabajadores, parámetros, contactos y tiempos), con detalles técnicos desplegables y copia completa al portapapeles. Para un lote muestra los informes nuevos al terminar, sin interrumpir las operaciones. El último resumen se puede abrir desde Vista; es transitorio y no se guarda en el proyecto. Se conserva el diagnóstico de consola.
 - **Seguridad:** una trayectoria o un G-code que pasa pruebas estructurales **no demuestra** ausencia de colisiones ni autoriza mecanizado real.
 
 Los límites exactos entre estrategia, planificador, post, intérprete, simulador, verificador, UI y operador están en [`RESPONSABILIDADES_CAM_NC.md`](RESPONSABILIDADES_CAM_NC.md).
