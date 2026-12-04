@@ -28,6 +28,23 @@ struct FinalDiagnostics {
     budget_time: std::time::Duration,
 }
 
+impl FinalDiagnostics {
+    fn merge(&mut self,other:Self) {
+        self.candidates+=other.candidates;
+        self.effective_radius_calls+=other.effective_radius_calls;
+        self.effective_radius_candidates_pruned+=other.effective_radius_candidates_pruned;
+        self.optimizer_calls+=other.optimizer_calls;
+        self.optimizer_pruned+=other.optimizer_pruned;
+        self.spatial_groups+=other.spatial_groups;
+        self.spatial_groups_pruned+=other.spatial_groups_pruned;
+        self.spatial_candidates_pruned+=other.spatial_candidates_pruned;
+        self.optimizer_samples+=other.optimizer_samples;
+        self.optimizer_sample_time+=other.optimizer_sample_time;
+        self.updates+=other.updates;
+        self.budget_time+=other.budget_time;
+    }
+}
+
 const TILE: usize = 128;
 // Independent of the tile size. A group never crosses a tile boundary.
 const ROW_GROUP: usize = 32;
@@ -240,6 +257,16 @@ impl SparseMaterial {
         &mut self, segments: &[CutSegment], cancel: &AtomicBool,
         progress: &AtomicUsize, hierarchical: bool,
     ) -> Result<(), String> {
+        // Experimental opt-in; the existing single-thread path is the default.
+        let workers = std::env::var("LAGUCAM_HEIGHTFIELD_THREADS").ok()
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1,8);
+        self.calculate_final_tiled_workers(segments,cancel,progress,hierarchical,workers)
+    }
+
+    fn calculate_final_tiled_workers(
+        &mut self, segments: &[CutSegment], cancel: &AtomicBool,
+        progress: &AtomicUsize, hierarchical: bool, requested_workers: usize,
+    ) -> Result<(), String> {
         if self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty()
             || segments.len() > MAX_SIM_MOVES {
             return Err("Estado inicial o longitud NC invalida".into());
@@ -310,35 +337,89 @@ impl SparseMaterial {
         keys.sort_unstable();
         let mut candidate = Self::new(self.config)?;
         let mut diag = enabled.then(FinalDiagnostics::default);
-        let mut done = 0usize;
+        let done = AtomicUsize::new(0);
         let mut tree_stats = HfTreeStats {
             effective_radius: !std::env::var_os("LAGUCAM_HEIGHTFIELD_NO_EFFECTIVE_RADIUS").is_some_and(|v| v == "1"),
             ..HfTreeStats::default()
         };
-        for key in keys {
-            // A tile can allocate at most TILE_BYTES. Do not start it if the
-            // height budget would be exceeded (conservative for empty tiles).
-            if candidate.tiles.len().saturating_add(1).saturating_mul(TILE_BYTES)>self.budget_bytes() {
-                return Err("Presupuesto de alturas insuficiente para calculo por tiles".into());
+        // Every indexed tile may allocate one height block. If the worst case
+        // exceeds the height budget, retain the original sparse serial path.
+        // This budget does not include index/BVH scratch or allocator metadata.
+        let budget_fallback = keys.len().saturating_mul(TILE_BYTES)>self.budget_bytes();
+        let workers = if budget_fallback { 1 } else {
+            requested_workers.clamp(1,8).min(keys.len().max(1))
+        };
+        let sweep_start=std::time::Instant::now();
+        if workers == 1 {
+            for key in keys {
+                if candidate.tiles.len().saturating_add(1).saturating_mul(TILE_BYTES)>self.budget_bytes() {
+                    return Err("Presupuesto de alturas insuficiente para calculo por tiles".into());
+                }
+                candidate.hf_calculate_tile(key,&index[&key],segments,cancel,&mut diag,
+                    hierarchical,prune,spatial,&mut tree_stats,&done,refs,progress)?;
             }
-            let rect=(key.0*TILE,key.0*TILE+TILE-1,key.1*TILE,key.1*TILE+TILE-1);
-            if hierarchical && prune && index[&key].len()<=HF_MAX_LOCAL_REFS {
-                candidate.hf_tree_tile(key,&index[&key],segments,cancel,&mut diag,spatial,&mut tree_stats)?;
-                done += index[&key].len();
-                let scaled=((done as u128 * segments.len() as u128)/refs.max(1) as u128) as usize;
-                progress.store(scaled.min(segments.len().saturating_sub(1)),Ordering::Relaxed);
-                continue;
-            }
-            if hierarchical { tree_stats.fallback_tiles+=1; }
-            for &id in &index[&key] {
-                if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
-                candidate.apply_profiled_region(&segments[id as usize],0.0,1.0,diag.as_mut(),prune,spatial,Some(rect),None)?;
-                done += 1;
-                // UI expects progress in units of NC moves, not index refs.
-                let scaled = ((done as u128 * segments.len() as u128)/refs.max(1) as u128) as usize;
-                progress.store(scaled.min(segments.len().saturating_sub(1)),Ordering::Relaxed);
-            }
+        } else {
+            // Schedule heavier tiles first, then dynamically claim remaining
+            // jobs. A tile belongs to exactly one worker for the entire sweep.
+            keys.sort_unstable_by(|a,b| index[b].len().cmp(&index[a].len()).then(a.cmp(b)));
+            let next=AtomicUsize::new(0);
+            let abort=AtomicBool::new(false);
+            let config=self.config;
+            let effective_radius=tree_stats.effective_radius;
+            std::thread::scope(|scope| -> Result<(),String> {
+                let mut handles=Vec::with_capacity(workers);
+                let mut error=None;
+                for _ in 0..workers {
+                    let (keys,index,next,abort,done)=(&keys,&index,&next,&abort,&done);
+                    let spawn=std::thread::Builder::new().spawn_scoped(scope,move || {
+                        let result=(|| -> Result<_,String> {
+                            let mut local=Self::new(config)?;
+                            let mut local_diag=enabled.then(FinalDiagnostics::default);
+                            let mut stats=HfTreeStats {effective_radius,..HfTreeStats::default()};
+                            loop {
+                                if abort.load(Ordering::Relaxed) { break; }
+                                if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
+                                let i=next.fetch_add(1,Ordering::Relaxed);
+                                let Some(&key)=keys.get(i) else {break;};
+                                local.hf_calculate_tile(key,&index[&key],segments,cancel,&mut local_diag,
+                                    hierarchical,prune,spatial,&mut stats,done,refs,progress)?;
+                            }
+                            Ok((local,local_diag,stats))
+                        })();
+                        if result.is_err() {abort.store(true,Ordering::Relaxed);}
+                        result
+                    });
+                    match spawn {
+                        Ok(handle)=>handles.push(handle),
+                        Err(e)=>{abort.store(true,Ordering::Relaxed);error=Some(format!("No se pudo iniciar trabajador Heightfield: {e}"));break;}
+                    }
+                }
+                // Join every worker even after an error. Move Arc blocks; do not
+                // clone heights. All merged state remains private until success.
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok((local,local_diag,stats)))=>{
+                            if error.is_none() {
+                                candidate.tiles.extend(local.tiles);
+                                candidate.dirty_tiles.extend(local.dirty_tiles);
+                                if let (Some(a),Some(b))=(diag.as_mut(),local_diag) {a.merge(b);}
+                                tree_stats.nodes+=stats.nodes;
+                                tree_stats.pruned_nodes+=stats.pruned_nodes;
+                                tree_stats.pruned_refs+=stats.pruned_refs;
+                                tree_stats.leaf_calls+=stats.leaf_calls;
+                                tree_stats.fallback_tiles+=stats.fallback_tiles;
+                            }
+                        }
+                        Ok(Err(e))=>{abort.store(true,Ordering::Relaxed);if error.is_none(){error=Some(e);}}
+                        Err(_)=>{abort.store(true,Ordering::Relaxed);if error.is_none(){error=Some("Fallo de trabajador Heightfield".into());}}
+                    }
+                }
+                if let Some(e)=error {return Err(e);}
+                Ok(())
+            })?;
         }
+        if done.load(Ordering::Relaxed)!=refs {return Err("Calculo final incompleto".into());}
+        if enabled {eprintln!("[HF THREADS] requested={} workers={} tiles={} budget_fallback={} sweep_s={:.6}",requested_workers,workers,index.len(),budget_fallback,sweep_start.elapsed().as_secs_f64());}
         if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
         candidate.trim_snapshots()?;
         candidate.cursor = segments.len() as f64;
@@ -357,7 +438,38 @@ impl SparseMaterial {
         Ok(())
     }
 
-    // Build one local BVH at a time; no duplication of CutSegment payloads.
+    // Shared tile kernel for serial and parallel final calculations.
+    #[allow(clippy::too_many_arguments)]
+    fn hf_calculate_tile(&mut self,key:Key,ids:&[u32],segments:&[CutSegment],cancel:&AtomicBool,
+        diag:&mut Option<FinalDiagnostics>,hierarchical:bool,prune:bool,spatial:bool,
+        stats:&mut HfTreeStats,done:&AtomicUsize,refs:usize,progress:&AtomicUsize)->Result<(),String> {
+        if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+        let advance=|n:usize| {
+            let completed=done.fetch_add(n,Ordering::Relaxed)+n;
+            let scaled=((completed as u128 * segments.len() as u128)/refs.max(1) as u128) as usize;
+            // Another worker may publish a later value before this one.
+            progress.fetch_max(scaled.min(segments.len().saturating_sub(1)),Ordering::Relaxed);
+        };
+        let rect=(key.0*TILE,key.0*TILE+TILE-1,key.1*TILE,key.1*TILE+TILE-1);
+        if hierarchical && prune && ids.len()<=HF_MAX_LOCAL_REFS {
+            self.hf_tree_tile(key,ids,segments,cancel,diag,spatial,stats)?;
+            advance(ids.len());
+        } else {
+            if hierarchical {stats.fallback_tiles+=1;}
+            // Preserve responsive progress without atomics for every reference.
+            let mut pending=0;
+            for &id in ids {
+                if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+                self.apply_profiled_region(&segments[id as usize],0.0,1.0,diag.as_mut(),prune,spatial,Some(rect),None)?;
+                pending+=1;
+                if pending==256 {advance(pending);pending=0;}
+            }
+            if pending!=0 {advance(pending);}
+        }
+        Ok(())
+    }
+
+    // Build one local BVH at a time per worker; no duplication of CutSegment payloads.
     fn hf_tree_tile(&mut self, key: Key, ids: &[u32], segments: &[CutSegment], cancel: &AtomicBool,
         diag: &mut Option<FinalDiagnostics>, spatial: bool, stats: &mut HfTreeStats) -> Result<(),String> {
         let mut entries=Vec::new();
@@ -1205,6 +1317,61 @@ mod tests {
         field.calculate_final_tiled_impl(&moves,&cancel,&progress,true).unwrap();
         assert_eq!(reference.height_fingerprint(),field.height_fingerprint());
         for y in 0..field.cells()[1] {for x in 0..field.cells()[0] {assert_eq!(reference.height_at(x,y),field.height_at(x,y),"{x},{y}");}}
+    }
+
+    #[test]
+    fn parallel_tiles_match_serial_all_profiles() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let shapes=[CutterShape::Flat,CutterShape::Ball,
+            CutterShape::Profile(CutterGeometry::BullNose{diameter_model:2.0,corner_radius_model:0.3}),
+            CutterShape::Profile(CutterGeometry::VBit{diameter_model:2.0,included_angle_deg:60.0}),
+            CutterShape::Profile(CutterGeometry::ConicalFlat{diameter_model:2.0,tip_diameter_model:0.2,included_angle_deg:60.0}),
+            CutterShape::Profile(CutterGeometry::ConicalBall{diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0})];
+        let cancel=AtomicBool::new(false);
+        let progress=AtomicUsize::new(0);
+        for shape in shapes {
+            let mut cfg=config(shape,0.1);
+            cfg.cutter.cutting_length_mm=30.0;
+            cfg.stock.min_mm=[-4.0,3.0,-2.0];
+            cfg.stock.size_mm=[40.0,30.0,8.0];
+            let paths=[([0.,0.,9.],[0.,0.,3.]),([0.,0.,3.],[40.,30.,2.]),
+                ([40.,30.,2.],[0.,30.,4.]),([0.,12.8,2.],[40.,12.8,2.]),
+                ([12.8,12.8,7.],[12.8,12.8,1.]),([40.,0.,7.],[0.,30.,6.])];
+            let moves:Vec<_>=paths.into_iter().enumerate().map(|(i,(a,b))| CutSegment{
+                from_model_mm:std::array::from_fn(|j|a[j]+cfg.stock.min_mm[j]),
+                to_model_mm:std::array::from_fn(|j|b[j]+cfg.stock.min_mm[j]),
+                spindle_on:true,rapid:false,nc_line:i+1}).collect();
+            for hierarchical in [false,true] {
+                let mut serial=SparseMaterial::new(cfg).unwrap();
+                serial.calculate_final_tiled_workers(&moves,&cancel,&progress,hierarchical,1).unwrap();
+                for workers in [2,4,8] {
+                    let mut parallel=SparseMaterial::new(cfg).unwrap();
+                    parallel.calculate_final_tiled_workers(&moves,&cancel,&progress,hierarchical,workers).unwrap();
+                    assert_eq!(serial.height_fingerprint(),parallel.height_fingerprint(),"{shape:?} {workers} {hierarchical}");
+                    for y in 0..serial.cells()[1] {for x in 0..serial.cells()[0] {
+                        assert_eq!(serial.height_at(x,y),parallel.height_at(x,y));
+                    }}
+                    assert_eq!(serial.stats().tiles,parallel.stats().tiles);
+                    assert_eq!(serial.dirty_tiles,parallel.dirty_tiles);
+                    assert_eq!(progress.load(Ordering::Relaxed),moves.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_tiles_cancelled_or_invalid_do_not_publish() {
+        let mut field=SparseMaterial::new(config(CutterShape::Flat,0.1)).unwrap();
+        let cancel=AtomicBool::new(true);
+        let progress=AtomicUsize::new(0);
+        assert!(field.calculate_final_tiled_workers(&movements(),&cancel,&progress,true,4).is_err());
+        cancel.store(false,Ordering::Relaxed);
+        let mut moves=movements();
+        moves[3].to_model_mm[0]=f64::NAN;
+        assert!(field.calculate_final_tiled_workers(&moves,&cancel,&progress,true,4).is_err());
+        assert_eq!(field.stats().tiles,0);
+        assert_eq!(field.stats().cursor,0.0);
+        assert!(field.dirty_tiles.is_empty());
     }
 
     #[test]
