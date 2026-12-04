@@ -83,6 +83,8 @@ Decisión vigente de arquitectura:
 - BVH descarta nodos y primitivas mediante cotas superiores de contacto dependientes del perfil y de la distancia XY mínima. Comparar contra contacto exhaustivo dentro de la tolerancia antes de acreditar rendimiento.
 - Z-grid utiliza una jerarquía de máximos de celdas (bloques base de 4×4 y niveles de 2×2 hijos). Cada cota resta del máximo de la región el mínimo del kernel de fase almacenado; el índice de filas verifica la monotonía de las muestras antes de usarla para descartar. Las hojas conservan la reducción exacta de las celdas originales. Los kernels pequeños o sin monotonía comprobada utilizan el mismo cálculo mediante recorrido lineal. La memoria de la jerarquía y las filas forma parte del presupuesto CAM. Validar equivalencia con el recorrido exhaustivo, medir el rendimiento y reutilizar las estructuras con invalidación correcta. No reducir artificialmente el diámetro de corte.
 
+- Ambos motores reparten consultas por franjas de pasadas, con 1 a 8 trabajadores y ensamblado en orden original. Z-grid comparte la rejilla, su jerarquía y las fases de herramienta en solo lectura; la preparación de la rejilla sigue siendo monohilo. El diagnóstico `LAGUCAM_CAM_THREADS` permite fijar el número de trabajadores de ambos motores.
+
 Los objetivos de desarrollo no son capacidades acreditadas. Preservar determinismo, cancelación, portabilidad y separación de responsabilidades CAM/NC; comparar resultados antes y después de cada optimización.
 
 Validaciones pendientes del simulador:

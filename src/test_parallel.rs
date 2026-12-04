@@ -146,12 +146,20 @@ impl SamplingPlan {
         self.total() * CAM_ESTIMATED_BYTES_PER_QUERY
     }
 
+    fn zgrid_workspace_bytes(&self) -> Result<usize,String> {
+        let row_bytes = self.samples.checked_mul(std::mem::size_of::<Option<[f64; 3]>>())
+            .ok_or("Memoria de pasada fuera de rango")?;
+        // Source buffers, up to eight 2 MiB worker stacks, and bounded row payload.
+        (18*MIB).checked_add((16*MIB).max(row_bytes))
+            .ok_or_else(|| "Memoria de trabajadores Z-grid fuera de rango".into())
+    }
+
     fn engine_estimated_bytes(&self, triangles:u32) -> Result<usize,String> {
         if let Some(step) = self.geometry_step_mm {
             let b=self.model_bounds;
             let grid=Grid::required_indexed_bytes([b.min[0],b.min[1]],[b.max[0],b.max[1]],step)?;
             let phases=PhaseBank::estimated_bytes(self.params.diameter+2.0*self.params.allowance_mm,step)?;
-            grid.checked_add(phases).and_then(|n|n.checked_add(2*MIB)).ok_or_else(||"Estimacion Z-grid fuera de rango".into())
+            grid.checked_add(phases).and_then(|n|n.checked_add(self.zgrid_workspace_bytes().ok()?)).ok_or_else(||"Estimacion Z-grid fuera de rango".into())
         } else {
             let index=BuildControl::estimated_index_bytes(triangles as usize).map_err(|e|format!("Estimacion BVH: {e:?}"))?;
             // Payload de cache y margen para tablas/temporales del motor.
@@ -392,7 +400,7 @@ fn compute_with_workers(
     }
     if let Some(step) = plan.geometry_step_mm {
         return compute_zgrid(path, expected_size, expected_triangles, plan, cutter, affine,
-            cancelled, progress, step, total_start);
+            cancelled, progress, step, total_start, requested);
     }
     let engine_budget = plan.engine_budget()?;
     let limits = ContactEngineLimits {
@@ -637,6 +645,7 @@ fn compute_zgrid(
     progress: &AtomicUsize,
     step: f64,
     total_start: std::time::Instant,
+    requested: usize,
 ) -> Result<Outcome, String> {
     plan.params.validate()?;
     crate::options::validate_geometry_step(Some(step))?;
@@ -648,18 +657,23 @@ fn compute_zgrid(
     let engine_budget = plan.engine_budget()?;
     let b=plan.model_bounds;
     let grid_estimate=Grid::required_indexed_bytes([b.min[0],b.min[1]],[b.max[0],b.max[1]],step)?;
-    let bank_budget=engine_budget.checked_sub(grid_estimate).and_then(|b|b.checked_sub(2*MIB))
+    let workspace = plan.zgrid_workspace_bytes()?;
+    let bank_budget=engine_budget.checked_sub(grid_estimate).and_then(|b|b.checked_sub(workspace))
         .ok_or("Presupuesto Z-grid insuficiente para la rejilla")?;
     let bank = PhaseBank::with_allowance(cutter, step, bank_budget, plan.params.allowance_mm)?;
     // Un mismo presupuesto para matrices, rejilla y buffers de origen.
-    let grid_budget = engine_budget.checked_sub(bank.bytes()).and_then(|b| b.checked_sub(2*MIB))
+    let grid_budget = engine_budget.checked_sub(bank.bytes()).and_then(|b| b.checked_sub(workspace))
         .ok_or("Presupuesto Z-grid excedido")?;
     let source = GridSource::open(path, step, grid_budget, affine, cancelled)?;
     if source.source_len() != expected_size || source.triangles() != expected_triangles as usize {
         return Err("El STL no coincide con el modelo abierto".into());
     }
     let grid = source.grid();
-    eprintln!("[CAM ZGRID] step_mm={step} workers=1 grid_bytes={} hierarchy_bytes={} phase_bytes={} dimensions={:?}", grid.bytes(), grid.hierarchy_bytes(), bank.bytes(), grid.dimensions());
+    let row_bytes = plan.samples.saturating_mul(std::mem::size_of::<Option<[f64; 3]>>());
+    let buffered_rows = (16*MIB / row_bytes.max(1)).max(1);
+    let workers = requested.clamp(1,8).min(plan.lines).min(buffered_rows).max(1);
+    let group_rows = (buffered_rows / workers).clamp(1,16);
+    eprintln!("[CAM ZGRID] step_mm={step} workers={workers} rows_per_worker={group_rows} grid_bytes={} hierarchy_bytes={} phase_bytes={} workspace_bytes={workspace} dimensions={:?}", grid.bytes(), grid.hierarchy_bytes(), bank.bytes(), grid.dimensions());
     let prepare_secs = prepare_start.elapsed().as_secs_f64();
     let contacts_start = std::time::Instant::now();
     let mut builder = ContactRasterBuilder::new(plan.lines, plan.samples, plan.total(), plan.params.pass_pattern)
@@ -667,23 +681,69 @@ fn compute_zgrid(
     let mut assembly_time = Duration::ZERO;
     let mut contacts = 0usize;
     let mut grid_stats=GridContactStats::default();
-    for line in 0..plan.lines {
+    type ContactRow = (Vec<Option<[f64; 3]>>, GridContactStats, usize);
+    // Only immutable references to the grid and bank are shared by workers.
+    let calculate = |line: usize| -> Result<ContactRow, String> {
         let mut row = Vec::new();
+        let mut row_stats = GridContactStats::default();
+        let mut hits = 0usize;
         row.try_reserve_exact(plan.samples).map_err(|_| "Memoria insuficiente para una pasada CAM".to_string())?;
         for sample in 0..plan.samples {
             if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
             let [x, y] = plan.xy(line, sample);
             let (height,stats)=grid.query_with_stats(&bank,x,y)?;
-            grid_stats.accumulate(stats);
+            row_stats.accumulate(stats);
             let hit=height.map(|z| [x,y,z]);
-            contacts += usize::from(hit.is_some());
+            hits += usize::from(hit.is_some());
             row.push(hit);
             if (sample + 1) % 256 == 0 { progress.fetch_add(256, Ordering::Relaxed); }
         }
         progress.fetch_add(plan.samples % 256, Ordering::Relaxed);
+        Ok((row,row_stats,hits))
+    };
+    let mut append = |(row, stats, hits): ContactRow| -> Result<(), String> {
+        grid_stats.accumulate(stats);
+        contacts += hits;
         let t = std::time::Instant::now();
         builder.push_row(row).map_err(|e| format!("Error construyendo trayectoria CAM: {e}"))?;
         assembly_time += t.elapsed();
+        Ok(())
+    };
+    if workers == 1 {
+        for line in 0..plan.lines { append(calculate(line)?)?; }
+    } else {
+        // Same bounded contiguous stripes and ordered join as the BVH path.
+        for base in (0..plan.lines).step_by(workers * group_rows) {
+            let groups = thread::scope(|scope| -> Result<Vec<Vec<ContactRow>>, String> {
+                let mut handles = Vec::with_capacity(workers);
+                let mut error = None;
+                for i in 0..workers {
+                    let start = base + i * group_rows;
+                    if start >= plan.lines { break; }
+                    let end = (start + group_rows).min(plan.lines);
+                    let calculate = &calculate;
+                    match thread::Builder::new().stack_size(2*MIB).spawn_scoped(scope, move || -> Result<Vec<ContactRow>, String> {
+                        let mut rows = Vec::with_capacity(end-start);
+                        for line in start..end { rows.push(calculate(line)?); }
+                        Ok(rows)
+                    }) {
+                        Ok(handle) => handles.push(handle),
+                        Err(e) => { error = Some(format!("No se pudo iniciar trabajador CAM: {e}")); break; }
+                    }
+                }
+                let mut groups = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(rows)) => groups.push(rows),
+                        Ok(Err(e)) => { if error.is_none() { error = Some(e); } }
+                        Err(_) => { if error.is_none() { error = Some("Trabajador CAM termino inesperadamente".into()); } }
+                    }
+                }
+                match error { Some(e) => Err(e), None => Ok(groups) }
+            })?;
+            if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
+            for group in groups { for row in group { append(row)?; } }
+        }
     }
     if cancelled.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
     source.check_source()?;
@@ -2489,6 +2549,55 @@ mod raster_pipeline_tests {
             let stopped = AtomicBool::new(true);
             assert!(compute_with_workers(&path, bytes.len() as u64, 2, &plan,
                 cutter, None, &stopped, &AtomicUsize::new(0), 1).is_err());
+        }
+    }
+
+    #[test]
+    fn zgrid_parallel_matches_single_worker_bitwise() {
+        let mut bytes = vec![0u8; 80];
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 12]);
+        for p in [[0.0f32, 0.0, 5.0], [20.0, 0.0, 6.0], [0.0, 20.0, 7.0]] {
+            for coordinate in p { bytes.extend_from_slice(&coordinate.to_le_bytes()); }
+        }
+        bytes.extend_from_slice(&[0u8; 2]);
+        let path = std::env::temp_dir().join(format!("lagucam-grid-workers-{}.stl", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &bytes).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+        let _cleanup = Cleanup(path.clone());
+        let bounds = Bounds { min: [0., 0., 5.], max: [20., 20., 7.] };
+        let cancel = AtomicBool::new(false);
+        for pattern in [RasterPattern::Unidirectional, RasterPattern::Zigzag] {
+            for allowance_mm in [0.0, 0.1] {
+                let plan = SamplingPlan::new(bounds, Parameters {
+                    diameter: 0.5, longitudinal: 0.5, stepover: 0.5, allowance_mm,
+                    pass_pattern: pattern, ..Default::default()
+                }).unwrap().with_geometry(Some(0.025)).unwrap();
+                for cutter in [CutterGeometry::BallNose { diameter_model: 0.5 },
+                               CutterGeometry::Flat { diameter_model: 0.5 }] {
+                    let p1 = AtomicUsize::new(0);
+                    let p8 = AtomicUsize::new(0);
+                    let a = compute_with_workers(&path, bytes.len() as u64, 1, &plan,
+                        cutter, None, &cancel, &p1, 1).unwrap();
+                    let b = compute_with_workers(&path, bytes.len() as u64, 1, &plan,
+                        cutter, None, &cancel, &p8, 8).unwrap();
+                    assert_eq!(a.toolpath, b.toolpath);
+                    assert_eq!(a.linked, b.linked);
+                    assert_eq!(a.contacts, b.contacts);
+                    assert_eq!(p1.load(Ordering::Relaxed), plan.total());
+                    assert_eq!(p8.load(Ordering::Relaxed), plan.total());
+                    for (x,y) in a.toolpath.segments.iter().zip(&b.toolpath.segments) {
+                        for (p,q) in x.points.iter().zip(&y.points) {
+                            assert_eq!(p.map(f64::to_bits), q.map(f64::to_bits));
+                        }
+                    }
+                    for (x,y) in a.linked.moves.iter().zip(&b.linked.moves) {
+                        assert_eq!(x.from.map(f64::to_bits), y.from.map(f64::to_bits));
+                        assert_eq!(x.to.map(f64::to_bits), y.to.map(f64::to_bits));
+                    }
+                }
+            }
         }
     }
 
