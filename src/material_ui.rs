@@ -350,6 +350,8 @@ impl MaterialUi {
         // Debe coincidir con el limite de 3 ejes del postprocesador.
         WorkFrame::new(&project.origin, stock, &model.bounds)
             .map_err(|error| format!("Origen CNC incompatible con 3 ejes: {error}"))?;
+        let diag = final_only && std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1");
+        let prepare_start = std::time::Instant::now();
         let segments = segments_from_trace(trace, |work_xyz| {
             project
                 .origin
@@ -357,6 +359,7 @@ impl MaterialUi {
                 .map_err(|error| format!("Transformacion NC -> modelo: {error}"))
         })?;
         let total = segments.len();
+        if diag { eprintln!("[HF PREP] trace_to_segments_s={:.6} moves={total}", prepare_start.elapsed().as_secs_f64()); }
         let resolution = self.resolution;
         let budget_mib = self.history_budget_mib;
         let use_sparse = self.use_sparse;
@@ -441,7 +444,11 @@ impl MaterialUi {
                 self.job = None;
                 if self.final_only {
                     // Publicar UNA sola version final: sin frames ni historial temporal.
+                    let region_start = std::time::Instant::now();
                     let regions = field.take_dirty_regions();
+                    if std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1") {
+                        eprintln!("[HF REGIONS] seconds={:.6} blocks={}", region_start.elapsed().as_secs_f64(), regions.len());
+                    }
                     let changed = regions.len();
                     self.sparse_pending.borrow_mut().clear();
                     self.sparse_pending.borrow_mut().extend(regions);

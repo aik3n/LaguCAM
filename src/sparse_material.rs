@@ -12,7 +12,23 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+#[derive(Default)]
+struct FinalDiagnostics {
+    candidates: u64,
+    optimizer_calls: u64,
+    optimizer_pruned: u64,
+    spatial_groups: u64,
+    spatial_groups_pruned: u64,
+    spatial_candidates_pruned: u64,
+    optimizer_samples: u64,
+    optimizer_sample_time: std::time::Duration,
+    updates: u64,
+    budget_time: std::time::Duration,
+}
+
 const TILE: usize = 128;
+// Independent of the tile size. A group never crosses a tile boundary.
+const ROW_GROUP: usize = 32;
 const SAMPLES_PER_TILE: usize = TILE * TILE;
 const TILE_BYTES: usize = SAMPLES_PER_TILE * std::mem::size_of::<f32>();
 const MAX_CELLS_PER_AXIS: usize = 20_000_001;
@@ -127,15 +143,26 @@ impl SparseMaterial {
         if segments.len() > MAX_SIM_MOVES {
             return Err("El programa NC excede el limite de movimientos".into());
         }
+        let enabled = std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1");
+        let mut diag = enabled.then(FinalDiagnostics::default);
+        let prune = !std::env::var_os("LAGUCAM_HEIGHTFIELD_NO_PRUNE").is_some_and(|v| v == "1");
+        let spatial = prune && !std::env::var_os("LAGUCAM_HEIGHTFIELD_NO_SPATIAL").is_some_and(|v| v == "1");
+        let start = std::time::Instant::now();
+        if enabled {
+            eprintln!("[HF START] cutter={:?} stock={:?} cells={:?} spacing_mm={:?} moves={}",
+                self.config.cutter, self.config.stock, self.cells, self.spacing, segments.len());
+        }
         progress.store(0, Ordering::Relaxed);
         for (index, segment) in segments.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Calculo final cancelado".into());
             }
-            self.apply(segment, 0.0, 1.0)?;
+            self.apply_profiled(segment, 0.0, 1.0, diag.as_mut(), prune, spatial)?;
             progress.store(index + 1, Ordering::Relaxed);
             if (index + 1) % 64 == 0 {
+                let tick = enabled.then(std::time::Instant::now);
                 self.trim_snapshots()?;
+                if let (Some(d), Some(t)) = (diag.as_mut(), tick) { d.budget_time += t.elapsed(); }
             }
         }
         if cancel.load(Ordering::Relaxed) {
@@ -143,7 +170,22 @@ impl SparseMaterial {
         }
         self.cursor = segments.len() as f64;
         self.replayed_moves = segments.len();
+        let tick = enabled.then(std::time::Instant::now);
         self.trim_snapshots()?;
+        if let (Some(mut d), Some(t)) = (diag, tick) {
+            d.budget_time += t.elapsed();
+            let elapsed = start.elapsed().as_secs_f64();
+            let estimated_optimizer_s = if d.optimizer_samples == 0 { 0.0 } else {
+                d.optimizer_sample_time.as_secs_f64() * d.optimizer_calls as f64 / d.optimizer_samples as f64
+            };
+            eprintln!("[HF FINAL] seconds={elapsed:.6} moves={} candidates={} updates={} optimizer_calls={} optimizer_pruned={} prune={prune} spatial={spatial} optimizer_samples={} optimizer_estimated_s={estimated_optimizer_s:.6} budget_s={:.6} tiles={} height_bytes={} spatial_groups={} spatial_groups_pruned={} spatial_candidates_pruned={}",
+                segments.len(), d.candidates, d.updates, d.optimizer_calls, d.optimizer_pruned, d.optimizer_samples,
+                d.budget_time.as_secs_f64(), self.tiles.len(), self.height_bytes(),
+                d.spatial_groups, d.spatial_groups_pruned, d.spatial_candidates_pruned);
+            // Hash the exact f32 height bits, including tile keys, in a stable order.
+            // Outside the timed sweep; for A/B diagnostics, not a security hash.
+            eprintln!("[HF HASH] fnv64={:016x}", self.height_fingerprint());
+        }
         Ok(())
     }
     /// Aplica una operacion sobre el material restante sin modificar el estado
@@ -341,6 +383,18 @@ impl SparseMaterial {
         from_fraction: f64,
         to_fraction: f64,
     ) -> Result<(), String> {
+        self.apply_profiled(segment, from_fraction, to_fraction, None, false, false)
+    }
+
+    fn apply_profiled(
+        &mut self,
+        segment: &CutSegment,
+        from_fraction: f64,
+        to_fraction: f64,
+        mut diag: Option<&mut FinalDiagnostics>,
+        prune: bool,
+        spatial: bool,
+    ) -> Result<(), String> {
         let delta: [f64; 3] =
             std::array::from_fn(|i| segment.to_model_mm[i] - segment.from_model_mm[i]);
         if delta.iter().any(|v| !v.is_finite()) {
@@ -403,9 +457,80 @@ impl SparseMaterial {
             0.0
         };
         let slope_div = (1.0 + axial_slope * axial_slope).sqrt();
+        if let Some(d) = diag.as_deref_mut() {
+            d.candidates = d.candidates.saturating_add((x1-x0+1) as u64 * (y1-y0+1) as u64);
+        }
+        // Spatial pruning is restricted to the final, inclined, generic-profile
+        // path, where the per-sample optimizer and pruning are expensive.
+        let grouped = spatial && prune && dz != 0.0 && horizontal2 > 1e-16
+            && horizontal2.is_finite() && r2.is_finite()
+            && matches!(cutter.shape, CutterShape::Profile(_));
+        let z0_rel = segment.from_model_mm[2] - stock.min_mm[2];
+        let z_floor = (z0_rel+dz*from_fraction).min(z0_rel+dz*to_fraction);
+        let seg_x = [dx*from_fraction, dx*to_fraction];
+        let seg_y = [dy*from_fraction, dy*to_fraction];
+        // Bound the loss of precision of the existing squared-distance
+        // projection. Work in the same relative XY system as the sweep.
+        let geometry_scale = dx.abs().max(dy.abs()).max(r).max(1.0);
+        let z_scale = z0_rel.abs().max(dz.abs()).max(profile.nominal_max_height().abs())
+            .max(geometry_scale);
+        let z_guard = 1e-6 + 64.0*f64::EPSILON.sqrt()*z_scale;
+        let interval_gap = |a: f64, b: f64, c: f64, d: f64| {
+            (a.min(b)-c.max(d)).max(c.min(d)-a.max(b)).max(0.0)
+        };
         for iy in y0..=y1 {
             let py = stock.min_mm[1] + iy as f64 * self.spacing[1] - segment.from_model_mm[1];
-            for ix in x0..=x1 {
+            let mut next_x = x0;
+            while next_x <= x1 {
+                let begin = next_x;
+                let count = if grouped {
+                    ROW_GROUP.min(TILE-begin%TILE).min(x1-begin+1)
+                } else { x1-begin+1 };
+                let end = begin+count-1;
+                next_x = end+1;
+                let mut row_heights = [top; ROW_GROUP];
+                if grouped {
+                    if let Some(d) = diag.as_deref_mut() { d.spatial_groups += 1; }
+                    let px0 = stock.min_mm[0] + begin as f64*self.spacing[0] - segment.from_model_mm[0];
+                    let px1 = stock.min_mm[0] + end as f64*self.spacing[0] - segment.from_model_mm[0];
+                    let scale = geometry_scale.max(px0.abs()).max(px1.abs()).max(py.abs());
+                    let radial_guard = 64.0*f64::EPSILON.sqrt()*scale;
+                    // Distance between the row interval and the segment's XY
+                    // bounding rectangle is a LOWER bound on every true radius.
+                    // Subtract a radial guard before evaluating the monotone
+                    // profile; steep conical flanks amplify radial roundoff.
+                    let gap_x = interval_gap(px0,px1,seg_x[0],seg_x[1]);
+                    let gap_y = interval_gap(py,py,seg_y[0],seg_y[1]);
+                    let distance = gap_x.hypot(gap_y);
+                    let bound = if distance.is_finite() && radial_guard.is_finite()
+                        && z_guard.is_finite() && z_floor.is_finite()
+                        && [px0,px1,py,seg_x[0],seg_x[1],seg_y[0],seg_y[1]].iter().all(|v| v.is_finite()) {
+                        let rho = (distance-radial_guard).max(0.0);
+                        if rho > r { Some(f64::INFINITY) }
+                        else { profile.height_at(rho).map(|h| z_floor+h-z_guard).filter(|v| v.is_finite()) }
+                    } else { None };
+                    // First compare against the original stock. Only then
+                    // look up the tile, once per surviving row group.
+                    let mut skip = bound.is_some_and(|b| b > top as f64);
+                    if !skip {
+                        if let Some(tile) = self.tiles.get(&(begin/TILE,iy/TILE)) {
+                            let offset = (iy%TILE)*TILE+begin%TILE;
+                            row_heights[..count].copy_from_slice(&tile[offset..offset+count]);
+                        }
+                        if let Some(b) = bound {
+                            let row_max = row_heights[..count].iter().copied().fold(f32::NEG_INFINITY,f32::max);
+                            skip = b > row_max as f64;
+                        }
+                    }
+                    if skip {
+                        if let Some(d) = diag.as_deref_mut() {
+                            d.spatial_groups_pruned += 1;
+                            d.spatial_candidates_pruned += count as u64;
+                        }
+                        continue;
+                    }
+                }
+                for ix in begin..=end {
                 let px = stock.min_mm[0] + ix as f64 * self.spacing[0] - segment.from_model_mm[0];
                 let min_height = if horizontal2 <= 1e-16 {
                     let rr = px * px + py * py;
@@ -451,16 +576,55 @@ impl SparseMaterial {
                         } else {
                             // min(z+h) = -max(-z-h). Reutilizar el solver de aristas.
                             // Coordenada longitudinal centrada para evitar cancelacion.
+                            // The radial profile is nondecreasing. On the clipped
+                            // interval, min(Z) + h(min(rho)) bounds the sweep below.
+                            // Use the same longitudinal coordinates as line_max.
+                            if prune {
+                                let u0 = (lo-t0)*horizontal;
+                                let u1 = (hi-t0)*horizontal;
+                                let rho = perpendicular.hypot(0.0_f64.clamp(u0,u1)).min(r);
+                                let zl = (z0+dz*lo).min(z0+dz*hi);
+                                let h = profile.height_at(rho).ok_or("Perfil radial invalido")?;
+                                // Allow for arithmetic and radial endpoint roundoff.
+                                // Never prune a near-equality or non-finite bound.
+                                let scale = zl.abs().max(h.abs()).max(profile.nominal_max_height().abs())
+                                    .max(r).max(u0.abs()).max(u1.abs()).max(1.0);
+                                let guard = 1e-6 + 16.0*f64::EPSILON.sqrt()*scale;
+                                let bound = zl+h-guard;
+                                if bound.is_finite() {
+                                    let current = if bound > top as f64 { top }
+                                    else if grouped { row_heights[ix-begin] }
+                                    else {
+                                        self.tiles.get(&(ix/TILE,iy/TILE))
+                                            .map(|tile| tile[(iy%TILE)*TILE+ix%TILE]).unwrap_or(top)
+                                    };
+                                    if bound > current as f64 {
+                                        if let Some(d) = diag.as_deref_mut() { d.optimizer_pruned += 1; }
+                                        continue;
+                                    }
+                                }
+                            }
+                            // One timing per 1024 calls; all calls are counted.
+                            let tick = if let Some(d) = diag.as_deref_mut() {
+                                d.optimizer_calls += 1;
+                                (d.optimizer_calls % 1024 == 1).then(std::time::Instant::now)
+                            } else { None };
                             let bounds = line_max(&profile, (lo-t0)*horizontal,
                                 (hi-t0)*horizontal, -(z0+dz*lo), -(z0+dz*hi),
                                 0.0, perpendicular, 1e-6)
                                 .map_err(|e| format!("Linea {}: barrido continuo: {e:?}", segment.nc_line))?;
                             // Usar una estimacion superior de la altura minima para no
                             // eliminar material adicional por la tolerancia del solver.
+                            if let (Some(d), Some(t)) = (diag.as_deref_mut(), tick) {
+                                d.optimizer_samples += 1;
+                                d.optimizer_sample_time += t.elapsed();
+                            }
                             -bounds.lower
                         };
                         let z = min_rel.clamp(0.0, stock.size_mm[2]) as f32;
-                        self.lower_sample(ix, iy, z, top);
+                        if self.lower_sample(ix, iy, z, top) {
+                            if let Some(d) = diag.as_deref_mut() { d.updates += 1; }
+                        }
                         continue;
                     }
                     let t = match cutter.shape {
@@ -494,14 +658,36 @@ impl SparseMaterial {
                     segment.from_model_mm[2] + dz * t + bowl
                 };
                 let z = ((min_height - stock.min_mm[2]).clamp(0.0, stock.size_mm[2])) as f32;
-                self.lower_sample(ix, iy, z, top);
+                if self.lower_sample(ix, iy, z, top) {
+                    if let Some(d) = diag.as_deref_mut() { d.updates += 1; }
+                }
+                }
             }
         }
         Ok(())
     }
 
-    fn lower_sample(&mut self, ix: usize, iy: usize, z: f32, top: f32) {
-        if z >= top { return; }
+    fn height_fingerprint(&self) -> u64 {
+        let mut keys: Vec<_> = self.tiles.keys().copied().collect();
+        keys.sort_unstable();
+        let mut hash = 0xcbf29ce484222325_u64;
+        let mut mix = |word: u64| {
+            // FNV-1a, on little-endian bytes of each word.
+            for byte in word.to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        };
+        for key in keys {
+            mix(key.0 as u64);
+            mix(key.1 as u64);
+            for value in self.tiles[&key].iter() { mix(u64::from(value.to_bits())); }
+        }
+        hash
+    }
+
+    fn lower_sample(&mut self, ix: usize, iy: usize, z: f32, top: f32) -> bool {
+        if z >= top { return false; }
         let key = (ix / TILE, iy / TILE);
         let entry = self.tiles.entry(key)
             .or_insert_with(|| Arc::from(vec![top; SAMPLES_PER_TILE]));
@@ -509,7 +695,8 @@ impl SparseMaterial {
         if z < entry[pixel] {
             Arc::make_mut(entry)[pixel] = z;
             self.dirty_tiles.insert(key);
-        }
+            true
+        } else { false }
     }
     /// Posicion de reproduccion: parte entera = movimientos completos,
     /// fraccion = parte del movimiento siguiente.
@@ -775,6 +962,100 @@ mod tests {
         }
     }
 
+    #[test]
+    fn final_pruning_matches_unpruned_profiles() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let cutters = [
+            CutterGeometry::BullNose { diameter_model: 2.0, corner_radius_model: 0.3 },
+            CutterGeometry::VBit { diameter_model: 2.0, included_angle_deg: 60.0 },
+            CutterGeometry::ConicalFlat { diameter_model: 2.0, tip_diameter_model: 0.2, included_angle_deg: 60.0 },
+            CutterGeometry::ConicalBall { diameter_model: 2.0, tip_sphere_radius_model: 0.1, included_angle_deg: 60.0 },
+        ];
+        for geometry in cutters {
+            let cfg = config(CutterShape::Profile(geometry), 0.1);
+            let mut reference = SparseMaterial::new(cfg).unwrap();
+            let mut pruned = SparseMaterial::new(cfg).unwrap();
+            let mut d = FinalDiagnostics::default();
+            let mut rd = FinalDiagnostics::default();
+            let mut moves = Vec::new();
+            for i in 0..8 {
+                let a = [3.0, 6.0+i as f64*0.15, 2.0+i as f64*0.1];
+                let b = [17.0, 7.0+i as f64*0.15, 4.0+i as f64*0.1];
+                for (from,to) in [(a,b),(b,a)] {
+                    moves.push(CutSegment { from_model_mm: from, to_model_mm: to,
+                        spindle_on: true, rapid: false, nc_line: moves.len()+1 });
+                }
+            }
+            for segment in &moves {
+                reference.apply_profiled(segment,0.0,1.0,Some(&mut rd),false,false).unwrap();
+                pruned.apply_profiled(segment,0.0,1.0,Some(&mut d),true,false).unwrap();
+                for y in 0..reference.cells()[1] { for x in 0..reference.cells()[0] {
+                    assert_eq!(reference.height_at(x,y),pruned.height_at(x,y),"{geometry:?} at {x},{y}");
+                }}
+            }
+            assert!(d.optimizer_pruned > 0, "{geometry:?}");
+            assert_eq!(rd.optimizer_calls, d.optimizer_calls+d.optimizer_pruned);
+            assert_eq!(rd.updates,d.updates);
+        }
+    }
+
+    #[test]
+    fn final_spatial_pruning_matches_reference() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let cutters = [
+            CutterGeometry::BullNose { diameter_model: 2.0, corner_radius_model: 0.3 },
+            CutterGeometry::VBit { diameter_model: 2.0, included_angle_deg: 60.0 },
+            CutterGeometry::ConicalFlat { diameter_model: 2.0, tip_diameter_model: 0.2, included_angle_deg: 60.0 },
+            CutterGeometry::ConicalBall { diameter_model: 2.0, tip_sphere_radius_model: 0.1, included_angle_deg: 60.0 },
+            CutterGeometry::ConicalBall { diameter_model: 2.0, tip_sphere_radius_model: 0.1, included_angle_deg: 9.0 },
+        ];
+        for geometry in cutters {
+            let mut cfg = config(CutterShape::Profile(geometry), 0.1);
+            cfg.cutter.cutting_length_mm = 20.0;
+            cfg.stock.min_mm = [1000.25,-2000.5,-3.0];
+            let mut reference = SparseMaterial::new(cfg).unwrap();
+            let mut scalar = SparseMaterial::new(cfg).unwrap();
+            let mut grouped = SparseMaterial::new(cfg).unwrap();
+            let mut rd = FinalDiagnostics::default();
+            let mut sd = FinalDiagnostics::default();
+            let mut gd = FinalDiagnostics::default();
+            // Both sweep directions, tile boundaries, diagonal and axis-aligned
+            // segments, repeated/raised passes, a tangent and stock edges.
+            let paths = [
+                ([1.0,12.7,1.0],[19.0,12.7,3.0]),
+                ([19.0,12.7,3.0],[1.0,12.7,1.0]),
+                ([1.0,12.7,1.3],[19.0,12.7,3.3]),
+                ([12.8,0.0,2.0],[12.8,20.0,1.0]),
+                ([0.0,0.0,1.0],[20.0,20.0,3.0]),
+                ([20.0,20.0,3.0],[0.0,0.0,1.0]),
+                ([-1.0,0.0,1.0],[-1.0,20.0,2.0]),
+                ([8.0,8.0,3.0],[8.0,8.0,1.0]),
+                ([1.0,12.7,1.0],[19.0,12.7,1.0]),
+                ([19.0,12.7,4.0],[1.0,12.7,5.0]),
+            ];
+            for (i,(a,b)) in paths.into_iter().enumerate() {
+                let segment = CutSegment {
+                    from_model_mm: std::array::from_fn(|j| cfg.stock.min_mm[j]+a[j]),
+                    to_model_mm: std::array::from_fn(|j| cfg.stock.min_mm[j]+b[j]),
+                    spindle_on: true, rapid: false, nc_line: i+1,
+                };
+                reference.apply_profiled(&segment,0.0,1.0,Some(&mut rd),false,false).unwrap();
+                scalar.apply_profiled(&segment,0.0,1.0,Some(&mut sd),true,false).unwrap();
+                grouped.apply_profiled(&segment,0.0,1.0,Some(&mut gd),true,true).unwrap();
+                for y in 0..reference.cells()[1] { for x in 0..reference.cells()[0] {
+                    let h = reference.height_at(x,y);
+                    assert_eq!(h,scalar.height_at(x,y),"scalar {geometry:?} move {i} at {x},{y}");
+                    assert_eq!(h,grouped.height_at(x,y),"spatial {geometry:?} move {i} at {x},{y}");
+                }}
+            }
+            assert!(gd.spatial_groups_pruned > 0, "{geometry:?}");
+            assert!(gd.spatial_candidates_pruned > 0, "{geometry:?}");
+            assert!(gd.optimizer_calls <= sd.optimizer_calls, "{geometry:?}");
+            assert_eq!(rd.updates,gd.updates);
+            assert_eq!(reference.height_fingerprint(),grouped.height_fingerprint());
+        }
+    }
+
     fn config(shape: CutterShape, spacing_mm: f64) -> SparseConfig {
         SparseConfig {
             stock: StockBox {
@@ -856,11 +1137,11 @@ mod tests {
         for shape in [CutterShape::Flat, CutterShape::Ball] {
             let moves = movements();
             let mut incremental = SparseMaterial::new(config(shape, 0.1)).unwrap();
-            let mut direct = SparseMaterial::new(config(shape, 0.1)).unwrap();
+            // Cada comparacion parte de un estado nuevo.
             // Comprobamos fracciones consecutivas dentro y entre movimientos.
             for target in [0.1, 0.3, 0.9, 1.0, 1.1, 1.3, 1.9, 2.0, 2.6, 3.0, 4.0] {
                 incremental.seek(&moves, target).unwrap();
-                direct = SparseMaterial::new(config(shape, 0.1)).unwrap();
+                let mut direct = SparseMaterial::new(config(shape, 0.1)).unwrap();
                 direct.seek(&moves, target).unwrap();
 
                 for y in 0..201 {
