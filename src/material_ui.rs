@@ -293,6 +293,19 @@ impl MaterialUi {
         Ok(Some(built))
     }
 
+    /// Shared resolution control for both NC interfaces; callers rebuild material.
+    pub fn spacing_selector(&mut self, ui: &mut egui::Ui) -> bool {
+        let previous = self.spacing_mm;
+        egui::ComboBox::from_id_salt("material_spacing_xy")
+            .selected_text(format!("{} mm", self.spacing_mm))
+            .show_ui(ui, |ui| {
+                for step in [0.025, 0.05, 0.10, 0.20, 0.255, 0.50] {
+                    ui.selectable_value(&mut self.spacing_mm, step, format!("{step} mm"));
+                }
+            }).response.on_hover_text("Resolucion XY del material simulado; no modifica el CAM");
+        self.spacing_mm != previous
+    }
+
     pub fn clear(&mut self) {
         self.final_only = false;
         if let Some(job) = self.job.take() {
@@ -539,16 +552,11 @@ impl MaterialUi {
             ui.checkbox(&mut self.use_sparse, "Motor disperso (resolucion en mm)");
             if previous_engine != self.use_sparse { self.clear(); }
             if self.use_sparse {
-                let previous_step = self.spacing_mm;
-                egui::ComboBox::from_label("Paso fisico XY")
-                    .selected_text(format!("{:.2} mm", self.spacing_mm))
-                    .show_ui(ui, |ui| {
-                        for step in [0.05, 0.10, 0.20, 0.50] {
-                            ui.selectable_value(&mut self.spacing_mm, step, format!("{step:.2} mm"));
-                        }
-                    });
-                if self.spacing_mm != previous_step { self.clear(); }
-                ui.small("Sin reduccion automatica de resolucion. Limite grafico: 4,5 millones de vertices; si se supera, se indica el error.");
+                let changed = ui.horizontal(|ui| {
+                    ui.label("Paso XY");
+                    self.spacing_selector(ui)
+                }).inner;
+                if changed { self.clear(); }
             }
             let previous_budget = self.history_budget_mib;
             egui::ComboBox::from_label("Limite del historial de RAM")

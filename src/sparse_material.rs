@@ -37,6 +37,39 @@ type Key = (usize, usize);
 type Tile = Arc<[f32]>;
 type TileMap = HashMap<Key, Tile>;
 
+// Experimental final-only index. Bounds refer to the tool TIP, not its swept disk.
+const HF_SUB: usize = 16;
+const HF_LEAF: usize = 8;
+const HF_MAX_LOCAL_REFS: usize = 262_144;
+type SampleRect = (usize, usize, usize, usize); // inclusive x0,x1,y0,y1
+
+#[derive(Clone, Copy)]
+struct HfEntry { id: u32, lo: [f64; 3], hi: [f64; 3] }
+#[derive(Clone, Copy)]
+struct HfNode { lo: [f64; 3], hi: [f64; 3], begin: usize, end: usize, children: Option<[usize;2]> }
+#[derive(Default)]
+struct HfTreeStats { nodes: u64, pruned_nodes: u64, pruned_refs: u64, leaf_calls: u64, fallback_tiles: u64 }
+
+fn hf_build(entries: &mut [HfEntry], base: usize, nodes: &mut Vec<HfNode>) -> usize {
+    let mut lo = [f64::INFINITY;3];
+    let mut hi = [f64::NEG_INFINITY;3];
+    for e in entries.iter() { for j in 0..3 { lo[j]=lo[j].min(e.lo[j]); hi[j]=hi[j].max(e.hi[j]); } }
+    let id=nodes.len();
+    nodes.push(HfNode { lo,hi,begin:base,end:base+entries.len(),children:None });
+    if entries.len()>HF_LEAF {
+        let axis=if hi[0]-lo[0]>=hi[1]-lo[1] {0} else {1};
+        let mid=entries.len()/2;
+        entries.select_nth_unstable_by(mid, |a,b| {
+            (a.lo[axis]*0.5+a.hi[axis]*0.5).total_cmp(&(b.lo[axis]*0.5+b.hi[axis]*0.5)).then(a.id.cmp(&b.id))
+        });
+        let (left,right)=entries.split_at_mut(mid);
+        let l=hf_build(left,base,nodes);
+        let r=hf_build(right,base+mid,nodes);
+        nodes[id].children=Some([l,r]);
+    }
+    id
+}
+
 /// Rectangulo de alturas modificado, medido en muestras XY del bruto.
 /// `values` contiene `width * height` alturas RELATIVAS a Z minima,
 /// en orden de filas. La coordenada global del primer pixel es (x, y).
@@ -197,6 +230,14 @@ impl SparseMaterial {
         &mut self, segments: &[CutSegment], cancel: &AtomicBool,
         progress: &AtomicUsize,
     ) -> Result<(), String> {
+        let hierarchical = std::env::var_os("LAGUCAM_HEIGHTFIELD_HIERARCHY").is_some_and(|v| v == "1");
+        self.calculate_final_tiled_impl(segments,cancel,progress,hierarchical)
+    }
+
+    fn calculate_final_tiled_impl(
+        &mut self, segments: &[CutSegment], cancel: &AtomicBool,
+        progress: &AtomicUsize, hierarchical: bool,
+    ) -> Result<(), String> {
         if self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty()
             || segments.len() > MAX_SIM_MOVES {
             return Err("Estado inicial o longitud NC invalida".into());
@@ -268,15 +309,25 @@ impl SparseMaterial {
         let mut candidate = Self::new(self.config)?;
         let mut diag = enabled.then(FinalDiagnostics::default);
         let mut done = 0usize;
+        let mut tree_stats = HfTreeStats::default();
         for key in keys {
             // A tile can allocate at most TILE_BYTES. Do not start it if the
             // height budget would be exceeded (conservative for empty tiles).
             if candidate.tiles.len().saturating_add(1).saturating_mul(TILE_BYTES)>self.budget_bytes() {
                 return Err("Presupuesto de alturas insuficiente para calculo por tiles".into());
             }
+            let rect=(key.0*TILE,key.0*TILE+TILE-1,key.1*TILE,key.1*TILE+TILE-1);
+            if hierarchical && prune && index[&key].len()<=HF_MAX_LOCAL_REFS {
+                candidate.hf_tree_tile(key,&index[&key],segments,cancel,&mut diag,spatial,&mut tree_stats)?;
+                done += index[&key].len();
+                let scaled=((done as u128 * segments.len() as u128)/refs.max(1) as u128) as usize;
+                progress.store(scaled.min(segments.len().saturating_sub(1)),Ordering::Relaxed);
+                continue;
+            }
+            if hierarchical { tree_stats.fallback_tiles+=1; }
             for &id in &index[&key] {
                 if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
-                candidate.apply_profiled_region(&segments[id as usize],0.0,1.0,diag.as_mut(),prune,spatial,Some(key))?;
+                candidate.apply_profiled_region(&segments[id as usize],0.0,1.0,diag.as_mut(),prune,spatial,Some(rect))?;
                 done += 1;
                 // UI expects progress in units of NC moves, not index refs.
                 let scaled = ((done as u128 * segments.len() as u128)/refs.max(1) as u128) as usize;
@@ -288,12 +339,107 @@ impl SparseMaterial {
         candidate.cursor = segments.len() as f64;
         candidate.replayed_moves = segments.len();
         if let Some(d) = diag {
+            if hierarchical { eprintln!("[HF TREE] nodes={} pruned_nodes={} pruned_refs={} leaf_calls={} fallback_tiles={}",tree_stats.nodes,tree_stats.pruned_nodes,tree_stats.pruned_refs,tree_stats.leaf_calls,tree_stats.fallback_tiles); }
             eprintln!("[HF TILED] seconds={:.6} index_s={index_s:.6} moves={} refs={refs} candidates={} updates={} optimizer_calls={} optimizer_pruned={} spatial_candidates_pruned={} height_bytes={}",
                 start.elapsed().as_secs_f64(),segments.len(),d.candidates,d.updates,d.optimizer_calls,d.optimizer_pruned,d.spatial_candidates_pruned,candidate.height_bytes());
             eprintln!("[HF HASH] fnv64={:016x}",candidate.height_fingerprint());
         }
         *self = candidate;
         progress.store(segments.len(),Ordering::Relaxed);
+        Ok(())
+    }
+
+    // Build one local BVH at a time; no duplication of CutSegment payloads.
+    fn hf_tree_tile(&mut self, key: Key, ids: &[u32], segments: &[CutSegment], cancel: &AtomicBool,
+        diag: &mut Option<FinalDiagnostics>, spatial: bool, stats: &mut HfTreeStats) -> Result<(),String> {
+        let mut entries=Vec::new();
+        entries.try_reserve_exact(ids.len()).map_err(|_| "Memoria insuficiente para BVH local")?;
+        for &id in ids {
+            if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
+            let a=segments[id as usize].from_model_mm;
+            let b: [f64;3]=std::array::from_fn(|j| a[j]+(segments[id as usize].to_model_mm[j]-a[j]));
+            entries.push(HfEntry {id,lo:std::array::from_fn(|j|a[j].min(b[j])),hi:std::array::from_fn(|j|a[j].max(b[j]))});
+        }
+        if entries.is_empty() { return Ok(()); }
+        let mut nodes=Vec::new();
+        // Binary median splits; every leaf has at least four entries except a small root.
+        nodes.try_reserve_exact(ids.len().div_ceil(2).max(1)).map_err(|_| "Memoria insuficiente para nodos BVH")?;
+        hf_build(&mut entries,0,&mut nodes);
+        let profile=self.config.cutter.nominal_profile()?;
+        let radius=profile.radius();
+        let profile_height=|rho: f64| profile.height_at(rho);
+        let max_x=(key.0*TILE+TILE-1).min(self.cells[0]-1);
+        let max_y=(key.1*TILE+TILE-1).min(self.cells[1]-1);
+        for y in (key.1*TILE..=max_y).step_by(HF_SUB) {
+            for x in (key.0*TILE..=max_x).step_by(HF_SUB) {
+                let rect=(x,(x+HF_SUB-1).min(max_x),y,(y+HF_SUB-1).min(max_y));
+                let mut top=self.hf_rect_max(key,rect);
+                self.hf_visit(0,&nodes,&entries,segments,key,rect,radius,profile.nominal_max_height(),
+                    &profile_height,&mut top,cancel,diag,spatial,stats)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn hf_rect_max(&self,key:Key,rect:SampleRect)->f32 {
+        let Some(tile)=self.tiles.get(&key) else {return self.config.stock.size_mm[2] as f32;};
+        let mut h=f32::NEG_INFINITY;
+        for y in rect.2..=rect.3 {
+            let a=(y%TILE)*TILE+rect.0%TILE;
+            h=tile[a..a+rect.1-rect.0+1].iter().copied().fold(h,f32::max);
+        }
+        h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hf_visit(&mut self,id:usize,nodes:&[HfNode],entries:&[HfEntry],segments:&[CutSegment],key:Key,
+        rect:SampleRect,radius:f64,profile_max:f64,profile_height:&impl Fn(f64)->Option<f64>,
+        top:&mut f32,cancel:&AtomicBool,diag:&mut Option<FinalDiagnostics>,spatial:bool,
+        stats:&mut HfTreeStats)->Result<(),String> {
+        if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+        let n=nodes[id];
+        stats.nodes+=1;
+        let stock=self.config.stock;
+        let lo=[stock.min_mm[0]+rect.0 as f64*self.spacing[0],stock.min_mm[1]+rect.2 as f64*self.spacing[1]];
+        let hi=[stock.min_mm[0]+rect.1 as f64*self.spacing[0],stock.min_mm[1]+rect.3 as f64*self.spacing[1]];
+        let gap=|j:usize| (lo[j]-n.hi[j]).max(n.lo[j]-hi[j]).max(0.0);
+        let distance=gap(0).hypot(gap(1));
+        // Conservative floating-point guard, including global coordinates and
+        // the scale of the original projection. Disable pruning on overflow.
+        let scale=n.lo.iter().chain(n.hi.iter()).chain(lo.iter()).chain(hi.iter())
+            .chain(stock.min_mm.iter()).chain(stock.size_mm.iter())
+            .fold(radius.abs().max(profile_max.abs()).max(1.0),|a,b|a.max(b.abs()));
+        let guard=1e-6+256.0*f64::EPSILON.sqrt()*scale;
+        let z=n.lo[2]-stock.min_mm[2];
+        let mut skip=false;
+        if scale < 1e100 && distance.is_finite() && guard.is_finite() && z.is_finite() {
+            let rho=(distance-guard).max(0.0);
+            // Flat/ball sweep accepts a small squared-radius tolerance.
+            // Keep an extra radial margin before rejecting on distance alone.
+            if rho>radius+1e-5 {skip=true;}
+            else {
+                // Near the radial edge the analytic flat/ball branch may
+                // accept a tangent outside radius. Clamping is conservative.
+                if let Some(h)=profile_height(rho.min(radius)) {
+                    let bound=z+h-guard;
+                    skip=bound.is_finite() && bound>*top as f64;
+                }
+            }
+        }
+        if skip {stats.pruned_nodes+=1;stats.pruned_refs+=(n.end-n.begin) as u64;return Ok(());}
+        if let Some([a,b])=n.children {
+            // Visit low tip heights first to establish a useful upper bound.
+            let order=if nodes[a].lo[2]<=nodes[b].lo[2] {[a,b]} else {[b,a]};
+            for child in order { self.hf_visit(child,nodes,entries,segments,key,rect,radius,profile_max,
+                profile_height,top,cancel,diag,spatial,stats)?; }
+        } else {
+            for e in &entries[n.begin..n.end] {
+                if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+                stats.leaf_calls+=1;
+                self.apply_profiled_region(&segments[e.id as usize],0.0,1.0,diag.as_mut(),true,spatial,Some(rect))?;
+            }
+            *top=self.hf_rect_max(key,rect);
+        }
         Ok(())
     }
 
@@ -515,7 +661,7 @@ impl SparseMaterial {
         mut diag: Option<&mut FinalDiagnostics>,
         prune: bool,
         spatial: bool,
-        region: Option<Key>,
+        region: Option<SampleRect>,
     ) -> Result<(), String> {
         let delta: [f64; 3] =
             std::array::from_fn(|i| segment.to_model_mm[i] - segment.from_model_mm[i]);
@@ -571,9 +717,9 @@ impl SparseMaterial {
         let mut x1 = index(0, hi_x, true);
         let mut y0 = index(1, lo_y, false);
         let mut y1 = index(1, hi_y, true);
-        if let Some((tx,ty)) = region {
-            x0=x0.max(tx*TILE); x1=x1.min(tx*TILE+TILE-1);
-            y0=y0.max(ty*TILE); y1=y1.min(ty*TILE+TILE-1);
+        if let Some((rx0,rx1,ry0,ry1)) = region {
+            x0=x0.max(rx0); x1=x1.min(rx1);
+            y0=y0.max(ry0); y1=y1.min(ry1);
             if x0>x1 || y0>y1 { return Ok(()); }
         }
         let horizontal2 = dx * dx + dy * dy;
@@ -945,9 +1091,32 @@ mod tests {
                 assert_eq!(reference.height_at(x,y),tiled.height_at(x,y),"{shape:?} {x},{y}");
             }}
             assert_eq!(reference.height_fingerprint(),tiled.height_fingerprint());
+            let mut hierarchical=SparseMaterial::new(cfg).unwrap();
+            hierarchical.calculate_final_tiled_impl(&moves,&cancel,&progress,true).unwrap();
+            for y in 0..hierarchical.cells()[1] { for x in 0..hierarchical.cells()[0] {
+                assert_eq!(reference.height_at(x,y),hierarchical.height_at(x,y),"hierarchy {shape:?} {x},{y}");
+            }}
+            assert_eq!(reference.height_fingerprint(),hierarchical.height_fingerprint());
             assert_eq!(progress.load(Ordering::Relaxed),moves.len());
             assert_eq!(tiled.stats().checkpoints,0);
         }
+    }
+
+    #[test]
+    fn hierarchy_repeated_paths_match_unpruned() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let mut cfg=config(CutterShape::Profile(CutterGeometry::ConicalBall{diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0}),0.1);
+        cfg.cutter.cutting_length_mm=30.0;
+        let mut moves=Vec::new();
+        for i in 0..48 { let y=4.0+(i%12) as f64*0.35; let z=1.0+(i/12) as f64*0.6;
+            moves.push(CutSegment{from_model_mm:[2.0,y,z],to_model_mm:[18.0,y+0.15,z+0.2],spindle_on:true,rapid:false,nc_line:i+1}); }
+        let mut reference=SparseMaterial::new(cfg).unwrap();
+        for m in &moves {reference.apply_profiled(m,0.0,1.0,None,false,false).unwrap();}
+        let mut field=SparseMaterial::new(cfg).unwrap();
+        let cancel=AtomicBool::new(false);let progress=AtomicUsize::new(0);
+        field.calculate_final_tiled_impl(&moves,&cancel,&progress,true).unwrap();
+        assert_eq!(reference.height_fingerprint(),field.height_fingerprint());
+        for y in 0..field.cells()[1] {for x in 0..field.cells()[0] {assert_eq!(reference.height_at(x,y),field.height_at(x,y),"{x},{y}");}}
     }
 
     #[test]
@@ -956,11 +1125,13 @@ mod tests {
         let cancel=AtomicBool::new(true);
         let progress=AtomicUsize::new(0);
         assert!(field.calculate_final_tiled(&movements(),&cancel,&progress).is_err());
+        assert!(field.calculate_final_tiled_impl(&movements(),&cancel,&progress,true).is_err());
         assert_eq!(field.stats().tiles,0);
         cancel.store(false,Ordering::Relaxed);
         let mut moves=movements();
         moves[3].to_model_mm[0]=f64::NAN;
         assert!(field.calculate_final_tiled(&moves,&cancel,&progress).is_err());
+        assert!(field.calculate_final_tiled_impl(&moves,&cancel,&progress,true).is_err());
         assert_eq!(field.stats().tiles,0);
         assert_eq!(field.stats().cursor,0.0);
     }

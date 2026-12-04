@@ -696,6 +696,7 @@ impl NcPlaybackUi {
 
         let mut close = false;
         let mut selected_progressive = self.compact_progressive;
+        let mut spacing_changed = false;
         let mut seek_target: Option<f64> = None;
         let panel_width = 360.0_f32.min((viewport.width() - 36.0).max(100.0));
 
@@ -718,6 +719,10 @@ impl NcPlaybackUi {
                                     close = true;
                                 }
                             });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Paso XY");
+                            spacing_changed = self.material.spacing_selector(ui);
                         });
                         let ready = self.material.progressive_ready();
                         ui.horizontal(|ui| {
@@ -790,7 +795,7 @@ impl NcPlaybackUi {
             ctx.request_repaint();
         }
         // Reutilizar el trabajador para los seeks, excepto si hay que prepararlo.
-        if selected_progressive != self.compact_progressive
+        if spacing_changed || selected_progressive != self.compact_progressive
             || (selected_progressive && seek_target.is_some() && !self.material.progressive_ready())
         {
             self.playing = false;
