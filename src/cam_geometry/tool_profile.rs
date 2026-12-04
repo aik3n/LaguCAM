@@ -121,7 +121,63 @@ pub struct CutterProfile {
     max_height: f64,
 }
 
+/// Radial interval of a continuous lower-envelope component.
+#[derive(Clone, Copy)]
+pub(super) enum ComponentShape {
+    Linear { slope: f64 },
+    Arc { core: f64, radius: f64 },
+}
+#[derive(Clone, Copy)]
+pub(super) struct RadialComponent {
+    pub lo: f64,
+    pub hi: f64,
+    pub shape: ComponentShape,
+}
+
 impl CutterProfile {
+    /// Intervals and shape parameters of the same profile used by height_at.
+    /// The fixed array avoids allocations during contact queries. Empty
+    /// intervals are omitted, except an entirely horizontal profile.
+    pub(super) fn components(&self) -> ([RadialComponent; 4], usize) {
+        use ComponentShape::{Arc, Linear};
+        let empty = RadialComponent { lo: 0.0, hi: 0.0, shape: Linear { slope: 0.0 } };
+        let mut out = [empty; 4];
+        let mut count = 0;
+        let mut push = |lo: f64, hi: f64, shape: ComponentShape| {
+            if hi > lo {
+                out[count] = RadialComponent { lo, hi, shape };
+                count += 1;
+            }
+        };
+        let r = self.nominal_radius;
+        let a = self.allowance;
+        match self.profile {
+            Profile::Round(corner) => {
+                let core = r-corner;
+                push(0.0, core, Linear { slope: 0.0 });
+                push(core, self.radius, Arc { core, radius: corner+a });
+            }
+            Profile::Cone { core, slope } => {
+                let c = slope/slope.hypot(1.0);
+                let start = core+a*c;
+                let end = r+a*c;
+                push(0.0, core, Linear { slope: 0.0 });
+                push(core, start, Arc { core, radius: a });
+                push(start, end, Linear { slope });
+                push(end, self.radius, Arc { core: r, radius: a });
+            }
+            Profile::ConeBall { sphere, tangent, slope, .. } => {
+                let c = slope/slope.hypot(1.0);
+                let start = tangent+a*c;
+                let end = r+a*c;
+                push(0.0, start, Arc { core: 0.0, radius: sphere+a });
+                push(start, end, Linear { slope });
+                push(end, self.radius, Arc { core: r, radius: a });
+            }
+        }
+        (out, count)
+    }
+
     /// Todas las magnitudes de longitud usan las unidades del modelo.
     pub fn new(cutter: CutterGeometry, allowance: f64) -> Result<Self, String> {
         if !allowance.is_finite() || allowance < 0.0 {

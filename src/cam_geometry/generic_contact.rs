@@ -21,6 +21,100 @@ fn merge(best: &mut Option<ContactBounds>, next: ContactBounds) {
     });
 }
 
+// Maximize on each component of the clipped line. The line coordinate u
+// is measured away from the closest point to the tool axis, on either
+// side. Straight meridians and centred arcs have closed-form stationary
+// points. A displaced arc off the radial ray requires numerical search.
+// Returning None requests the general bounded search, not a missing hit.
+fn analytic_line_max(profile: &CutterProfile, lo: f64, hi: f64,
+    zlo: f64, zhi: f64, centre: f64, perpendicular: f64,
+    tolerance: f64, guard: f64) -> Result<Option<ContactBounds>, ContactError> {
+    use super::tool_profile::ComponentShape;
+    let span = hi-lo;
+    if span <= 0.0 { return Ok(None); }
+    let dz = zhi-zlo;
+    let slope = dz/span;
+    if !slope.is_finite() { return Ok(None); }
+    // Account for loss of accuracy in square roots near a radial endpoint.
+    // This is a conservative numerical guard, not formal interval arithmetic.
+    let guard = guard.max(4.0*f64::EPSILON.sqrt()*profile.radius());
+    if guard > tolerance/4.0 { return Ok(None); }
+    let left = lo-centre;
+    let right = hi-centre;
+    if !left.is_finite() || !right.is_finite() { return Ok(None); }
+    let (pieces,count) = profile.components();
+    let evaluate = |q:f64| -> Result<f64, ContactError> {
+        let rho = perpendicular.hypot(q).min(profile.radius());
+        let t = ((q-left)/span).clamp(0.0,1.0);
+        let z = if t==0.0 {zlo} else if t==1.0 {zhi} else {zlo+dz*t};
+        finite(z-profile.height_at(rho).ok_or(ContactError::ArithmeticRange)?)
+    };
+    // A single component spanning the whole profile can be optimized in
+    // signed coordinates directly, without splitting at the closest point.
+    if count==1 && pieces[0].lo==0.0 {
+        let q = match pieces[0].shape {
+            ComponentShape::Linear { slope: m } => {
+                if slope.abs()>=m { if slope>=0.0 {right} else {left} }
+                else if perpendicular==0.0 { 0.0 }
+                else {
+                    let k=slope/m;
+                    perpendicular*k/((1.0-k)*(1.0+k)).sqrt()
+                }
+            }
+            ComponentShape::Arc { core: 0.0, radius } => {
+                let reach=((radius-perpendicular).max(0.0)*(radius+perpendicular)).sqrt();
+                reach*(slope/slope.hypot(1.0))
+            }
+            _ => return Ok(None),
+        };
+        if q.is_nan() {return Ok(None);}
+        let best=evaluate(q.clamp(left,right))?;
+        let bounds=ContactBounds{lower:best-guard,upper:best+guard};
+        return Ok((bounds.upper-bounds.lower<=tolerance).then_some(bounds));
+    }
+    let rho_min = perpendicular.hypot(0.0_f64.clamp(left,right));
+    let rho_max = perpendicular.hypot(left.abs().max(right.abs()));
+    let mut best = f64::NEG_INFINITY;
+    for piece in &pieces[..count] {
+        if piece.hi < rho_min || piece.lo > rho_max || piece.hi < perpendicular { continue; }
+        let radial_to_u = |r:f64| ((r-perpendicular).max(0.0)*(r+perpendicular)).sqrt();
+        let ulo = radial_to_u(piece.lo.max(perpendicular));
+        let uhi = radial_to_u(piece.hi);
+        if !ulo.is_finite() || !uhi.is_finite() { return Ok(None); }
+        for sign in [-1.0_f64,1.0] {
+            let (slo,shi) = if sign>0.0 {(left.max(0.0),right)} else {((-right).max(0.0),-left)};
+            let a = slo.max(ulo);
+            let b = shi.min(uhi);
+            if a>b { continue; }
+            let k = sign*slope;
+            let u = if k<=0.0 { a } else {
+                match piece.shape {
+                    ComponentShape::Linear { slope: m } => {
+                        if k>=m { b }
+                        else if perpendicular==0.0 { a }
+                        else { (perpendicular*(k/m)/((1.0-k/m)*(1.0+k/m)).sqrt()).clamp(a,b) }
+                    }
+                    ComponentShape::Arc { core, radius } => {
+                        if core!=0.0 && perpendicular!=0.0 { return Ok(None); }
+                        let reach = if core==0.0 {
+                            ((radius-perpendicular).max(0.0)*(radius+perpendicular)).sqrt()
+                        } else { radius };
+                        (core+reach*(k/k.hypot(1.0))).clamp(a,b)
+                    }
+                }
+            };
+            // The stationary point clamped to the interval also covers
+            // junctions and clipped endpoints. Use the shared height function.
+            if u.is_nan() {return Ok(None);}
+            best=best.max(evaluate(sign*u)?);
+        }
+    }
+    if !best.is_finite() { return Ok(None); }
+    let bounds = ContactBounds { lower: best-guard, upper: best+guard };
+    if bounds.upper-bounds.lower > tolerance { return Ok(None); }
+    Ok(Some(bounds))
+}
+
 // On a line in the disk, radius is hypot(perpendicular, s-centre) and Z
 // is affine. The objective is concave, because the radial lower envelope
 // is convex and nondecreasing. All six shared profiles have that property,
@@ -33,6 +127,9 @@ fn line_max(profile: &CutterProfile, lo: f64, hi: f64, zlo: f64, zhi: f64,
     // interval-arithmetic guarantee for geometry predicates or sqrt at tangency.
     let guard = 128.0 * f64::EPSILON * scale;
     if guard > tolerance / 16.0 { return Err(ContactError::ArithmeticRange); }
+    if let Some(bounds) = analytic_line_max(profile,lo,hi,zlo,zhi,centre,perpendicular,tolerance,guard)? {
+        return Ok(bounds);
+    }
     let span = finite(hi-lo)?;
     let dz = finite(zhi-zlo)?;
     let z = |t: f64| if t == 0.0 { zlo } else if t == 1.0 { zhi } else { zlo + dz*t };
@@ -205,6 +302,27 @@ mod tests {
         assert!(b.upper-b.lower<=TOL,"{b:?}");
         assert!((b.upper-expected).abs()<=TOL+1e-9,"{b:?} expected {expected}");
         assert!(b.lower<=expected+1e-9 && b.upper>=expected-1e-9,"{b:?} expected {expected}");
+    }
+    #[test]fn analytic_components_on_radial_and_offset_lines(){
+        for c in cutters(){for allowance in [0.0,0.2]{
+            let p=CutterProfile::new(c,allowance).unwrap();
+            let r=p.radius();
+            for slope in [-5.0_f64,0.0,0.5,5.0]{
+                let result=analytic_line_max(&p,-r,r,10.-slope*r,10.+slope*r,0.,0.,TOL,1e-12).unwrap().unwrap();
+                assert!(result.upper-result.lower<=TOL);
+                for i in 0..=2000{
+                    let x=-r+2.*r*i as f64/2000.;
+                    let h=p.height_at(x.abs().min(r)).unwrap();
+                    assert!(10.+slope*x-h<=result.upper+1e-9);
+                }
+            }
+        }}
+        let p=CutterProfile::new(cutters()[1],0.2).unwrap();
+        let perp=0.7_f64;
+        let reach=((p.radius()-perp)*(p.radius()+perp)).sqrt();
+        let slope=1.7_f64;
+        let result=analytic_line_max(&p,-reach,reach,10.-slope*reach,10.+slope*reach,0.,perp,TOL,1e-12).unwrap().unwrap();
+        check(result,10.-3.0+reach*slope.hypot(1.0));
     }
     #[test]fn all_profiles_horizontal_and_allowance(){
         let t=[v(-10.,-10.,5.),v(10.,-10.,5.),v(0.,10.,5.)];
