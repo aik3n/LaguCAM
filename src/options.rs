@@ -155,6 +155,7 @@ struct Settings {
     work_units: crate::work_units::WorkUnits,
     geometry: GeometrySettings,
     memory: MemorySettings,
+    dynamic_lod: bool,
 }
 
 impl Default for Settings {
@@ -165,6 +166,7 @@ impl Default for Settings {
             work_units: crate::work_units::WorkUnits::Mm,
             geometry: GeometrySettings::default(),
             memory: MemorySettings::default(),
+            dynamic_lod: true,
         }
     }
 }
@@ -216,6 +218,10 @@ impl Options {
         self.error = result.err();
     }
 
+    pub fn dynamic_lod(&self) -> bool {
+        self.settings.dynamic_lod
+    }
+
     pub fn geometry_step_mm(&self) -> Option<f64> {
         self.settings.geometry.effective_step()
     }
@@ -265,6 +271,15 @@ impl Options {
                     self.save();
                 }
                 ui.small("El visor 3D conserva su fondo azul.");
+                ui.separator();
+                ui.heading("Visor 3D");
+                if ui.checkbox(&mut self.settings.dynamic_lod, "Nivel de detalle dinámico (LOD)")
+                    .on_hover_text("Reduce temporalmente los triángulos durante la navegación; no afecta al CAM.")
+                    .changed()
+                {
+                    self.save();
+                    ctx.request_repaint();
+                }
                 ui.separator();
                 ui.heading("Motor CAM");
                 let mut geometry = self.settings.geometry;
@@ -425,6 +440,16 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_lod_defaults_on_and_persists_off() {
+        let mut settings: Settings = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(settings.dynamic_lod);
+        assert!(Settings::default().dynamic_lod);
+        settings.dynamic_lod = false;
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(!restored.dynamic_lod);
+    }
+
+    #[test]
     fn default_theme_is_dark() {
         assert_eq!(Settings::default().theme, Theme::Dark);
     }
@@ -438,6 +463,7 @@ mod tests {
                 work_units: crate::work_units::WorkUnits::Mm,
                 geometry: GeometrySettings::default(),
                 memory: MemorySettings::default(),
+                dynamic_lod: true,
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();
@@ -488,6 +514,7 @@ mod tests {
                 work_units: crate::work_units::WorkUnits::Mm,
                 geometry: GeometrySettings::default(),
                 memory: MemorySettings::default(),
+                dynamic_lod: true,
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();

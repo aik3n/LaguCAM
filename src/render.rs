@@ -4,6 +4,37 @@ use crate::preview::PreviewMesh;
 use eframe::glow;
 use glam::{Mat4, Vec3};
 use glow::HasContext as _;
+use std::time::{Duration, Instant};
+
+const LOD_STRIDE: usize = 8;
+const LOD_CHUNK_TRIANGLES: usize = 65_536;
+const LOD_MIN_TRIANGLES: usize = 1_000_000;
+const LOD_SETTLE: Duration = Duration::from_millis(100);
+
+fn lod_index_count(triangles: usize) -> i32 {
+    (triangles.div_ceil(LOD_STRIDE) * 3) as i32
+}
+
+fn lod_indices() -> Vec<u32> {
+    (0..LOD_CHUNK_TRIANGLES).step_by(LOD_STRIDE)
+        .flat_map(|t| { let i = (t * 3) as u32; [i, i + 1, i + 2] })
+        .collect()
+}
+
+#[derive(Default)]
+struct MotionLod {
+    last_mvp: Option<[f32; 16]>,
+    last_motion: Option<Instant>,
+}
+
+impl MotionLod {
+    fn update(&mut self, mvp: [f32; 16], now: Instant) -> bool {
+        if self.last_mvp.replace(mvp).is_some_and(|old| old != mvp) {
+            self.last_motion = Some(now);
+        }
+        self.last_motion.is_some_and(|t| now.saturating_duration_since(t) < LOD_SETTLE)
+    }
+}
 
 struct GpuChunk {
     buffer: glow::Buffer,
@@ -125,6 +156,9 @@ impl SceneCache {
 pub struct Render3d {
     scene_cache: Option<SceneCache>,
     cache_disabled: bool,
+    motion_lod: MotionLod,
+    lod_buffer: Option<glow::Buffer>,
+    lod_unavailable: bool,
     program: glow::Program,
     model_color: [f32; 3],
     visual_transform: Mat4,
@@ -216,6 +250,9 @@ void main() {
             Ok(Self {
                 scene_cache: None,
                 cache_disabled: false,
+                motion_lod: MotionLod::default(),
+                lod_buffer: None,
+                lod_unavailable: false,
                 model_color: [160.0 / 255.0, 180.0 / 255.0, 150.0 / 255.0],
                 visual_transform: Mat4::IDENTITY,
                 program,
@@ -276,6 +313,37 @@ void main() {
         self.error.take()
     }
 
+    fn ensure_lod_buffer(&mut self, gl: &glow::Context) -> bool {
+        if self.lod_buffer.is_some() { return true; }
+        if self.lod_unavailable { return false; }
+        // Un unico EBO reutilizado en todos los bloques, sin duplicar vertices.
+        unsafe {
+            let buffer = match gl.create_buffer() {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    self.lod_unavailable = true;
+                    eprintln!("[VIEW LOD] Render completo: {error}");
+                    return false;
+                }
+            };
+            gl.bind_vertex_array(Some(self.vao));
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer));
+            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER,
+                bytemuck::cast_slice(&lod_indices()), glow::STATIC_DRAW);
+            let error = gl.get_error();
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            gl.bind_vertex_array(None);
+            if error != glow::NO_ERROR {
+                gl.delete_buffer(buffer);
+                self.lod_unavailable = true;
+                eprintln!("[VIEW LOD] Render completo (OpenGL 0x{error:04x})");
+                return false;
+            }
+            self.lod_buffer = Some(buffer);
+            true
+        }
+    }
+
     fn disable_cache(&mut self, gl: &glow::Context, error: String) {
         if let Some(cache) = self.scene_cache.take() { cache.destroy(gl); }
         self.cache_disabled = true;
@@ -296,7 +364,8 @@ void main() {
         pan: Vec3,
         projection: crate::navigation::Projection,
         target: CacheTarget,
-    ) {
+        force_full: bool,
+    ) -> bool {
         unsafe {
             if self.clear_requested || (self.finishing && self.pending.is_none()) {
                 if let Some(cache) = self.scene_cache.as_mut() { cache.key = None; }
@@ -357,8 +426,15 @@ void main() {
             let mvp = crate::navigation::view_projection_mode(
                 yaw, pitch, distance, aspect, pan, projection,
             );
+            let moving = self.motion_lod.update(mvp.to_cols_array(), Instant::now());
+            let reduced = moving && !force_full
+                && self.active.iter().all(|c| c.elements >= 0
+                    && c.elements as usize / 3 <= LOD_CHUNK_TRIANGLES)
+                && self.active.iter().map(|c| c.elements as usize / 3).sum::<usize>() >= LOD_MIN_TRIANGLES
+                && self.ensure_lod_buffer(gl);
             let mut capture_key = None;
-            if !self.cache_disabled && !self.active.is_empty() {
+            // Una imagen reducida nunca sustituye a la cache de calidad completa.
+            if !reduced && !self.cache_disabled && !self.active.is_empty() {
                 let [_, _, w, h] = target.clip;
                 if w > 0 && h > 0 {
                     let samples = gl.get_parameter_i32(glow::SAMPLES);
@@ -392,7 +468,7 @@ void main() {
                                     gl.depth_func(glow::LEQUAL);
                                     gl.disable(glow::CULL_FACE);
                                     gl.disable(glow::DEPTH_TEST);
-                                    return;
+                                    return false;
                                 }
                                 Err(error) => self.disable_cache(gl, error),
                             }
@@ -434,12 +510,21 @@ void main() {
                 gl.bind_vertex_array(Some(self.vao));
                 gl.enable_vertex_attrib_array(0);
                 gl.enable_vertex_attrib_array(1);
+                if reduced {
+                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, self.lod_buffer);
+                }
                 for chunk in &self.active {
                     gl.bind_buffer(glow::ARRAY_BUFFER, Some(chunk.buffer));
                     gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
                     gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
-                    gl.draw_arrays(glow::TRIANGLES, 0, chunk.elements);
+                    if reduced {
+                        gl.draw_elements(glow::TRIANGLES,
+                            lod_index_count(chunk.elements as usize / 3), glow::UNSIGNED_INT, 0);
+                    } else {
+                        gl.draw_arrays(glow::TRIANGLES, 0, chunk.elements);
+                    }
                 }
+                if reduced { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None); }
                 gl.bind_vertex_array(None);
             }
             gl.disable(glow::DEPTH_TEST);
@@ -451,12 +536,14 @@ void main() {
                     }
                 }
             }
+            reduced
         }
     }
 
     pub fn destroy(&mut self, gl: &glow::Context) {
         if let Some(cache) = self.scene_cache.take() { cache.destroy(gl); }
         unsafe {
+            if let Some(buffer) = self.lod_buffer.take() { gl.delete_buffer(buffer); }
             for chunk in self.active.drain(..).chain(self.staging.drain(..)) {
                 gl.delete_buffer(chunk.buffer);
             }
@@ -473,6 +560,34 @@ pub fn fit_distance(aspect: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lod_indices_preserve_complete_triangles_and_partial_chunks() {
+        let indices = lod_indices();
+        assert_eq!(indices.len(), lod_index_count(LOD_CHUNK_TRIANGLES) as usize);
+        for n in [0, 1, 7, 8, 9, 65_535, 65_536] {
+            let count = lod_index_count(n) as usize;
+            for (i, triangle) in indices[..count].chunks_exact(3).enumerate() {
+                let a = (i * LOD_STRIDE * 3) as u32;
+                assert_eq!(triangle, &[a, a + 1, a + 2]);
+                assert!((triangle[2] as usize) < n * 3);
+            }
+        }
+    }
+
+    #[test]
+    fn lod_settles_without_changing_camera() {
+        let mut lod = MotionLod::default();
+        let t = Instant::now();
+        let a = Mat4::IDENTITY.to_cols_array();
+        let mut b = a;
+        b[12] = 1.0;
+        assert!(!lod.update(a, t));
+        assert!(lod.update(b, t));
+        assert!(lod.update(b, t + Duration::from_millis(99)));
+        assert!(!lod.update(b, t + LOD_SETTLE));
+        assert!(lod.update(a, t + LOD_SETTLE));
+    }
+
     #[test]
     fn scene_cache_key_tracks_visual_changes() {
         let key = SceneKey {

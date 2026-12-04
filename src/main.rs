@@ -1477,6 +1477,7 @@ impl App {
         let marker_instances = self.project.model.as_ref().map_or_else(Vec::new, |model| {
             self.test_parallel.marker_instances_3d(model, &self.project)
         });
+        let lod_enabled = self.options.dynamic_lod();
         let picking = self.pending_pick.take();
         let pick_result = Arc::clone(&self.pick_result);
         let pick_ctx = ui.ctx().clone();
@@ -1502,12 +1503,16 @@ impl App {
                     mesh.set_model_color(model_color);
                     mesh.set_visual_transform(visual_transform);
                     let viewport = info.viewport_in_pixels();
-                    mesh.paint(painter.gl(), yaw, pitch, distance, aspect, pan, projection,
+                    let reduced = mesh.paint(painter.gl(), yaw, pitch, distance, aspect, pan, projection,
                         render::CacheTarget {
                             framebuffer: painter.intermediate_fbo(),
                             viewport: [viewport.left_px, viewport.from_bottom_px, viewport.width_px, viewport.height_px],
                             clip: [clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px],
-                        });
+                        }, picking.is_some() || !lod_enabled);
+                    if reduced {
+                        // Asegurar la recuperacion de calidad al cesar el movimiento.
+                        pick_ctx.request_repaint_after(Duration::from_millis(100));
+                    }
                 }
                 // Consultar la escena renderizada: no se relee el fichero ni se
                 // inspeccionan triángulos desde la UI. Solo una vez por clic sobre el modelo.
