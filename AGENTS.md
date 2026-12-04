@@ -33,6 +33,15 @@ Estas reglas se aplican a cualquier chat nuevo. La autoridad sobre alcance, acep
 - Centralizar las tareas explícitas cancelables en un componente de ventana compartido: importación STL modal, cálculo CAM no modal, progreso medido o indicador indeterminado y botón textual Cancelar. La barra inferior de altura estable informa del procesamiento interno (incluida la simulación), sin botones de cancelación duplicados.
 - Documentar únicamente **el estado y el objetivo vigentes**, no el historial de iteraciones. Git conserva la historia.
 
+## Ciclo de trabajo con IA y control de calidad
+
+- Una tarea concreta por iteración. Acordar alcance y criterio de aceptación; no reabrir decisiones cerradas sin evidencia de defecto. Separar nuevas funcionalidades de correcciones y optimizaciones no relacionadas.
+- Antes de editar, verificar commit y código real, y consultar contratos. No pedir de nuevo datos ya disponibles. Si la copia local contiene parches no publicados, confirmar sus archivos o consolidar la versión antes de editar los mismos módulos.
+- Entregar en la misma respuesta un artefacto real y accesible, no un anuncio de trabajo futuro. Verificar existencia, contenido, nombre y ruta exacta antes de enlazar. Si falta capacidad de ejecución, declarar qué no se realizó; no repetir respuestas de planificación sin una entrega útil. Nunca afirmar que un parche o un test existe sin evidencia.
+- Parches pequeños con preflight de todos los archivos antes de escribir, control de versión y anclajes inequívocos, `-CheckOnly` sin escritura. Mostrar comandos de aplicación y pruebas y el criterio concreto para aceptar el cambio. El usuario conserva control de Git y de la ejecución local.
+- Validación: primero compilación/tests aplicables; después prueba funcional y comparación A/B con mismos parámetros cuando corresponda. Si falla, resolver la causa antes de añadir funcionalidades. No confundir validación estructural, visual, rendimiento, equivalencia numérica o seguridad de máquina.
+- Al aceptar un cambio, consolidar mediante Git y actualizar documentación únicamente si cambian decisiones, capacidades o prioridades. Abrir chat nuevo al cambiar de etapa o si se pierde contexto; no depender de memoria conversacional para reconstruir el código. Usar README, AGENTS, CONTEXTO y contratos como fuente de relevo.
+
 ## Relevo a otro chat
 
 Al empezar un chat nuevo, aportar el repositorio y, si procede, el SHA actual. La nueva sesión debe comenzar por `docs/CONTEXTO.md`, inspeccionar los archivos afectados y comprobar las diferencias respecto a la copia local antes de generar parches.

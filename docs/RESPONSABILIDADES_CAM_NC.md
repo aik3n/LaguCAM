@@ -38,6 +38,14 @@ Este documento especifica **responsabilidades**, no certifica su cumplimiento fu
 - Ofrece **resultado final** y **reproducción progresiva**, usando el mismo motor, sin alterar G-code ni trayectoria.
 - No representa socavados ni colisiones completas de herramienta, mango, portaherramientas, fijaciones o máquina. No es una herramienta de certificación CNC.
 
+## C6a. Estado de material para planificación CAM (objetivo, no implementado íntegramente)
+
+- Modelo objetivo y bruto inicial son referencias inmutables. El estado Heightfield restante es mutable, con procedencia, resolución y herramienta nominal identificables; nunca se ajusta al objetivo para ocultar eliminación excesiva.
+- Las estrategias dependientes reciben estados de material de operaciones anteriores activas y ordenadas. El planificador conserva el orden y enlaces; no modifica cortes para resolver estados de material.
+- Compartir el núcleo de barrido entre adaptador CAM y adaptador de simulación NC. La estimación CAM usa trayectorias neutrales planificadas; la simulación del NC definitivo usa exclusivamente movimientos interpretados y herramientas resueltas. No sustituir una por otra ni presentar sus diferencias como certificación de seguridad.
+- El sobrematerial y Offset Z pertenecen al cálculo de trayectoria; no inflar la herramienta real usada para retirar material. Una altura restante inferior al objetivo es sobremecanizado, no un valor que deba corregirse artificialmente. El mapa firmado de desviación vertical es diagnóstico 2,5D; material adicional durante desbaste puede ser intencional.
+- Los cambios de entradas invalidan estados derivados según dependencias explícitas; cancelación o error no publican material parcial como resultado válido. Acotar memoria y conservar determinismo. La simulación no acredita colisiones físicas ni accesibilidad 3D completa.
+
 ## C7. Verificador NC
 
 - Evalúa exclusivamente comprobaciones **implementadas**, devuelve errores, advertencias e información referenciados a movimientos u operaciones cuando sea posible.
