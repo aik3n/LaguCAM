@@ -1,7 +1,7 @@
 //! Shared cell-envelope geometry and point contacts (not NC verification).
 //! Coordinates are in the physical model frame; no UI or toolpath dependency.
 use super::{contact_solver::CutterGeometry, stl::GeometryAffine, zgrid_tool::{self,Kernel}};
-use std::{fs::{File,OpenOptions},io::{BufReader,Read,Seek,SeekFrom},path::Path,sync::atomic::{AtomicBool,Ordering},time::{Instant,SystemTime}};
+use std::{fs::{File,OpenOptions},io::{BufReader,Read,Seek,SeekFrom},path::Path,sync::atomic::{AtomicBool,AtomicU32,Ordering},time::{Instant,SystemTime}};
 fn check_cancel(cancel:Option<&AtomicBool>)->Result<(),String>{
     if cancel.is_some_and(|c|c.load(Ordering::Relaxed)){Err("Calculo cancelado".into())}else{Ok(())}
 }
@@ -154,25 +154,118 @@ impl Grid {
     }
     #[cfg(test)]
     fn raster(&mut self,p:[P;3])->Result<u64,String>{self.raster_impl(p,None)}
-    fn raster_impl(&mut self,mut p:[P;3],cancel:Option<&AtomicBool>)->Result<u64,String>{
-        for v in &mut p {v.x=(v.x-self.origin[0])/self.step;v.y=(v.y-self.origin[1])/self.step; if !v.x.is_finite()||!v.y.is_finite(){return Err("Coordenadas fuera de rango".into());}}
+    fn raster_impl(&mut self,p:[P;3],cancel:Option<&AtomicBool>)->Result<u64,String>{
+        let (origin,step,nx,ny)=(self.origin,self.step,self.nx,self.ny);
+        Self::raster_cells(p,origin,step,nx,ny,cancel,|i,f| self.z[i]=self.z[i].max(f))
+    }
+
+    // Both execution modes use exactly the same polygon clipping and rounding.
+    fn raster_cells(mut p:[P;3],origin:[f64;2],step:f64,nx:usize,ny:usize,
+        cancel:Option<&AtomicBool>,mut update:impl FnMut(usize,f32))->Result<u64,String>{
+        for v in &mut p {v.x=(v.x-origin[0])/step;v.y=(v.y-origin[1])/step; if !v.x.is_finite()||!v.y.is_finite(){return Err("Coordenadas fuera de rango".into());}}
         let lo=|axis:usize|p.iter().map(|v|if axis==0{v.x}else{v.y}).fold(f64::INFINITY,f64::min);
         let hi=|axis:usize|p.iter().map(|v|if axis==0{v.x}else{v.y}).fold(f64::NEG_INFINITY,f64::max);
         let range=|axis:usize,n:usize|{let a=(lo(axis).ceil()-1.).clamp(0.,(n-1) as f64) as usize;let b=hi(axis).floor().clamp(0.,(n-1) as f64) as usize;a..=b};
         let zero=P{x:0.,y:0.,z:0.};let mut a=[zero;12];let mut b=[zero;12];let mut c=[zero;12];let mut d=[zero;12];let mut visits=0u64;
-        for y in range(1,self.ny){
+        for y in range(1,ny){
             check_cancel(cancel)?;
             let n=clip(&p,&mut a,1,y as f64,true);let n=clip(&a[..n],&mut b,1,y as f64+1.,false);if n==0{continue;}
             let min=b[..n].iter().map(|v|v.x).fold(f64::INFINITY,f64::min);let max=b[..n].iter().map(|v|v.x).fold(f64::NEG_INFINITY,f64::max);
-            let x0=(min.ceil()-1.).clamp(0.,(self.nx-1) as f64) as usize;let x1=max.floor().clamp(0.,(self.nx-1) as f64) as usize;
+            let x0=(min.ceil()-1.).clamp(0.,(nx-1) as f64) as usize;let x1=max.floor().clamp(0.,(nx-1) as f64) as usize;
             for x in x0..=x1 {
                 if x%1024==0 {check_cancel(cancel)?;}
                 let m=clip(&b[..n],&mut c,0,x as f64,true);let m=clip(&c[..m],&mut d,0,x as f64+1.,false);if m==0{continue;}
                 let h=d[..m].iter().map(|v|v.z).fold(f64::NEG_INFINITY,f64::max);let mut f=h as f32;
                 if (f as f64)<h {f=f.next_up();} if !f.is_finite(){return Err("Altura fuera de rango".into());}
-                let i=y*self.nx+x;self.z[i]=self.z[i].max(f);visits+=1;
+                // Canonical zero makes the maximum independent of arrival order.
+                if f==0.0 {f=0.0;}
+                update(y*nx+x,f);visits+=1;
             }
         } Ok(visits)
+    }
+}
+// One bounded input batch; the existing CAM workspace covers the raw records
+// (3.125 MiB), reader and up to eight 2 MiB worker stacks. No second grid.
+const RASTER_BATCH: usize = 65_536;
+
+fn atomic_height_max(cell:&AtomicU32, value:f32) {
+    let mut old=cell.load(Ordering::Relaxed);
+    // Compare floats, not their unsigned representation (negative heights).
+    while value>f32::from_bits(old) {
+        match cell.compare_exchange_weak(old,value.to_bits(),Ordering::Relaxed,Ordering::Relaxed) {
+            Ok(_)=>break,
+            Err(actual)=>old=actual,
+        }
+    }
+}
+
+impl Grid {
+    fn raster_workers(&self, requested:usize, count:usize)->usize {
+        // Avoid an invalid atomic view on platforms with different alignment.
+        if std::mem::size_of::<AtomicU32>()!=std::mem::size_of::<f32>()
+            || (self.z.as_ptr() as usize)%std::mem::align_of::<AtomicU32>()!=0
+            || std::mem::size_of::<f32>()%std::mem::align_of::<AtomicU32>()!=0 {
+            return 1;
+        }
+        requested.clamp(1,8).min(count.max(1))
+    }
+
+    fn raster_batch(&mut self, records:&[u8], affine:Option<GeometryAffine>,
+        cancel:&AtomicBool, requested:usize)->Result<u64,String>{
+        if records.len()%50!=0 {return Err("Bloque STL incompleto".into());}
+        check_cancel(Some(cancel))?;
+        let count=records.len()/50;
+        if count==0 {return Ok(0);}
+        let workers=self.raster_workers(requested,count);
+        if workers==1 {
+            let mut visits=0u64;
+            for record in records.chunks_exact(50) {
+                check_cancel(Some(cancel))?;
+                visits=visits.checked_add(self.raster_impl(transformed_triangle(record.try_into().unwrap(),affine)?,Some(cancel))?)
+                    .ok_or("Contador fuera de rango")?;
+            }
+            return Ok(visits);
+        }
+        let (origin,step,nx,ny)=(self.origin,self.step,self.nx,self.ny);
+        // SAFETY: size/alignment checked above; all f32 bit patterns are valid.
+        // The exclusive borrow of self lasts until all scoped workers join.
+        // During that interval the cells are accessed only through AtomicU32.
+        // No non-atomic access or reallocation can occur; Relaxed is sufficient
+        // for independent maxima and thread join publishes the completed grid.
+        let cells=unsafe {std::slice::from_raw_parts(self.z.as_mut_ptr().cast::<AtomicU32>(),self.z.len())};
+        let chunk_records=count.div_ceil(workers);
+        std::thread::scope(|scope|->Result<u64,String>{
+            let mut handles=Vec::with_capacity(workers);
+            let mut error=None;
+            for chunk in records.chunks(chunk_records*50) {
+                match std::thread::Builder::new().stack_size(2*1024*1024).spawn_scoped(scope,move ||->Result<u64,String>{
+                    let mut visits=0u64;
+                    for record in chunk.chunks_exact(50) {
+                        check_cancel(Some(cancel))?;
+                        let p=transformed_triangle(record.try_into().unwrap(),affine)?;
+                        let n=Self::raster_cells(p,origin,step,nx,ny,Some(cancel),|i,f|atomic_height_max(&cells[i],f))?;
+                        visits=visits.checked_add(n).ok_or("Contador fuera de rango")?;
+                    }
+                    Ok(visits)
+                }) {
+                    Ok(handle)=>handles.push(handle),
+                    Err(e)=>{error=Some(format!("No se pudo iniciar trabajador raster Z-grid: {e}"));break;}
+                }
+            }
+            let mut visits=0u64;
+            // Join every worker even after an error; never expose a partial grid.
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(n))=>match visits.checked_add(n) {
+                        Some(sum)=>visits=sum,
+                        None=>{if error.is_none(){error=Some("Contador fuera de rango".into());}}
+                    },
+                    Ok(Err(e))=>{if error.is_none(){error=Some(e);}},
+                    Err(_)=>{if error.is_none(){error=Some("Trabajador raster Z-grid termino inesperadamente".into());}},
+                }
+            }
+            match error {Some(e)=>Err(e),None=>Ok(visits)}
+        })
     }
 }
 // The axis remains at the requested XY. Only the tool's lower envelope
@@ -415,6 +508,10 @@ impl GridSource {
         if meta.len()!=self.len||meta.modified().map_err(|e|e.to_string())?!=self.modified{return Err("STL cambiado".into());}Ok(())
     }
     pub fn open(path:&Path,step:f64,budget:usize,affine:Option<GeometryAffine>,cancel:&AtomicBool)->Result<Self,String>{
+        Self::open_with_workers(path,step,budget,affine,cancel,1)
+    }
+    /// `budget` covers grid/index; the caller separately reserves raster workspace.
+    pub fn open_with_workers(path:&Path,step:f64,budget:usize,affine:Option<GeometryAffine>,cancel:&AtomicBool,requested:usize)->Result<Self,String>{
     if !step.is_finite()||step<=0.0||affine.is_some_and(|a|!a.is_finite()){return Err("Paso o transformacion invalidos".into());}
     check_cancel(Some(cancel))?;
     let start=Instant::now();let mut opts=OpenOptions::new();opts.read(true);
@@ -432,10 +529,28 @@ impl GridSource {
     let scan_diagnostics = format!("[ZGRID] triangles={count} step={step} bounds={lo:?}..{hi:?} nx={} ny={} bytes={} scan_s={scan:.6}",grid.nx,grid.ny,grid.z.capacity()*4);
     eprintln!("{scan_diagnostics}");
     r.seek(SeekFrom::Start(84)).map_err(|e|e.to_string())?;let t=Instant::now();let mut visits=0u64;
+    let raster_workers=grid.raster_workers(requested,count);
+    if raster_workers==1 {
     for i in 0..count{if i%4096==0{check_cancel(Some(cancel))?;}r.read_exact(&mut rec).map_err(|e|e.to_string())?;visits=visits.checked_add(grid.raster_impl(transformed_triangle(&rec,affine)?,Some(cancel))?).ok_or("Contador fuera de rango")?;if (i+1)%5_000_000==0{eprintln!("[ZGRID] processed={}",i+1);}}
+    } else {
+        let batch_bytes=count.min(RASTER_BATCH)*50;
+        let mut records=Vec::new();
+        records.try_reserve_exact(batch_bytes).map_err(|_|"Memoria insuficiente para bloque STL")?;
+        records.resize(batch_bytes,0u8);
+        let mut done=0usize;
+        while done<count {
+            check_cancel(Some(cancel))?;
+            let n=(count-done).min(RASTER_BATCH);
+            let batch=&mut records[..n*50];
+            r.read_exact(batch).map_err(|e|e.to_string())?;
+            visits=visits.checked_add(grid.raster_batch(batch,affine,cancel,raster_workers)?).ok_or("Contador fuera de rango")?;
+            let previous=done;done+=n;
+            if done/5_000_000!=previous/5_000_000 {eprintln!("[ZGRID] processed={done}");}
+        }
+    }
     let raster=t.elapsed().as_secs_f64();let after=r.get_ref().metadata().map_err(|e|e.to_string())?;if after.len()!=meta.len()||after.modified().map_err(|e|e.to_string())?!=modified{return Err("STL cambiado".into());}
     let mut filled=0;let mut zmin=f32::INFINITY;let mut zmax=f32::NEG_INFINITY;for (i,&z) in grid.z.iter().enumerate(){if i%65536==0{check_cancel(Some(cancel))?;}if z.is_finite(){filled+=1;zmin=zmin.min(z);zmax=zmax.max(z);}}
-    let raster_diagnostics = format!("[ZGRID PERF] filled={filled} empty={} cell_visits={visits} zmin={zmin} zmax={zmax} raster_s={raster:.6} total_s={:.6}",grid.z.len()-filled,start.elapsed().as_secs_f64());
+    let raster_diagnostics = format!("[ZGRID PERF] filled={filled} empty={} cell_visits={visits} zmin={zmin} zmax={zmax} raster_s={raster:.6} total_s={:.6} raster_workers={raster_workers}",grid.z.len()-filled,start.elapsed().as_secs_f64());
     eprintln!("{raster_diagnostics}");
 
     let hierarchy_start=Instant::now();
@@ -453,6 +568,37 @@ impl GridSource {
 mod tests {
 use super::*;
 fn p(x:f64,y:f64,z:f64)->P{P{x,y,z}}
+#[test]fn raster_workers_match_all_cells_and_visits(){
+    let mut records=Vec::new();
+    for i in 0..37 {
+        let x=(i%7) as f32*0.25;
+        let y=(i%5) as f32*0.25;
+        let z=(i%11) as f32-6.0;
+        let points=[[x,y,z],[x+0.5,y,z+0.25],[x,y+0.5,z-0.125]];
+        records.extend_from_slice(&[0u8;12]);
+        for point in points {for v in point {records.extend_from_slice(&v.to_le_bytes());}}
+        records.extend_from_slice(&[0u8;2]);
+    }
+    // Vertical face, boundary and signed zero.
+    for points in [[[1.0f32,1.0,-0.0],[1.0,1.0,0.0],[1.0,1.5,-1.0]],
+                   [[0.0,0.0,-0.0],[0.25,0.0,-0.0],[0.0,0.25,-0.0]]] {
+        records.extend_from_slice(&[0u8;12]);
+        for point in points {for v in point {records.extend_from_slice(&v.to_le_bytes());}}
+        records.extend_from_slice(&[0u8;2]);
+    }
+    let cancel=AtomicBool::new(false);
+    let mut reference=Grid::new([0.,0.],[3.,3.],0.125,65536).unwrap();
+    let expected=reference.raster_batch(&records,None,&cancel,1).unwrap();
+    for workers in [2,4,8] {
+        let mut actual=Grid::new([0.,0.],[3.,3.],0.125,65536).unwrap();
+        let mut visits=0;
+        for batch in records.chunks(13*50) {visits+=actual.raster_batch(batch,None,&cancel,workers).unwrap();}
+        assert_eq!(visits,expected);
+        assert_eq!(actual.z.iter().map(|v|v.to_bits()).collect::<Vec<_>>(),reference.z.iter().map(|v|v.to_bits()).collect::<Vec<_>>());
+    }
+    cancel.store(true,Ordering::Relaxed);
+    assert!(reference.raster_batch(&records,None,&cancel,8).is_err());
+}
 #[test]fn slope_and_empty(){let mut g=Grid::new([0.,0.],[3.,3.],1.,1024).unwrap();g.raster([p(0.,0.,0.),p(2.,0.,2.),p(0.,2.,0.)]).unwrap();assert_eq!(g.z[0],1.);assert_eq!(g.z[1],2.);assert_eq!(g.z[8],f32::NEG_INFINITY);}
 #[test]fn vertical_and_tiny(){let mut g=Grid::new([0.,0.],[2.,2.],1.,1024).unwrap();g.raster([p(0.2,0.2,1.),p(0.2,0.2,9.),p(0.2,0.3,2.)]).unwrap();assert_eq!(g.z[0],9.);g.raster([p(1.1,1.1,5.),p(1.2,1.1,5.),p(1.1,1.2,5.)]).unwrap();assert_eq!(g.z[3],5.);}
 #[test]fn contact_plane_and_edge(){

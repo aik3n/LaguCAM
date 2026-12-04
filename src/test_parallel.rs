@@ -753,7 +753,11 @@ fn compute_zgrid(
     // Un mismo presupuesto para matrices, rejilla y buffers de origen.
     let grid_budget = engine_budget.checked_sub(bank.bytes()).and_then(|b| b.checked_sub(workspace))
         .ok_or("Presupuesto Z-grid excedido")?;
-    let source = GridSource::open(path, step, grid_budget, affine, cancelled)?;
+    let source = if requested<=1 {
+        GridSource::open(path, step, grid_budget, affine, cancelled)?
+    } else {
+        GridSource::open_with_workers(path, step, grid_budget, affine, cancelled, requested)?
+    };
     if source.source_len() != expected_size || source.triangles() != expected_triangles as usize {
         return Err("El STL no coincide con el modelo abierto".into());
     }
