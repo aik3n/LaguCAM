@@ -1261,11 +1261,7 @@ impl App {
             } else if self.test_parallel.calculation_message().starts_with("ERROR") {
                 ui.colored_label(egui::Color32::RED, self.test_parallel.calculation_message());
             }
-            if self.is_dirty() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.colored_label(egui::Color32::YELLOW, "Cambios sin guardar");
-                });
-            }
+
         });
     }
 
@@ -1343,10 +1339,10 @@ impl App {
                     } else if done >= total {
                         ui.label("Finalizando…");
                     } else if let Some(eta) = self.test_parallel.calculation_eta_seconds() {
-                        ui.label(format!("Tiempo restante estimado: {:02}:{:02}:{:02}",
+                        ui.label(format!("ETA: {:02}:{:02}:{:02}",
                             eta / 3600, (eta / 60) % 60, eta % 60));
                     } else {
-                        ui.label("Tiempo restante: estimando…");
+                        ui.label("ETA: estimando…");
                     }
                 }
                 if !detail.is_empty() { ui.label(&detail); }
@@ -1935,6 +1931,25 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
         self.show_processing(ui.ctx());
+        let name = self.project_path.as_deref()
+            .and_then(|path| path.file_stem())
+            .map(|name| name.to_string_lossy());
+        let dirty = self.is_dirty();
+        let title = format!("LaguCAM - {}{}",
+            if dirty { "* " } else { "" },
+            name.as_deref().unwrap_or("Sin título"));
+        let title_id = egui::Id::new("lagucam_native_window_title");
+        let changed = ui.ctx().data_mut(|data| {
+            if data.get_temp::<String>(title_id).as_ref() == Some(&title) {
+                false
+            } else {
+                data.insert_temp(title_id, title.clone());
+                true
+            }
+        });
+        if changed {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
         if !self.busy() && self.batch_calculation.is_none() && self.pending_cam_command.is_none()
             && !self.ask_unsaved {
             self.test_parallel.show_calculation_report(ui.ctx());
@@ -1960,13 +1975,13 @@ fn main() -> eframe::Result {
         depth_buffer: 24,
         multisampling: 4,
         viewport: egui::ViewportBuilder::default()
-            .with_title("LaguCAM - STL Viewer")
+            .with_title("LaguCAM")
             .with_inner_size([1280.0, 800.0])
             .with_maximized(true),
         ..Default::default()
     };
     eframe::run_native(
-        "LaguCAM - STL Viewer",
+        "LaguCAM",
         options,
         Box::new(|cc| {
             App::new(cc)
