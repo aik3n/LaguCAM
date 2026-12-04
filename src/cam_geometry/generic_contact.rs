@@ -112,7 +112,13 @@ fn edge_max(a: Vec3, b: Vec3, profile: &CutterProfile, tolerance: f64) -> Result
     line_max(profile,lo,hi,finite(z_at(lo))?,finite(z_at(hi))?,centre,perpendicular,tolerance).map(Some)
 }
 
-fn cross(ax:f64,ay:f64,bx:f64,by:f64)->f64 { ax.mul_add(by,-ay*bx) }
+fn cross(ax:f64,ay:f64,bx:f64,by:f64)->f64 {
+    // Compensate both products symmetrically. A single FMA subtracting
+    // a rounded product can give a nonzero determinant for identical vectors.
+    let p = ax*by;
+    let q = ay*bx;
+    (p-q) + (ax.mul_add(by,-p) - ay.mul_add(bx,-q))
+}
 
 // Clip s*d, s>=0, against the three oriented face half-planes, then
 // interpolate Z using the plane's barycentric coordinates. Any maximum
@@ -120,6 +126,12 @@ fn cross(ax:f64,ay:f64,bx:f64,by:f64)->f64 { ax.mul_add(by,-ay*bx) }
 // is maximal in the gradient direction. A constant-Z face only needs
 // the origin if it lies inside, or the boundary otherwise.
 fn face_max(p:[Vec3;3], profile:&CutterProfile, tolerance:f64)->Result<Option<ContactBounds>,ContactError>{
+    // If two projected vertices coincide, the whole projection is a segment.
+    // The upper envelope of a vertical or collapsed triangle is on its edges.
+    if (0..3).any(|i| {
+        let a=p[i]; let b=p[(i+1)%3];
+        a.x==b.x && a.y==b.y
+    }) { return Ok(None); }
     let a=p[0];
     let e1=(finite(p[1].x-a.x)?,finite(p[1].y-a.y)?,finite(p[1].z-a.z)?);
     let e2=(finite(p[2].x-a.x)?,finite(p[2].y-a.y)?,finite(p[2].z-a.z)?);
@@ -263,6 +275,30 @@ mod tests {
             let b=continuous_tip_bounds_triangle(s,1000.,-2000.,&p,TOL).unwrap().unwrap();
             assert!((a.upper+100.-b.upper).abs()<=2.*TOL);
         }
+    }
+    #[test]fn repeated_projected_vertices_are_edges_not_faces(){
+        let a=v(95.44955347036498,23.894226953005088,30.869546681640674);
+        let b=v(95.33752706208863,23.72409755326825,31.025805855960805);
+        let x=95.41740046421823;
+        let y=23.863677907173386;
+        let dx=b.x-a.x; let dy=b.y-a.y;
+        assert_eq!(cross(dx,dy,dx,dy),0.0);
+        for c in cutters(){
+            // Same XY as b, different Z: a vertical projected edge.
+            let high=v(b.x,b.y,b.z+0.5);
+            let low=v(b.x,b.y,b.z-0.5);
+            for allowance in [0.0,0.2]{
+                let p=CutterProfile::new(c,allowance).unwrap();
+                let expected=continuous_tip_bounds_triangle([a,high,high],x,y,&p,TOL).unwrap().unwrap();
+                for tri in [[a,low,high],[high,a,low],[low,high,a],[high,low,a]] {
+                    let result=continuous_tip_bounds_triangle(tri,x,y,&p,TOL).unwrap().unwrap();
+                    assert!((result.upper-expected.upper).abs()<=2.0*TOL);
+                }
+                assert_eq!(continuous_tip_bounds_triangle([a,b,b],x+100.,y,&p,TOL).unwrap(),None);
+            }
+        }
+        let p=CutterProfile::new(CutterGeometry::BallNose{diameter_model:0.1},0.0).unwrap();
+        check(continuous_tip_bounds_triangle([a,b,b],x,y,&p,TOL).unwrap().unwrap(),30.914413102525323);
     }
     #[test]fn invalid_inputs_and_tangency(){
         let p=CutterProfile::new(cutters()[0],0.).unwrap();
