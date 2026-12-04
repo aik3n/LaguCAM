@@ -21,6 +21,44 @@ fn merge(best: &mut Option<ContactBounds>, next: ContactBounds) {
     });
 }
 
+// The derivative of z(u)-h(hypot(p,u)) is nonincreasing on an
+// outward circular component. Compare its sign without dividing by the
+// square root at tangency. None means numerically ambiguous: use fallback.
+fn displaced_arc_sign(u: f64, p: f64, core: f64, radius: f64, k: f64) -> Option<i8> {
+    let rho = p.hypot(u);
+    if !rho.is_finite() || rho <= 0.0 { return None; }
+    let v = ((rho-core)/radius).clamp(0.0,1.0);
+    let lhs = k*((1.0-v)*(1.0+v)).sqrt();
+    let rhs = v*(u/rho);
+    if !lhs.is_finite() || !rhs.is_finite() { return None; }
+    let uncertainty = 64.0*f64::EPSILON*lhs.abs().max(rhs.abs()).max(1.0);
+    if lhs-rhs > uncertainty { Some(1) }
+    else if rhs-lhs > uncertainty { Some(-1) }
+    else { None }
+}
+
+// Return a feasible position and an upper bound on the loss from the
+// maximum. On [a,b], Z increases by k*(b-a) and the height is nondecreasing.
+// This bound does not assume a converged Newton iterate or sample the tool.
+fn displaced_arc_max(mut a: f64, mut b: f64, p: f64, core: f64,
+    radius: f64, k: f64, tolerance: f64) -> Option<(f64,f64)> {
+    if a==b { return Some((a,0.0)); }
+    if displaced_arc_sign(a,p,core,radius,k)==Some(-1) { return Some((a,0.0)); }
+    if displaced_arc_sign(b,p,core,radius,k)==Some(1) { return Some((b,0.0)); }
+    for _ in 0..64 {
+        let gap = (k*(b-a)).next_up();
+        if gap <= tolerance/4.0 { return Some((a,gap)); }
+        let mid = a+(b-a)*0.5;
+        if !(a<mid && mid<b) { return None; }
+        match displaced_arc_sign(mid,p,core,radius,k)? {
+            1 => a=mid,
+            -1 => b=mid,
+            _ => return None,
+        }
+    }
+    None
+}
+
 // Maximize on each component of the clipped line. The line coordinate u
 // is measured away from the closest point to the tool axis, on either
 // side. Straight meridians and centred arcs have closed-form stationary
@@ -75,6 +113,7 @@ fn analytic_line_max(profile: &CutterProfile, lo: f64, hi: f64,
     let rho_min = perpendicular.hypot(0.0_f64.clamp(left,right));
     let rho_max = perpendicular.hypot(left.abs().max(right.abs()));
     let mut best = f64::NEG_INFINITY;
+    let mut extra = 0.0_f64;
     for piece in &pieces[..count] {
         if piece.hi < rho_min || piece.lo > rho_max || piece.hi < perpendicular { continue; }
         let radial_to_u = |r:f64| ((r-perpendicular).max(0.0)*(r+perpendicular)).sqrt();
@@ -95,7 +134,14 @@ fn analytic_line_max(profile: &CutterProfile, lo: f64, hi: f64,
                         else { (perpendicular*(k/m)/((1.0-k/m)*(1.0+k/m)).sqrt()).clamp(a,b) }
                     }
                     ComponentShape::Arc { core, radius } => {
-                        if core!=0.0 && perpendicular!=0.0 { return Ok(None); }
+                        if core!=0.0 && perpendicular!=0.0 {
+                            let Some((u,loss)) = displaced_arc_max(a,b,perpendicular,core,radius,k,tolerance) else {
+                                return Ok(None);
+                            };
+                            extra = extra.max(loss);
+                            best = best.max(evaluate(sign*u)?);
+                            continue;
+                        }
                         let reach = if core==0.0 {
                             ((radius-perpendicular).max(0.0)*(radius+perpendicular)).sqrt()
                         } else { radius };
@@ -110,7 +156,7 @@ fn analytic_line_max(profile: &CutterProfile, lo: f64, hi: f64,
         }
     }
     if !best.is_finite() { return Ok(None); }
-    let bounds = ContactBounds { lower: best-guard, upper: best+guard };
+    let bounds = ContactBounds { lower: best-guard, upper: (best+guard+extra).next_up() };
     if bounds.upper-bounds.lower > tolerance { return Ok(None); }
     Ok(Some(bounds))
 }
@@ -322,6 +368,28 @@ mod tests {
         let slope=1.7_f64;
         let result=analytic_line_max(&p,-reach,reach,10.-slope*reach,10.+slope*reach,0.,perp,TOL,1e-12).unwrap().unwrap();
         check(result,10.-3.0+reach*slope.hypot(1.0));
+    }
+    #[test]fn displaced_arc_matches_known_stationary_point_and_endpoints(){
+        for (c,allowance,core,radius) in [
+            (cutters()[1],0.5,0.5_f64,3.0_f64),
+            (cutters()[2],0.0,2.5_f64,0.5_f64),
+            (cutters()[2],0.5,3.0_f64,0.5_f64),
+        ] {
+            let profile=CutterProfile::new(c,allowance).unwrap();
+            let p=core*0.8;
+            let rho=core+radius*0.4;
+            let u=((rho-p)*(rho+p)).sqrt();
+            let d=rho-core;
+            let k=d*u/(rho*((radius-d)*(radius+d)).sqrt());
+            let reach=((profile.radius()-p)*(profile.radius()+p)).sqrt();
+            for (lo,hi,expected_u) in [(0.0,reach,u),(0.0,u*0.8,u*0.8),((u+reach)*0.5,reach,(u+reach)*0.5)] {
+                let expected=10.0+k*expected_u-profile.height_at(p.hypot(expected_u)).unwrap();
+                let b=analytic_line_max(&profile,lo,hi,10.0+k*lo,10.0+k*hi,0.0,p,TOL,1e-12).unwrap().unwrap();
+                check(b,expected);
+                let reverse=analytic_line_max(&profile,-hi,-lo,10.0+k*hi,10.0+k*lo,0.0,p,TOL,1e-12).unwrap().unwrap();
+                check(reverse,expected);
+            }
+        }
     }
     #[test]fn all_profiles_horizontal_and_allowance(){
         let t=[v(-10.,-10.,5.),v(10.,-10.,5.),v(0.,10.,5.)];

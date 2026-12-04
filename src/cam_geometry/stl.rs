@@ -546,6 +546,19 @@ impl FileBvh {
         Ok(report)
     }
 
+    // Retain the protected source and shared index, not the reading cache.
+    pub(crate) fn release_read_cache(&mut self) {
+        self.block_cache = None;
+        self.g16_budget = None;
+    }
+
+    pub(crate) fn prepare_reuse(&mut self, cache_bytes: usize, budget: usize)
+        -> Result<G16MemoryEstimate, StlBvhError> {
+        self.check_source()?;
+        self.release_read_cache();
+        self.configure_g16_auto_cache(cache_bytes, budget)
+    }
+
     /// P04: repartir el presupuesto de cache y trabajo sin reconstruir el indice.
     /// Cada handle Windows tiene su propia posicion de lectura; no usar File::try_clone.
     pub(crate) fn split_workers(

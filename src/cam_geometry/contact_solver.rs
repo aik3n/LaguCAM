@@ -92,6 +92,15 @@ impl ContactSolver {
         let (engine,report)=BallContactEngine::open_stl_transformed(path,limits,cancelled,affine)?;
         Ok((Self{engine,profile:None},report))
     }
+    pub fn release_read_cache(&mut self) {
+        self.profile = None;
+        self.engine.release_read_cache();
+    }
+    pub fn prepare_reuse(&mut self, limits: ContactEngineLimits)
+        -> Result<super::stl::G16MemoryEstimate,ContactEngineError> {
+        self.profile = None;
+        self.engine.prepare_reuse(limits)
+    }
     pub fn split_workers(self,count:usize,limits:ContactEngineLimits)
         -> Result<(Vec<Self>,super::stl::G16MemoryEstimate),ContactEngineError> {
         let profile=self.profile;

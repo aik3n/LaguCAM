@@ -19,7 +19,7 @@ use crate::{
 use cam_libre_visor::cam_contract::{CamOperationView, CuttingConditions};
 use cam_libre_visor::cam_geometry::{
     contact_solver::{ContactQuery, ContactSolver, CutterGeometry},
-    service::ContactEngineLimits,
+    service::{ContactEngineLimits, ContactEngineOpenReport},
     stl::{BuildControl, GeometryAffine},
     zgrid::{Grid, GridContactStats, GridSource, PhaseBank},
 };
@@ -362,11 +362,15 @@ fn validation_label(report: &ValidationReport) -> &'static str {
     }
 }
 
-// Una sola rejilla por panel. El trabajo posee la cache durante el calculo;
+// Un solo indice por panel. El trabajo posee la cache durante el calculo;
 // solo un resultado aceptado puede devolverla al panel.
+enum CachedSource {
+    Grid(GridSource),
+    Bvh(ContactSolver, ContactEngineOpenReport),
+}
 struct CachedGrid {
     provenance: CamProvenance,
-    source: GridSource,
+    source: CachedSource,
 }
 
 struct Job {
@@ -531,11 +535,32 @@ fn compute_with_workers_cached(
         cache_bytes: CACHE_BYTES,
     };
     let prepare_start = std::time::Instant::now();
-    let (engine, report) = match affine {
-        Some(matrix) => ContactSolver::open_stl_transformed(path, limits, cancelled, matrix),
-        None => ContactSolver::open_stl(path, limits, cancelled),
-    }
-    .map_err(|e| format!("Error preparando el motor geometrico: {e}"))?;
+    let mut cache = cache;
+    let cached = cache.as_mut().and_then(|(stamp, slot)| {
+        let entry = slot.take()?;
+        if !entry.provenance.same_target_geometry(stamp) || !stamp.source_samples_current() {
+            return None;
+        }
+        match entry.source {
+            CachedSource::Bvh(mut engine, mut report) => {
+                report.memory = engine.prepare_reuse(limits).ok()?;
+                Some((engine, report))
+            }
+            CachedSource::Grid(_) => None,
+        }
+    });
+    let hit = cached.is_some();
+    let (engine, report) = if let Some(pair) = cached {
+        pair
+    } else {
+        match affine {
+            Some(matrix) => ContactSolver::open_stl_transformed(path, limits, cancelled, matrix),
+            None => ContactSolver::open_stl(path, limits, cancelled),
+        }.map_err(|e| format!("Error preparando el motor geometrico: {e}"))?
+    };
+    let cache_diagnostics = format!("[BVH CACHE] cache={} index_bytes={}",
+        if hit { "hit" } else { "miss" }, report.memory.index_capacity_bytes);
+    eprintln!("{cache_diagnostics}");
     if report.triangles != expected_triangles as usize {
         return Err("El numero de triangulos del STL no coincide con el modelo abierto".into());
     }
@@ -699,7 +724,14 @@ fn compute_with_workers_cached(
     debug_assert_eq!(contacts, toolpath.contact_points);
     // Solo previsualizacion; ningun G0 real ni certificacion de colision.
     let trajectory_secs = (assembly_time + trajectory_start.elapsed()).as_secs_f64();
-    drop(engines);
+    if let Some((stamp, slot)) = cache {
+        let mut engine = engines.pop().ok_or("Falta trabajador BVH")?;
+        drop(engines);
+        engine.release_read_cache();
+        *slot = Some(CachedGrid { provenance: stamp.clone(), source: CachedSource::Bvh(engine, report) });
+    } else {
+        drop(engines);
+    }
     let (mut outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;
     let total_secs = total_start.elapsed().as_secs_f64();
     let n = plan.total().max(1) as f64;
@@ -715,7 +747,7 @@ fn compute_with_workers_cached(
     let calculation_report = CamCalculationReport::new(plan, expected_triangles, cutter, workers, contacts,
         CamTimings { prepare: prepare_secs, contacts: contacts_secs, trajectory: trajectory_secs,
             planning: planning_secs, validation: validation_secs, total: total_secs },
-        format!("{engine_diagnostics}\n{contact_diagnostics}"))?;
+        format!("{cache_diagnostics}\n{engine_diagnostics}\n{contact_diagnostics}"))?;
     eprintln!("{}", calculation_report.perf_text());
     outcome.calculation_report = Some(calculation_report);
     Ok(outcome)
@@ -784,7 +816,10 @@ fn compute_zgrid(
     let workspace = plan.zgrid_workspace_bytes()?;
     if let Some((stamp, slot)) = cache.as_mut() {
         if slot.as_ref().is_some_and(|entry| !entry.provenance.same_target_geometry(stamp)
-            || entry.source.grid().bytes() > grid_estimate || entry.source.check_source().is_err()) {
+            || match &entry.source {
+                CachedSource::Grid(source) => source.grid().bytes() > grid_estimate || source.check_source().is_err(),
+                CachedSource::Bvh(..) => true,
+            }) {
             **slot = None;
         }
     }
@@ -795,14 +830,19 @@ fn compute_zgrid(
     let grid_budget = engine_budget.checked_sub(bank.bytes()).and_then(|b| b.checked_sub(workspace))
         .ok_or("Presupuesto Z-grid excedido")?;
     let cached = cache.as_mut().and_then(|(stamp, slot)| {
-        slot.take().filter(|entry| entry.provenance.same_target_geometry(stamp)
-            && entry.source.grid().bytes() <= grid_budget
-            && entry.source.check_source().is_ok()
-            && stamp.source_samples_current())
+        let entry = slot.take()?;
+        if !entry.provenance.same_target_geometry(stamp) || !stamp.source_samples_current() {
+            return None;
+        }
+        match entry.source {
+            CachedSource::Grid(source) if source.grid().bytes() <= grid_budget
+                && source.check_source().is_ok() => Some(source),
+            _ => None,
+        }
     });
     let hit = cached.is_some();
     let source = if let Some(entry) = cached {
-        entry.source
+        entry
     } else if requested<=1 {
         GridSource::open(path, step, grid_budget, affine, cancelled)?
     } else {
@@ -909,7 +949,7 @@ fn compute_zgrid(
     let diagnostics = format!("{preparation}\n{engine_diagnostics}\n{contact_diagnostics}");
     drop(bank);
     if let Some((stamp, slot)) = cache {
-        *slot = Some(CachedGrid { provenance: stamp.clone(), source });
+        *slot = Some(CachedGrid { provenance: stamp.clone(), source: CachedSource::Grid(source) });
     } else {
         drop(source);
     }

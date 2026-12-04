@@ -174,6 +174,15 @@ impl BallContactEngine {
         }
     }
 
+    pub(super) fn release_read_cache(&mut self) {
+        self.index.release_read_cache();
+    }
+
+    pub(super) fn prepare_reuse(&mut self, limits: ContactEngineLimits)
+        -> Result<G16MemoryEstimate, ContactEngineError> {
+        Ok(self.index.prepare_reuse(limits.cache_bytes, limits.max_accounted_bytes)?)
+    }
+
     pub(super) fn split_workers(
         self,
         count: usize,
