@@ -1,7 +1,6 @@
-//! G24: contacto exacto de perfil toroidal (bull-nose) con un triangulo STL.
-//! La cara inferior es plana hasta K=R-r; la esquina es un cuarto de toro.
-//! Para sobrematerial a >= 0, se usa la dilatacion euclidea: esquina r+a,
-//! alcance R+a y correccion vertical +a, sin reemplazarla por un offset Z.
+//! Referencia geometrica para el perfil toroidal sobre un triangulo STL.
+//! El sobreespesor conserva el radio de esquina, extiende el alcance radial
+//! y añade una correccion axial del mismo valor.
 
 use super::{ContactError, Vec3};
 
@@ -60,8 +59,8 @@ pub fn bull_tip_height_triangle(
         return Err(ContactError::InvalidInput);
     }
     let reach = outer_radius + allowance;
-    let arc = corner_radius + allowance;
-    let core = outer_radius - corner_radius;
+    let arc = corner_radius;
+    let core = reach - corner_radius;
     let reach2 = reach * reach;
     if !reach2.is_finite() || !arc.is_finite() || !(arc * arc).is_finite() {
         return Err(ContactError::ArithmeticRange);
@@ -214,7 +213,7 @@ mod tests {
             let z = bull_tip_height_triangle(ramp, 10.0, 10.0, 6.0, 1.0, a)
                 .unwrap()
                 .unwrap();
-            let expected = 10.0 + 5.0 + 1.0 * (2.0_f64.sqrt() - 1.0) + a * 2.0_f64.sqrt();
+            let expected = 10.0 + 5.0 + 1.0 * (2.0_f64.sqrt() - 1.0) + 2.0 * a;
             assert!((z - expected).abs() < 1e-8, "{z} != {expected}");
         }
     }

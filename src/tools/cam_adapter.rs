@@ -9,7 +9,7 @@ use super::{
     hash::geometry_sha256,
     model::{ToolGeometry, ToolLibrary},
 };
-use cam_libre_visor::cam_geometry::contact_solver::CutterGeometry;
+use cam_libre_visor::cam_geometry::tool_profile::{CutterGeometry, CutterProfile};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolSignature {
@@ -35,18 +35,9 @@ impl ResolvedCutter {
         }
     }
 
-    /// G21 resuelve fresas esfericas y planas (estas ultimas sin sobrematerial).
+    /// Comprueba el perfil matematico comun de ambos motores.
     pub fn ensure_supported(&self) -> Result<(), String> {
-        if matches!(
-            self.cutter,
-            CutterGeometry::BallNose { .. }
-                | CutterGeometry::Flat { .. }
-                | CutterGeometry::BullNose { .. }
-        ) {
-            Ok(())
-        } else {
-            Err("Esta geometria de fresa todavia no tiene Contact Solver implementado".into())
-        }
+        CutterProfile::new(self.cutter,0.0).map(|_| ())
     }
 }
 
@@ -225,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_catalog_shape_is_preserved_and_rejected() {
+    fn conical_catalog_shape_is_preserved_and_supported() {
         let (lib, id) = library_with(ToolGeometry::ConicalFlat {
             cutting_diameter_mm: 6.0,
             tip_diameter_mm: 0.1,
@@ -236,7 +227,7 @@ mod tests {
             resolved.cutter,
             CutterGeometry::ConicalFlat { .. }
         ));
-        assert!(resolved.ensure_supported().is_err());
+        resolved.ensure_supported().unwrap();
     }
 
     #[test]

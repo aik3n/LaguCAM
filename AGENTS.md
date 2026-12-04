@@ -14,7 +14,7 @@ Estas reglas se aplican a cualquier chat nuevo. La autoridad sobre alcance, acep
 - Por defecto, entregar **un parche autocontenido `.ps1` descargable**. El usuario lo ejecuta, valida y realiza sus operaciones Git.
 - Guardar los parches descargados directamente en **`$HOME\Desktop`**, fuera de la carpeta LaguCAM. Los bloques de ejecución deben usar esa ubicación por defecto, sin depender del directorio actual.
 - Resolver la ubicación del proyecto a partir de **`$HOME\Desktop\LaguCAM`**. No usar nombres de usuario fijos, rutas absolutas de un ordenador, ni depender del directorio de trabajo de la consola.
-- El parche debe ofrecer **`-CheckOnly`** sin escritura, detectar diferencias y rechazar estados desconocidos. Incluir **`-Restore`** cuando modifique archivos, con copias de rescate **fuera del repositorio** para que no acaben versionadas por accidente.
+- El parche debe ofrecer **`-CheckOnly`** sin escritura, detectar diferencias y rechazar estados desconocidos. No crear carpetas de rescate ni incluir `-Restore`; la recuperación de versiones se gestiona mediante Git.
 - No alterar STL, proyectos `.lagucam`, configuraciones personales ni otros archivos ajenos al cambio. No ejecutar comandos Git dentro del parche ni modificar la política de ejecución permanente.
 - Entregar un bloque de ejecución para **PowerShell 7**, encadenado con `&&`, usando `pwsh -NoProfile -ExecutionPolicy Bypass -File`.
 - Compilar y probar lo que sea aplicable; un cambio solo documental no necesita ejecutar Cargo. Informar de errores reales y de lo que no se pudo validar.
@@ -27,9 +27,9 @@ Estas reglas se aplican a cualquier chat nuevo. La autoridad sobre alcance, acep
 - La estrategia produce trayectorias neutrales; el planificador crea los enlaces entre operaciones; el postprocesador genera G-code; el intérprete del **NC definitivo** alimenta verificación y simulación.
 - La simulación Heightfield es **orientativa**: no verifica colisiones, fijaciones, portaherramientas ni seguridad de máquina.
 - La interfaz comunica errores reales, advertencias e información sin confirmaciones de riesgo obligatorias para generar NC.
-- Diseño minimalista: evitar textos redundantes, estados evidentes por los controles y datos técnicos de diagnóstico en la interfaz habitual. Mostrar incidencias relevantes en contexto y usar tooltips para aclarar iconos.
+- Diseño minimalista: evitar textos redundantes, estados evidentes por los controles y datos técnicos de diagnóstico en la interfaz habitual. Mostrar incidencias relevantes en contexto y usar tooltips para aclarar iconos. La ayuda detallada de parámetros utiliza un icono Lucide de información y una ventana modal independiente; no expande el contenido del editor.
 - Priorizar un CAM competitivo, robusto, multiplataforma y fácil de usar. Evaluar críticamente las propuestas según el producto final, justificar alternativas y evitar complejidad innecesaria.
-- Retirar código, recursos y mecanismos sustituidos; mantener una implementación por responsabilidad y evitar soluciones obsoletas o duplicadas.
+- Retirar código, recursos y mecanismos sustituidos; mantener una implementación por responsabilidad y evitar soluciones obsoletas o duplicadas. Limpiar los artefactos generados por Cargo cuando queden ejecutables obsoletos (`cargo clean`), sin borrar proyectos ni configuraciones.
 - Centralizar las tareas explícitas cancelables en un componente de ventana compartido: importación STL modal, cálculo CAM no modal, progreso medido o indicador indeterminado y botón textual Cancelar. La barra inferior de altura estable informa del procesamiento interno (incluida la simulación), sin botones de cancelación duplicados.
 - Documentar únicamente **el estado y el objetivo vigentes**, no el historial de iteraciones. Git conserva la historia.
 

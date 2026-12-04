@@ -86,8 +86,8 @@ fn slope_responds_to_flat_diameter_exactly() {
         .unwrap()
         .tip_z_model
         .unwrap();
-    assert!((z2 - 9.0).abs() < 1e-10, "z2={z2}");
-    assert!((z12 - 14.0).abs() < 1e-10, "z12={z12}");
+    assert!((z2 - 9.0).abs() <= 1e-6, "z2={z2}");
+    assert!((z12 - 14.0).abs() <= 1e-6, "z12={z12}");
 }
 
 #[test]
@@ -102,7 +102,7 @@ fn disk_intersects_edges_even_when_every_vertex_is_outside() {
         .unwrap()
         .tip_z_model
         .unwrap();
-    assert!((z - 2.0).abs() < 1e-10, "z={z}");
+    assert!((z - 2.0).abs() <= 1e-6, "z={z}");
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn vertical_face_rim_contact_uses_upper_edge() {
         .unwrap()
         .tip_z_model
         .unwrap();
-    assert!((z - 7.0).abs() < 1e-10, "z={z}");
+    assert!((z - 7.0).abs() <= 1e-6, "z={z}");
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn flat_allowance_uses_geometric_offset_not_vertical_approximation() {
         .unwrap()
         .tip_z_model
         .unwrap();
-    assert!((z - (7.0 + 2.0_f64.sqrt())).abs() < 1e-10, "z={z}");
+    assert!((z - (9.0)).abs() <= 1e-6, "z={z}");
     assert!(matches!(
         engine.solve(flat(5.0, 5.0, 0.0, 0.0), &cancelled),
         Err(ContactSolverError::InvalidQuery(_))

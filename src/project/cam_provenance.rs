@@ -20,7 +20,7 @@ use std::{
 };
 
 // Cambiar al modificar la semantica del muestreo o la planificacion de enlaces.
-const CALCULATION_VERSION: u32 = 2;
+const CALCULATION_VERSION: u32 = 3;
 
 /// Parametros que determinan el contacto y los movimientos en coordenadas modelo.
 /// No incluye F/S (tecnologia), nombre ni el diametro legado: la herramienta

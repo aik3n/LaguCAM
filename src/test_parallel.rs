@@ -594,12 +594,8 @@ fn compute_with_workers(
 fn ensure_geometry_supported(params: Parameters, geometry_step_mm: Option<f64>, tool: &ResolvedCutter) -> Result<(), String> {
     params.validate()?;
     crate::options::validate_geometry_step(geometry_step_mm)?;
-    if geometry_step_mm.is_some() {
-        // All six validated library profiles have a Z-grid kernel.
-        Ok(())
-    } else {
-        tool.ensure_supported()
-    }
+    tool.ensure_supported()?;
+    cam_libre_visor::cam_geometry::tool_profile::CutterProfile::new(tool.cutter,params.allowance_mm).map(|_| ())
 }
 
 // Common planning/validation for both contact engines. Neither engine certifies collisions.
@@ -1283,9 +1279,14 @@ impl TestParallelPanel {
                                             units.drag_mm_sized(ui, &mut p.longitudinal, 0.1, Some((0.01, 1000.0)), 112.0);
                                             ui.label(units.symbol());
                                             ui.end_row();
-                                            operation_editor_label(ui, "Sobreespesor:");
+                                            operation_editor_label(ui, "Sobrematerial:");
                                             units.drag_mm_sized(ui, &mut p.allowance_mm, 0.1, Some((0.0, 1_000_000.0)), 112.0);
-                                            ui.label(units.symbol());
+                                            ui.horizontal(|ui| {
+                                                ui.label(units.symbol());
+                                                crate::icons::help_button(ui,"allowance_help","Sobrematerial",
+                                                    "Material reservado para la siguiente operación. Pulsa para más información.",
+                                                    "El sobrematerial se aplica radialmente (XY) y axialmente (Z), con el mismo valor en ambas direcciones.\n\nEn superficies planas horizontales o verticales, la separación geométrica ideal es el valor indicado. En superficies inclinadas puede quedar más material: por ejemplo, 0,2 mm producen aproximadamente 0,283 mm de separación normal en un plano a 45°.\n\nEsta definición es común a BVH y Z-grid. La trayectoria, la resolución de la rejilla y la máquina pueden introducir diferencias; no es una certificación de colisiones ni de material restante real.");
+                                            });
                                             ui.end_row();
                                             operation_editor_label(ui, "Direccion:");
                                             ui.horizontal(|ui| {
@@ -1316,7 +1317,7 @@ impl TestParallelPanel {
                                             ui.colored_label(egui::Color32::YELLOW, "Paso longitudinal invalido");
                                         }
                                         if !p.allowance_mm.is_finite() || !(0.0..=1_000_000.0).contains(&p.allowance_mm) {
-                                            ui.colored_label(egui::Color32::YELLOW, "Sobreespesor invalido");
+                                            ui.colored_label(egui::Color32::YELLOW, "Sobrematerial inválido");
                                         }
                                     });
                                 } else {
@@ -2298,7 +2299,7 @@ mod operation_to_solver_tests {
 
     #[cfg(windows)]
     #[test]
-    fn parallel_test_passes_positive_allowance_to_real_solver_for_both_cutters() {
+    fn parallel_passes_positive_allowance_to_real_solver_for_all_cutters() {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
         // Plano horizontal de una triangulacion STL sintética: z=5.
         let mut bytes = vec![0u8; 80];
@@ -2325,12 +2326,12 @@ mod operation_to_solver_tests {
         };
         let cancel = AtomicBool::new(false);
         for cutter in [
-            CutterGeometry::Flat {
-                diameter_model: 4.0,
-            },
-            CutterGeometry::BallNose {
-                diameter_model: 4.0,
-            },
+            CutterGeometry::Flat{diameter_model:4.0},
+            CutterGeometry::BallNose{diameter_model:4.0},
+            CutterGeometry::BullNose{diameter_model:4.0,corner_radius_model:0.5},
+            CutterGeometry::VBit{diameter_model:4.0,included_angle_deg:60.0},
+            CutterGeometry::ConicalFlat{diameter_model:4.0,tip_diameter_model:0.2,included_angle_deg:60.0},
+            CutterGeometry::ConicalBall{diameter_model:4.0,tip_sphere_radius_model:0.1,included_angle_deg:60.0},
         ] {
             let mut params = Parameters {
                 diameter: 4.0,
@@ -2372,9 +2373,9 @@ mod operation_to_solver_tests {
                 roughing.toolpath.samples_per_pass,
                 roughing.samples_per_line
             );
-            assert!((nominal_z - 5.0).abs() < 1.0e-10, "{cutter:?}: {nominal_z}");
+            assert!((nominal_z - 5.0).abs() <= 1.0e-6, "{cutter:?}: {nominal_z}");
             assert!(
-                (roughing_z - 7.0).abs() < 1.0e-10,
+                (roughing_z - 7.0).abs() <= 1.0e-6,
                 "{cutter:?}: {roughing_z}"
             );
         }

@@ -68,49 +68,12 @@ impl Profile {
         }
     }
 
-    /// Lower surface of the Euclidean offset of the cutting profile.
-    /// `radius` is nominal; `rho` is within radius + allowance. The tool
-    /// reference remains the original tip. Radial symmetry reduces the
-    /// sphere dilation to a meridian; the offset remains nondecreasing.
-    fn offset_height(self, radius: f64, rho: f64, allowance: f64) -> f64 {
-        if allowance == 0.0 { return self.height(radius, rho); }
-        match self {
-            Self::Round(corner) => {
-                // Flat, ball and bull: same core, larger corner radius.
-                sphere_height(corner + allowance, (rho - (radius - corner)).max(0.0)) - allowance
-            }
-            Self::Cone { core, slope } => {
-                let c = slope / slope.hypot(1.0);
-                if rho <= core + allowance*c {
-                    sphere_height(allowance, (rho-core).max(0.0)) - allowance
-                } else {
-                    self.offset_cone_side(radius, rho, allowance, core, c)
-                }
-            }
-            Self::ConeBall { sphere, tangent, slope, .. } => {
-                let c = slope / slope.hypot(1.0);
-                if rho <= tangent + allowance*c {
-                    sphere_height(sphere + allowance, rho) - allowance
-                } else {
-                    self.offset_cone_side(radius, rho, allowance, tangent, c)
-                }
-            }
-        }
-    }
 
-    fn offset_cone_side(self, radius: f64, rho: f64, allowance: f64,
-                        start: f64, normal_radial: f64) -> f64 {
-        // Interior optimum of the straight flank; clamping at the outer
-        // cutting edge automatically gives its rounded offset cap.
-        let s = (rho - allowance*normal_radial).clamp(start, radius);
-        let u = ((rho-s)/allowance).clamp(-1.0, 1.0);
-        self.height(radius, s) - allowance*((1.0-u)*(1.0+u)).sqrt()
-    }
 }
 
 /// Perfil radial continuo de la envolvente inferior de una herramienta.
-/// No hay muestreo ni discretizacion. La dilatacion euclidea conserva
-/// la referencia de la punta nominal y extiende el radio de influencia.
+/// No hay muestreo ni discretizacion. El sobreespesor desplaza el perfil
+/// radial y axialmente, conservando la referencia de la punta nominal.
 /// El dominio de height_at es el intervalo cerrado [0, radius()].
 #[derive(Clone, Copy, Debug)]
 pub struct CutterProfile {
@@ -153,26 +116,20 @@ impl CutterProfile {
         let a = self.allowance;
         match self.profile {
             Profile::Round(corner) => {
-                let core = r-corner;
+                let core = if corner == 0.0 { self.radius } else { (r-corner)+a };
                 push(0.0, core, Linear { slope: 0.0 });
-                push(core, self.radius, Arc { core, radius: corner+a });
+                push(core, self.radius, Arc { core, radius: corner });
             }
             Profile::Cone { core, slope } => {
-                let c = slope/slope.hypot(1.0);
-                let start = core+a*c;
-                let end = r+a*c;
-                push(0.0, core, Linear { slope: 0.0 });
-                push(core, start, Arc { core, radius: a });
-                push(start, end, Linear { slope });
-                push(end, self.radius, Arc { core: r, radius: a });
+                let start = core+a;
+                push(0.0, start, Linear { slope: 0.0 });
+                push(start, self.radius, Linear { slope });
             }
             Profile::ConeBall { sphere, tangent, slope, .. } => {
-                let c = slope/slope.hypot(1.0);
-                let start = tangent+a*c;
-                let end = r+a*c;
-                push(0.0, start, Arc { core: 0.0, radius: sphere+a });
-                push(start, end, Linear { slope });
-                push(end, self.radius, Arc { core: r, radius: a });
+                let end = tangent+a;
+                push(0.0, a, Linear { slope: 0.0 });
+                push(a, end, Arc { core: a, radius: sphere });
+                push(end, self.radius, Linear { slope });
             }
         }
         (out, count)
@@ -236,7 +193,10 @@ impl CutterProfile {
         if !rho.is_finite() || rho < 0.0 || rho > self.radius {
             return None;
         }
-        let z = self.profile.offset_height(self.nominal_radius, rho, self.allowance);
+        // Preserve the nominal endpoint even when (R+a)-a rounds below R.
+        let radial = if rho == self.radius { self.nominal_radius }
+            else { (rho-self.allowance).max(0.0).min(self.nominal_radius) };
+        let z = self.profile.height(self.nominal_radius, radial)-self.allowance;
         z.is_finite().then_some(z)
     }
 }
@@ -244,46 +204,15 @@ impl CutterProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn euclidean_offset_matches_round_profiles() {
-        let a = 0.2;
-        for corner in [0.0, 0.25, 1.0] {
-            let p = Profile::Round(corner);
-            let core = 1.0-corner;
-            assert_eq!(p.offset_height(1.0, 0.0, a), -a);
-            for rho in [0.0_f64, core, core+(corner+a)*0.5, 1.0+a] {
-                let d=(rho-core).max(0.0).min(corner+a);
-                let expected=corner-((corner+a-d)*(corner+a+d)).sqrt();
-                assert!((p.offset_height(1.0,rho,a)-expected).abs()<3e-8);
-            }
-        }
-    }
-    #[test] fn cone_offsets_match_independent_meridian_search() {
-        let slope=2.0_f64;
-        let c=slope/slope.hypot(1.0);
-        let sphere=0.25;
-        let tangent=sphere*c;
-        let profiles=[Profile::Cone{core:0.0,slope},Profile::Cone{core:0.2,slope},
-            Profile::ConeBall{sphere,tangent,height:sphere_height(sphere,tangent),slope}];
-        let a=0.2_f64;
-        for p in profiles {
-            let mut last=f64::NEG_INFINITY;
-            for i in 0..=120 {
-                let rho=1.2*i as f64/120.0;
-                let z=p.offset_height(1.0,rho,a);
-                assert!(z>=last-1e-12);
-                last=z;
-                let lo=(rho-a).max(0.0).min(1.0);
-                let hi=(rho+a).min(1.0);
-                let mut sampled=f64::INFINITY;
-                for j in 0..=10000 {
-                    let s=lo+(hi-lo)*j as f64/10000.0;
-                    let d=(rho-s).abs().min(a);
-                    sampled=sampled.min(p.height(1.0,s)-((a-d)*(a+d)).sqrt());
-                }
-                assert!(z<=sampled+1e-8, "offset above sampled minimum: {rho}: {z} > {sampled}");
-                assert!(sampled-z<1e-5, "offset too low: {rho}: {z} < {sampled}");
-            }
-        }
+    #[test]
+    fn radial_axial_allowance_keeps_flat_bottom_and_original_arc() {
+        let flat=CutterProfile::new(CutterGeometry::Flat{diameter_model:2.0},0.25).unwrap();
+        assert_eq!(flat.radius(),1.25);
+        assert_eq!(flat.height_at(1.25),Some(-0.25));
+        let ball=CutterProfile::new(CutterGeometry::BallNose{diameter_model:2.0},0.25).unwrap();
+        assert_eq!(ball.height_at(0.25),Some(-0.25));
+        assert_eq!(ball.height_at(1.25),Some(0.75));
+        assert!((ball.height_at(0.75).unwrap()-(1.0-0.75_f64.sqrt()-0.25)).abs()<1e-12);
     }
     #[test]
     fn continuous_profiles_cover_the_six_cutters() {
@@ -307,13 +236,17 @@ mod tests {
                 assert_eq!(p.height_at(-0.1), None);
                 assert_eq!(p.height_at(f64::NAN), None);
                 assert_eq!(p.height_at(p.radius().next_up()), None);
-                assert!((p.height_at(p.radius()).unwrap()-nominal.nominal_max_height()).abs()<1e-6);
+                assert!((p.height_at(p.radius()).unwrap()-(nominal.nominal_max_height()-allowance)).abs()<1e-6);
                 let mut last = -allowance;
                 for i in 1..=512 {
                     let rho = if i == 512 { p.radius() } else { p.radius() * i as f64 / 512.0 };
                     let z = p.height_at(rho).unwrap();
                     assert!(z >= last - 1e-12, "nonmonotone: {cutter:?}, r={rho}, a={allowance}");
                     last = z;
+                    let shifted=(rho-allowance).max(0.0).min(nominal.radius());
+                    if i != 512 {
+                        assert!((z-(nominal.height_at(shifted).unwrap()-allowance)).abs()<1e-12);
+                    }
                     if let Some(h) = nominal.height_at(rho) {
                         assert!(z <= h + 1e-12, "offset above nominal: {cutter:?}");
                     }

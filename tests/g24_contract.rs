@@ -64,20 +64,20 @@ fn horizontal_matches_nominal_and_uniform_allowance() {
     for allowance in [0.0, 1.0, 3.0] {
         for corner in [0.5, 2.0, 6.0] {
             let z = solve(&file, query(10.0, 10.0, 6.0, corner, allowance)).unwrap();
-            assert!((z - 5.0 - allowance).abs() < 1e-9);
+            assert!((z - 5.0 - allowance).abs() <= 1e-6);
         }
     }
 }
 
 #[test]
-fn ramp_compensates_circular_corner_and_allowance_along_normal() {
+fn ramp_compensates_circular_corner_and_radial_axial_allowance() {
     let file = stl(&[[[0.0, 0.0, 0.0], [100.0, 0.0, 100.0], [0.0, 100.0, 0.0]]]);
     // z=x, R=6, r=1, K=5. Solucion analitica en la cara:
-    // z_tip=x+K+r*(sqrt(2)-1)+a*sqrt(2).
+    // z_tip=x+K+r*(sqrt(2)-1)+2*a.
     for allowance in [0.0, 1.0, 3.0] {
         let z = solve(&file, query(10.0, 10.0, 6.0, 1.0, allowance)).unwrap();
-        let expected = 15.0 + (2.0_f64.sqrt() - 1.0) + allowance * 2.0_f64.sqrt();
-        assert!((z - expected).abs() < 1e-8, "{z} != {expected}");
+        let expected = 15.0 + (2.0_f64.sqrt() - 1.0) + 2.0 * allowance;
+        assert!((z - expected).abs() <= 1e-6, "{z} != {expected}");
     }
 }
 
@@ -89,8 +89,8 @@ fn corner_radius_changes_height_between_flat_and_spherical_limits() {
     assert!(small > large);
     let expected_small = 10.0 + 5.5 + 0.5 * (2.0_f64.sqrt() - 1.0);
     let expected_large = 10.0 + 6.0 * (2.0_f64.sqrt() - 1.0);
-    assert!((small - expected_small).abs() < 1e-8);
-    assert!((large - expected_large).abs() < 1e-8);
+    assert!((small - expected_small).abs() <= 1e-6);
+    assert!((large - expected_large).abs() <= 1e-6);
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn wall_rim_reduces_tip_and_positive_allowance_expands_reach() {
         [[6.0, 0.0, 0.0], [6.0, 20.0, 10.0], [6.0, 20.0, 0.0]],
     ]);
     let nominal = solve(&file, query(0.0, 10.0, 6.0, 2.0, 0.0)).unwrap();
-    assert!((nominal - 8.0).abs() < 1e-9);
+    assert!((nominal - 8.0).abs() <= 1e-6);
     assert_eq!(solve(&file, query(-1.0, 10.0, 6.0, 2.0, 0.0)), None);
     assert!(solve(&file, query(-1.0, 10.0, 6.0, 2.0, 1.0)).is_some());
 }

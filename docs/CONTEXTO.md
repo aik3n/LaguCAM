@@ -1,6 +1,6 @@
 # LaguCAM — contexto vigente para continuar el desarrollo
 
-**Base inspeccionada:** [`26f794e1df10f4703dcdd13204d430c397f69979`](https://github.com/aik3n/LaguCAM/commit/26f794e1df10f4703dcdd13204d430c397f69979). Este documento resume una **inspección estática del repositorio**, no una ejecución de Windows. Al reanudar, verificar el HEAD y la copia local; esta referencia no pretende describir commits futuros.
+Este documento describe las decisiones vigentes del proyecto. Verificar el HEAD y los archivos reales al reanudar; la inspección estática no acredita la ejecución de Windows.
 
 ## 1. Qué queremos construir
 
@@ -43,6 +43,7 @@ La aplicación usa **Rust 2024**, `egui/eframe`, `glow/OpenGL` y configuración 
 - **Exportación NC:** bloquear errores reales, no exigir casillas para aceptar riesgos; regenerar antes de guardar. El operador es responsable de máquina, origen, herramientas y fijaciones.
 - **Persistencia:** proyecto `.lagucam` con referencia externa al STL; no copiar gigabytes de malla en el proyecto ni crear backups automáticos de proyectos.
 - **Bibliotecas:** fresa global con UUID y SHA-256 de geometría; configuración portable y separada de máquina y postprocesador.
+- **Ayuda contextual:** un icono Lucide con tooltip abre una modal independiente, sin expandir el editor.
 - **Seguridad:** una trayectoria o un G-code que pasa pruebas estructurales **no demuestra** ausencia de colisiones ni autoriza mecanizado real.
 
 Los límites exactos entre estrategia, planificador, post, intérprete, simulador, verificador, UI y operador están en [`RESPONSABILIDADES_CAM_NC.md`](RESPONSABILIDADES_CAM_NC.md).
@@ -58,7 +59,7 @@ La UI compacta del commit inspeccionado tiene dos modos:
 
 La eliminación se calcula a partir del **NC interpretado**, no del dibujo de la trayectoria. El material se representa mediante una altura por punto XY, con tiles de 128 × 128 muestras; la GPU actualiza regiones modificadas. La resolución XY es configurable (valor por defecto observado: **0,05 mm**); **no implica una garantía metrológica de 0,05 mm** ni escalabilidad ilimitada. El visor tiene límites de rejilla/memoria que deben medirse con piezas reales.
 
-**Limitaciones aceptadas:** vista orientativa de fresado vertical 3 ejes; no representa socavados, superficies con múltiples cotas Z por XY, colisiones, soportes, portaherramientas ni efectos reales de máquina. El cálculo de material en la implementación actual admite geometrías **plana y esférica**; el ContactSolver CAM soporta además toroidal. No confundir ambos alcances.
+**Limitaciones aceptadas:** vista orientativa de fresado vertical 3 ejes; no representa socavados, superficies con múltiples cotas Z por XY, colisiones, soportes, portaherramientas ni efectos reales de máquina. El cálculo de material en la implementación actual admite geometrías **plana y esférica**; la geometría CAM usa los seis perfiles. No confundir ambos alcances.
 
 No crear otro motor volumétrico por inercia. **Validar y mejorar la solución existente primero.**
 
@@ -77,8 +78,8 @@ Se ha observado anteriormente que `cargo test --locked --all-targets` puede fall
 Decisión vigente de arquitectura:
 
 - Dos motores seleccionables únicamente en las opciones generales: BVH (geometría continua del STL) y Z-grid (geometría discretizada). La resolución geométrica de Z-grid también es una preferencia general, independiente de la estrategia.
-- Una biblioteca matemática continua para los seis perfiles: plana, esférica, toroidal, V-bit, cónica plana y cónica esférica; sobrematerial euclídeo y referencia en la punta nominal. Z-grid discretiza esta misma definición y BVH debe utilizarla sin discretizar el perfil.
-- El BVH definitivo utiliza **un único enfoque para las seis herramientas**: o todas con un solucionador continuo genérico, o todas con solucionadores específicos. La coexistencia temporal para validar el genérico es exclusivamente de desarrollo; no se adopta una arquitectura mixta como solución final. La tolerancia objetivo del genérico es 0,000001 mm en el contacto, no en la máquina ni en la trayectoria. Se debe demostrar la cota de error y medir el rendimiento antes de elegir.
+- Una biblioteca matemática continua para los seis perfiles: plana, esférica, toroidal, V-bit, cónica plana y cónica esférica; sobrematerial radial y axial del mismo valor y referencia en la punta nominal. Para un perfil f(r), el perfil efectivo es f(max(0,r-a))-a con alcance R+a. Es conservador respecto a un offset uniforme ideal; un plano a 45° recibe una separación normal de a·sqrt(2). Z-grid discretiza esta definición y BVH la utiliza directamente.
+- BVH usa el solucionador continuo genérico para las seis herramientas. La tolerancia objetivo de contacto es 0,000001 mm, no una tolerancia de máquina ni trayectoria. Validar geometría, rendimiento y comportamiento real antes de retirar las referencias nominales de comparación.
 - Optimizar Z-grid con cotas jerárquicas de máximos, descartando regiones que no pueden mejorar el contacto sin cambiar el resultado del modelo discretizado. No reducir artificialmente el diámetro de corte. Reutilizar las estructuras geométricas con invalidación correcta y medir memoria, rendimiento y precisión.
 
 Los objetivos de desarrollo no son capacidades acreditadas. Preservar determinismo, cancelación, portabilidad y separación de responsabilidades CAM/NC; comparar resultados antes y después de cada optimización.
@@ -94,6 +95,6 @@ Validaciones pendientes del simulador:
 
 ## 7. Cómo trabajar desde otro ordenador o chat
 
-La copia local es `$HOME\Desktop\LaguCAM` en PowerShell 7. Los parches descargados se guardan en `$HOME\Desktop`, fuera del repositorio; los comandos de ejecución usan esa ubicación por defecto. No usar rutas que incluyan un nombre de usuario concreto. El usuario ejecuta parches autocontenidos `.ps1` con `-CheckOnly`, validación y reversión, y gestiona Git. Las copias de rescate de parches deben permanecer **fuera del repositorio** para evitar versionarlas por accidente.
+La copia local es `$HOME\Desktop\LaguCAM` en PowerShell 7. Los parches descargados se guardan en `$HOME\Desktop`, fuera del repositorio; los comandos de ejecución usan esa ubicación por defecto. No usar rutas que incluyan un nombre de usuario concreto. El usuario ejecuta parches autocontenidos `.ps1` con `-CheckOnly` y gestiona Git, incluida la recuperación de versiones. No se generan carpetas de rescate.
 
 **Primer paso del chat nuevo:** leer `README.md`, `AGENTS.md`, este `CONTEXTO.md` y `RESPONSABILIDADES_CAM_NC.md`; verificar el SHA actual y abrir los archivos de código afectados antes de afirmar qué está implementado o preparar un parche.

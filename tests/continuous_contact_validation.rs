@@ -1,7 +1,7 @@
 //! Deterministic accuracy and per-triangle throughput checks for the continuous solver.
 use cam_libre_visor::cam_geometry::{
-    Vec3, ContactError, ball_tip_height_triangle,
-    bull::bull_tip_height_triangle, flat_allowance::flat_tip_height_triangle_allowance,
+    Vec3, ContactError, ball_tip_height_triangle, flat_tip_height_triangle,
+    bull::bull_tip_height_triangle,
     generic_contact::{ContactBounds, continuous_tip_bounds_triangle},
     tool_profile::{CutterGeometry, CutterProfile},
 };
@@ -52,8 +52,9 @@ fn cases(d:f64,a:f64)->Vec<Case>{
 fn reference(k:usize,t:Case,d:f64,a:f64)->Result<Option<f64>,ContactError>{
     let (tri,x,y)=t;
     match k {
-        0=>flat_tip_height_triangle_allowance(tri,x,y,d*0.5,a),
-        1=>ball_tip_height_triangle(tri,x,y,d*0.5+a).map(|z|z.map(|z|z+a)),
+        0=>flat_tip_height_triangle(tri,x,y,d*0.5+a).map(|z|z.map(|z|z+a)),
+        1 if a==0.0=>ball_tip_height_triangle(tri,x,y,d*0.5),
+        1=>bull_tip_height_triangle(tri,x,y,d*0.5,d*0.5,a),
         2=>bull_tip_height_triangle(tri,x,y,d*0.5,d*0.1,a),
         _=>unreachable!(),
     }

@@ -1,20 +1,10 @@
-//! Fachada experimental G17 para consultas de contacto de fresa esférica.
-//!
-//! Contrato de coordenadas: `x_model`, `y_model`, `radius_model` y `tip_z_model`
-//! usan **las mismas unidades y el mismo marco** que las coordenadas del STL
-//! original. STL no declara unidades: aquí NO se aplica el origen CNC, la
-//! orientación del setup, ni el escalado. Es responsabilidad del llamante.
-//!
-//! Un resultado `Some(z)` es la cota geométrica de la punta inferior de una
-//! ESFERA, no una trayectoria ni un certificado de ausencia de colisiones.
-//! `None` significa que no se encontró contacto en el radio consultado; no
-//! equivale a una autorización de movimiento ni a una altura segura.
-//!
-//! La protección de archivo de esta fachada está disponible en Windows.
-//! En otros sistemas se devuelve `UnsupportedPlatform` hasta establecer una
-//! política de inmutabilidad de archivo adecuada.
+//! Servicio de contacto sobre el STL protegido y su indice espacial.
+//! Las consultas usan las coordenadas del indice. No generan trayectorias
+//! ni verifican colisiones de mango, portaherramientas o maquina.
+//! La proteccion de archivo de esta fachada esta disponible en Windows.
 
 use super::ContactError;
+use super::tool_profile::CutterProfile;
 #[cfg(windows)]
 use super::stl::BuildControl;
 use super::stl::{
@@ -193,115 +183,16 @@ impl BallContactEngine {
         Ok((workers.into_iter().map(|index| Self { index }).collect(), memory))
     }
 
-    /// Acceso interno para G21. No modifica el contrato publico esferico G18.
-    pub(super) fn query_flat(
-        &mut self,
-        request: BallContactQuery,
-        cancelled: &AtomicBool,
+    pub(super) fn query_profile(
+        &mut self, x: f64, y: f64, profile: &CutterProfile, cancelled: &AtomicBool,
     ) -> Result<BallContactResult, ContactEngineError> {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(ContactEngineError::Cancelled);
-        }
-        if !request.x_model.is_finite()
-            || !request.y_model.is_finite()
-            || !request.radius_model.is_finite()
-            || request.radius_model <= 0.0
-        {
-            return Err(ContactEngineError::InvalidQuery);
-        }
-        let (tip_z_model, stats, io, decision) = self.index.query_g21_flat_cancelable(
-            request.x_model,
-            request.y_model,
-            request.radius_model,
-            cancelled,
-        )?;
+        let (tip_z_model, stats, io) = self.index.query_profile_cancelable(x,y,profile,cancelled)?;
         Ok(BallContactResult {
             tip_z_model,
             triangles_considered: stats.candidates,
             nodes_visited: stats.nodes_visited,
             physical_block_reads: io.block_reads,
-            mode: decision.mode,
-        })
-    }
-
-    /// G24: consulta toroidal nominal o con sobrematerial, reutilizando G16.
-    pub(super) fn query_bull(
-        &mut self,
-        request: BallContactQuery,
-        corner_radius_model: f64,
-        allowance_model: f64,
-        cancelled: &AtomicBool,
-    ) -> Result<BallContactResult, ContactEngineError> {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(ContactEngineError::Cancelled);
-        }
-        let outer = request.radius_model + allowance_model;
-        let corner = corner_radius_model + allowance_model;
-        if !request.x_model.is_finite()
-            || !request.y_model.is_finite()
-            || !request.radius_model.is_finite()
-            || request.radius_model <= 0.0
-            || !corner_radius_model.is_finite()
-            || corner_radius_model <= 0.0
-            || corner_radius_model > request.radius_model
-            || !allowance_model.is_finite()
-            || allowance_model < 0.0
-        {
-            return Err(ContactEngineError::InvalidQuery);
-        }
-        if !(outer * outer).is_finite() || !(corner * corner).is_finite() {
-            return Err(ContactEngineError::ArithmeticRange);
-        }
-        let (tip_z_model, stats, io, decision) = self.index.query_g24_bull_cancelable(
-            request.x_model,
-            request.y_model,
-            request.radius_model,
-            corner_radius_model,
-            allowance_model,
-            cancelled,
-        )?;
-        Ok(BallContactResult {
-            tip_z_model,
-            triangles_considered: stats.candidates,
-            nodes_visited: stats.nodes_visited,
-            physical_block_reads: io.block_reads,
-            mode: decision.mode,
-        })
-    }
-
-    /// G22: fresa plana con dilatacion euclidea positiva del STL.
-    /// Nunca se llama con a=0, conservando la ruta G21 exactamente.
-    pub(super) fn query_flat_allowance(
-        &mut self,
-        request: BallContactQuery,
-        allowance_model: f64,
-        cancelled: &AtomicBool,
-    ) -> Result<BallContactResult, ContactEngineError> {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(ContactEngineError::Cancelled);
-        }
-        if !request.x_model.is_finite()
-            || !request.y_model.is_finite()
-            || !request.radius_model.is_finite()
-            || request.radius_model <= 0.0
-            || !allowance_model.is_finite()
-            || allowance_model <= 0.0
-        {
-            return Err(ContactEngineError::InvalidQuery);
-        }
-        let (tip_z_model, stats, io, decision) = self.index.query_g22_flat_allowance_cancelable(
-            request.x_model,
-            request.y_model,
-            request.radius_model,
-            allowance_model,
-            cancelled,
-        )?;
-        Ok(BallContactResult {
-            tip_z_model,
-            triangles_considered: stats.candidates,
-            nodes_visited: stats.nodes_visited,
-            physical_block_reads: io.block_reads,
-            mode: decision.mode,
+            mode: G16AccessMode::Cached,
         })
     }
 

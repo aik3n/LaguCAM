@@ -2,9 +2,9 @@
 //! El STL no se escribe ni se guarda una copia completa de sus triángulos.
 //! En Windows, el archivo permanece abierto sin compartir escritura/borrado.
 
-use super::bull::bull_tip_height_triangle;
-use super::flat_allowance::flat_tip_height_triangle_allowance;
-use super::{ContactError, Vec3, ball_tip_height_triangle, flat_tip_height_triangle};
+use super::generic_contact::continuous_tip_bounds_triangle;
+use super::tool_profile::CutterProfile;
+use super::{ContactError, Vec3, ball_tip_height_triangle};
 use std::collections::HashMap;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -1066,369 +1066,82 @@ fn g15_process_batch(
 }
 
 impl FileBvh {
-    /// G24: fresa toroidal y sobrematerial euclideo sobre el indice protegido.
-    pub fn query_g24_bull_cancelable(
-        &mut self,
-        x: f64,
-        y: f64,
-        outer_radius: f64,
-        corner_radius: f64,
-        allowance: f64,
-        cancel: &AtomicBool,
-    ) -> Result<(Option<f64>, FileQueryStats, G15IoStats, G16Decision), StlBvhError> {
-        g17_check_cancel(Some(cancel))?;
-        if !x.is_finite()
-            || !y.is_finite()
-            || !outer_radius.is_finite()
-            || outer_radius <= 0.0
-            || !corner_radius.is_finite()
-            || corner_radius <= 0.0
-            || corner_radius > outer_radius
-            || !allowance.is_finite()
-            || allowance < 0.0
-        {
-            return Err(ContactError::InvalidInput.into());
-        }
-        let reach = outer_radius + allowance;
-        let arc = corner_radius + allowance;
-        if !(reach * reach).is_finite() || !(arc * arc).is_finite() {
-            return Err(StlBvhError::ArithmeticRange);
-        }
-        self.check_source()?;
-        let cache = self
-            .block_cache
-            .as_ref()
-            .filter(|_| self.g16_budget.is_some())
-            .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
-        let G16CandidateSample { count, warm, .. } = self.g16_sample_candidates(x, y, reach, cache);
-        g17_check_cancel(Some(cancel))?;
-        let decision = G16Decision {
-            mode: g16_choose_mode(count, warm),
-            sampled_candidates: count,
-            sampled_cached_records: warm,
-        };
-        let (z, stats, io) = match decision.mode {
-            G16AccessMode::Blocks => {
-                let mut temporary = G15BlockCache::new(G15_BLOCK_BYTES)?;
-                self.query_g24_bull_with_cache(
-                    x,
-                    y,
-                    outer_radius,
-                    corner_radius,
-                    allowance,
-                    &mut temporary,
-                    cancel,
-                )?
-            }
-            G16AccessMode::Cached => {
-                let mut cache = self
-                    .block_cache
-                    .take()
-                    .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
-                let result = self.query_g24_bull_with_cache(
-                    x,
-                    y,
-                    outer_radius,
-                    corner_radius,
-                    allowance,
-                    &mut cache,
-                    cancel,
-                );
-                self.block_cache = Some(cache);
-                result?
-            }
-        };
-        g17_check_cancel(Some(cancel))?;
-        Ok((z, stats, io, decision))
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "G24: geometria y presupuesto de lectura explicitos"
-    )]
-    fn query_g24_bull_with_cache(
-        &mut self,
-        x: f64,
-        y: f64,
-        outer_radius: f64,
-        corner_radius: f64,
-        allowance: f64,
-        cache: &mut G15BlockCache,
-        cancel: &AtomicBool,
+    /// Contacto continuo para los seis perfiles, con cache persistente y cancelacion.
+    /// Las cotas superiores de Z del indice se comparan con una cota inferior
+    /// de un contacto ya encontrado; nunca se descarta por una estimacion optimista.
+    pub(super) fn query_profile_cancelable(
+        &mut self, x: f64, y: f64, profile: &CutterProfile, cancel: &AtomicBool,
     ) -> Result<(Option<f64>, FileQueryStats, G15IoStats), StlBvhError> {
         g17_check_cancel(Some(cancel))?;
-        self.check_source()?;
-        let reach = outer_radius + allowance;
-        let mut stats = FileQueryStats::default();
-        let mut io = G15IoStats::default();
-        let mut best = None::<f64>;
-        let mut stack = vec![0_u32];
-        while let Some(id) = stack.pop() {
-            let node = self.index.nodes[id as usize];
-            stats.nodes_visited += 1;
-            if !disk_could_intersect(node.bounds, x, y, reach) {
-                continue;
-            }
-            if node.left != NO_CHILD {
-                stack.push(node.right);
-                stack.push(node.left);
-            } else {
-                for p in &self.index.records[node.start as usize..node.end as usize] {
-                    if !disk_could_intersect(p.bounds(), x, y, reach) {
-                        continue;
-                    }
-                    stats.candidates += 1;
-                    if stats.candidates % 256 == 0 {
-                        g17_check_cancel(Some(cancel))?;
-                    }
-                    let record =
-                        cache.record(&mut self.source, self.index.records.len(), p.id, &mut io)?;
-                    stats.stl_records_read += 1;
-                    if let Some(z) = bull_tip_height_triangle(
-                        stl_triangle_affine(record, self.index.geometry_affine)?,
-                        x,
-                        y,
-                        outer_radius,
-                        corner_radius,
-                        allowance,
-                    )? {
-                        best = Some(best.map_or(z, |previous| previous.max(z)));
-                    }
-                }
-            }
-        }
-        g17_check_cancel(Some(cancel))?;
-        self.check_source()?;
-        Ok((best, stats, io))
-    }
-}
-
-impl FileBvh {
-    /// G21: consulta de fresa plana contra el mismo BVH y STL protegido.
-    /// Conservar el contrato de cancelacion, estadisticas y presupuesto G16.
-    pub fn query_g21_flat_cancelable(
-        &mut self,
-        x: f64,
-        y: f64,
-        radius: f64,
-        cancel: &AtomicBool,
-    ) -> Result<(Option<f64>, FileQueryStats, G15IoStats, G16Decision), StlBvhError> {
-        g17_check_cancel(Some(cancel))?;
+        let radius = profile.radius();
         if !x.is_finite() || !y.is_finite() || !radius.is_finite() || radius <= 0.0 {
             return Err(ContactError::InvalidInput.into());
         }
-        if !(radius * radius).is_finite() {
-            return Err(StlBvhError::ArithmeticRange);
-        }
+        if !(radius * radius).is_finite() { return Err(StlBvhError::ArithmeticRange); }
         self.check_source()?;
-        let cache = self
-            .block_cache
-            .as_ref()
-            .filter(|_| self.g16_budget.is_some())
-            .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
-        let G16CandidateSample { count, warm, .. } = self.g16_sample_candidates(x, y, radius, cache);
-        g17_check_cancel(Some(cancel))?;
-        let decision = G16Decision {
-            mode: g16_choose_mode(count, warm),
-            sampled_candidates: count,
-            sampled_cached_records: warm,
-        };
-        let (z, stats, io) = match decision.mode {
-            G16AccessMode::Blocks => {
-                let mut temporary = G15BlockCache::new(G15_BLOCK_BYTES)?;
-                self.query_g21_flat_with_cache(x, y, radius, &mut temporary, cancel)?
-            }
-            G16AccessMode::Cached => {
-                let mut cache = self
-                    .block_cache
-                    .take()
-                    .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
-                let result = self.query_g21_flat_with_cache(x, y, radius, &mut cache, cancel);
-                self.block_cache = Some(cache);
-                result?
-            }
-        };
-        g17_check_cancel(Some(cancel))?;
-        Ok((z, stats, io, decision))
+        if self.g16_budget.is_none() {
+            return Err(StlBvhError::InvalidStl("Configure antes la cache BVH"));
+        }
+        let mut cache = self.block_cache.take()
+            .ok_or(StlBvhError::InvalidStl("Configure antes la cache BVH"))?;
+        let result = self.query_profile_with_cache(x, y, profile, &mut cache, cancel);
+        self.block_cache = Some(cache);
+        result
     }
 
-    fn query_g21_flat_with_cache(
-        &mut self,
-        x: f64,
-        y: f64,
-        radius: f64,
-        cache: &mut G15BlockCache,
-        cancel: &AtomicBool,
+    fn query_profile_with_cache(
+        &mut self, x: f64, y: f64, profile: &CutterProfile,
+        cache: &mut G15BlockCache, cancel: &AtomicBool,
     ) -> Result<(Option<f64>, FileQueryStats, G15IoStats), StlBvhError> {
-        g17_check_cancel(Some(cancel))?;
-        self.check_source()?;
+        const TOLERANCE: f64 = 1e-6;
+        let radius = profile.radius();
+        let allowance = profile.allowance();
+        let z_upper = |zmax: f32| -> f64 {
+            let z = f64::from(zmax);
+            if allowance == 0.0 { z } else { (z+allowance).next_up() }
+        };
         let mut stats = FileQueryStats::default();
         let mut io = G15IoStats::default();
-        let mut best = None::<f64>;
+        let mut best_lower = f64::NEG_INFINITY;
+        let mut best_upper = None::<f64>;
         let mut stack = vec![0_u32];
         while let Some(id) = stack.pop() {
             let node = self.index.nodes[id as usize];
             stats.nodes_visited += 1;
-            if stats.nodes_visited.is_multiple_of(1024) {
-                g17_check_cancel(Some(cancel))?;
-            }
-            if best.is_some_and(|z| f64::from(node.zmax) <= z)
-                || !disk_could_intersect(node.bounds, x, y, radius)
-            {
+            if stats.nodes_visited.is_multiple_of(1024) { g17_check_cancel(Some(cancel))?; }
+            if z_upper(node.zmax) <= best_lower || !disk_could_intersect(node.bounds,x,y,radius) {
                 continue;
             }
             if node.left != NO_CHILD {
-                // LIFO: visitar primero la rama con mayor cota Z.
                 let left = self.index.nodes[node.left as usize].zmax;
                 let right = self.index.nodes[node.right as usize].zmax;
-                if left >= right {
-                    stack.push(node.right);
-                    stack.push(node.left);
-                } else {
-                    stack.push(node.left);
-                    stack.push(node.right);
-                }
+                if left >= right { stack.push(node.right); stack.push(node.left); }
+                else { stack.push(node.left); stack.push(node.right); }
             } else {
                 for p in &self.index.records[node.start as usize..node.end as usize] {
-                    if best.is_some_and(|z| f64::from(p.zmax) <= z)
-                        || !disk_could_intersect(p.bounds(), x, y, radius)
-                    {
-                        continue;
-                    }
+                    let upper = z_upper(p.zmax);
+                    if upper <= best_lower || !disk_could_intersect(p.bounds(),x,y,radius) { continue; }
                     stats.candidates += 1;
-                    if stats.candidates % 256 == 0 {
-                        g17_check_cancel(Some(cancel))?;
-                    }
-                    let record =
-                        cache.record(&mut self.source, self.index.records.len(), p.id, &mut io)?;
+                    if stats.candidates.is_multiple_of(256) { g17_check_cancel(Some(cancel))?; }
+                    let record = cache.record(&mut self.source,self.index.records.len(),p.id,&mut io)?;
                     stats.stl_records_read += 1;
-                    if let Some(z) = flat_tip_height_triangle(
-                        stl_triangle_affine(record, self.index.geometry_affine)?,
-                        x,
-                        y,
-                        radius,
+                    if let Some(b) = continuous_tip_bounds_triangle(
+                        stl_triangle_affine(record,self.index.geometry_affine)?,x,y,profile,TOLERANCE,
                     )? {
-                        best = Some(best.map_or(z, |previous| previous.max(z)));
+                        let bound = b.upper.min(upper);
+                        if bound < b.lower { return Err(StlBvhError::ArithmeticRange); }
+                        best_lower = best_lower.max(b.lower);
+                        best_upper = Some(best_upper.map_or(bound, |z| z.max(bound)));
                     }
                 }
             }
         }
         g17_check_cancel(Some(cancel))?;
         self.check_source()?;
-        Ok((best, stats, io))
-    }
-}
-
-impl FileBvh {
-    /// G22: offset euclideo positivo de fresa plana, sin alterar ruta G21 a=0.
-    /// El BVH se recorta a r+a, con la misma politica G16 y presupuesto.
-    pub fn query_g22_flat_allowance_cancelable(
-        &mut self,
-        x: f64,
-        y: f64,
-        radius: f64,
-        allowance: f64,
-        cancel: &AtomicBool,
-    ) -> Result<(Option<f64>, FileQueryStats, G15IoStats, G16Decision), StlBvhError> {
-        g17_check_cancel(Some(cancel))?;
-        if !x.is_finite()
-            || !y.is_finite()
-            || !radius.is_finite()
-            || radius <= 0.0
-            || !allowance.is_finite()
-            || allowance <= 0.0
-        {
-            return Err(ContactError::InvalidInput.into());
-        }
-        let reach = radius + allowance;
-        if !(reach * reach).is_finite() {
+        if best_upper.is_some_and(|z| z-best_lower > TOLERANCE) {
             return Err(StlBvhError::ArithmeticRange);
         }
-        self.check_source()?;
-        let cache = self
-            .block_cache
-            .as_ref()
-            .filter(|_| self.g16_budget.is_some())
-            .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
-        let G16CandidateSample { count, warm, .. } = self.g16_sample_candidates(x, y, reach, cache);
-        g17_check_cancel(Some(cancel))?;
-        let decision = G16Decision {
-            mode: g16_choose_mode(count, warm),
-            sampled_candidates: count,
-            sampled_cached_records: warm,
-        };
-        let (z, stats, io) = match decision.mode {
-            G16AccessMode::Blocks => {
-                let mut temporary = G15BlockCache::new(G15_BLOCK_BYTES)?;
-                self.query_g22_flat_with_cache(x, y, radius, allowance, &mut temporary, cancel)?
-            }
-            G16AccessMode::Cached => {
-                let mut cache = self
-                    .block_cache
-                    .take()
-                    .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
-                let result =
-                    self.query_g22_flat_with_cache(x, y, radius, allowance, &mut cache, cancel);
-                self.block_cache = Some(cache);
-                result?
-            }
-        };
-        g17_check_cancel(Some(cancel))?;
-        Ok((z, stats, io, decision))
-    }
-
-    fn query_g22_flat_with_cache(
-        &mut self,
-        x: f64,
-        y: f64,
-        radius: f64,
-        allowance: f64,
-        cache: &mut G15BlockCache,
-        cancel: &AtomicBool,
-    ) -> Result<(Option<f64>, FileQueryStats, G15IoStats), StlBvhError> {
-        g17_check_cancel(Some(cancel))?;
-        self.check_source()?;
-        let reach = radius + allowance;
-        let mut stats = FileQueryStats::default();
-        let mut io = G15IoStats::default();
-        let mut best = None::<f64>;
-        let mut stack = vec![0_u32];
-        while let Some(id) = stack.pop() {
-            let node = self.index.nodes[id as usize];
-            stats.nodes_visited += 1;
-            if !disk_could_intersect(node.bounds, x, y, reach) {
-                continue;
-            }
-            if node.left != NO_CHILD {
-                stack.push(node.right);
-                stack.push(node.left);
-            } else {
-                for p in &self.index.records[node.start as usize..node.end as usize] {
-                    if !disk_could_intersect(p.bounds(), x, y, reach) {
-                        continue;
-                    }
-                    stats.candidates += 1;
-                    if stats.candidates % 256 == 0 {
-                        g17_check_cancel(Some(cancel))?;
-                    }
-                    let record =
-                        cache.record(&mut self.source, self.index.records.len(), p.id, &mut io)?;
-                    stats.stl_records_read += 1;
-                    if let Some(z) = flat_tip_height_triangle_allowance(
-                        stl_triangle_affine(record, self.index.geometry_affine)?,
-                        x,
-                        y,
-                        radius,
-                        allowance,
-                    )? {
-                        best = Some(best.map_or(z, |previous| previous.max(z)));
-                    }
-                }
-            }
-        }
-        g17_check_cancel(Some(cancel))?;
-        self.check_source()?;
-        Ok((best, stats, io))
+        Ok((best_upper,stats,io))
     }
 }
 
@@ -1796,13 +1509,15 @@ mod integration_tests {
         let mesh: Vec<[Vec3; 3]> = triangles.iter().map(|tri| {
             tri.map(|v| Vec3 { x: v[0] as f64, y: v[1] as f64, z: v[2] as f64 })
         }).collect();
-        let (z, stats, _, _) = bvh.query_g21_flat_cancelable(0.0, 0.0, 1.0, &cancel).unwrap();
-        assert_eq!(z, flat_tip_height_mesh(&mesh, 0.0, 0.0, 1.0).unwrap());
-        assert_eq!(z, Some(23.0));
+        let profile=CutterProfile::new(crate::cam_geometry::tool_profile::CutterGeometry::Flat{diameter_model:2.0},0.0).unwrap();
+        let (z,stats,_) = bvh.query_profile_cancelable(0.0,0.0,&profile,&cancel).unwrap();
+        let reference=flat_tip_height_mesh(&mesh,0.0,0.0,1.0).unwrap().unwrap();
+        assert!((z.unwrap()-reference).abs()<=1e-6);
+        assert!((z.unwrap()-23.0).abs()<=1e-6);
         assert!(stats.candidates < triangles.len() / 2, "{stats:?}");
-        assert_eq!(bvh.query_g21_flat_cancelable(20.0, 20.0, 1.0, &cancel).unwrap().0, None);
+        assert_eq!(bvh.query_profile_cancelable(20.0,20.0,&profile,&cancel).unwrap().0, None);
         cancel.store(true, Ordering::Relaxed);
-        assert!(matches!(bvh.query_g21_flat_cancelable(0.0, 0.0, 1.0, &cancel), Err(StlBvhError::Cancelled)));
+        assert!(matches!(bvh.query_profile_cancelable(0.0,0.0,&profile,&cancel), Err(StlBvhError::Cancelled)));
     }
 
     #[test]
@@ -1832,8 +1547,13 @@ mod integration_tests {
             for y in [-3.0, -0.5, 1.0, 3.0] {
                 for radius in [0.125, 0.5, 2.0] {
                     let expected = flat_tip_height_mesh(&mesh, x, y, radius).unwrap();
-                    let actual = bvh.query_g21_flat_cancelable(x, y, radius, &cancel).unwrap().0;
-                    assert_eq!(actual, expected, "x={x} y={y} r={radius}");
+                    let profile=CutterProfile::new(crate::cam_geometry::tool_profile::CutterGeometry::Flat{diameter_model:2.0*radius},0.0).unwrap();
+                    let actual=bvh.query_profile_cancelable(x,y,&profile,&cancel).unwrap().0;
+                    match (actual,expected) {
+                        (Some(a),Some(b))=>assert!((a-b).abs()<=1e-6,"x={x} y={y} r={radius}: {a} != {b}"),
+                        (None,None)=>{},
+                        other=>panic!("contact presence mismatch {other:?}"),
+                    }
                 }
             }
         }

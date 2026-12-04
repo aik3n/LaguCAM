@@ -34,7 +34,7 @@ pub struct ParallelTestParameters {
     pub stepover: f64,
     pub longitudinal: f64,
     pub along_x: bool,
-    /// Sobreespesor euclideo respecto al STL nominal. No es acumulativo.
+    /// Sobrematerial radial y axial respecto al STL nominal, del mismo valor en ambas direcciones. No es acumulativo.
     /// La estrategia TEST presupone que las coordenadas del STL son milimetros.
     #[serde(default, skip_serializing_if = "allowance_is_zero")]
     pub allowance_mm: f64,

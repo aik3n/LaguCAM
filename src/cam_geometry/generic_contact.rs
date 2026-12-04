@@ -118,7 +118,7 @@ fn analytic_line_max(profile: &CutterProfile, lo: f64, hi: f64,
 // On a line in the disk, radius is hypot(perpendicular, s-centre) and Z
 // is affine. The objective is concave, because the radial lower envelope
 // is convex and nondecreasing. All six shared profiles have that property,
-// including their Euclidean offsets. No derivative is needed at a kink.
+// including their radial and axial offsets. No derivative is needed at a kink.
 fn line_max(profile: &CutterProfile, lo: f64, hi: f64, zlo: f64, zhi: f64,
             centre: f64, perpendicular: f64, tolerance: f64) -> Result<ContactBounds, ContactError> {
     let scale = profile.radius().max(profile.nominal_max_height().abs())
@@ -266,8 +266,7 @@ fn face_max(p:[Vec3;3], profile:&CutterProfile, tolerance:f64)->Result<Option<Co
 /// `tolerance` is an absolute optimization tolerance in model units.
 /// `None` means no triangle contact, not a safe machine movement.
 /// On inability to meet the numerical tolerance return an error, never a
-/// knowingly unconverged approximation. This reference solver is not yet
-/// wired into BVH or the production CAM pipeline.
+/// knowingly unconverged approximation. The same solver is used for every cutting profile.
 pub fn continuous_tip_bounds_triangle(triangle:[Vec3;3], x:f64,y:f64,
     profile:&CutterProfile,tolerance:f64)->Result<Option<ContactBounds>,ContactError>{
     if !x.is_finite() || !y.is_finite() || !tolerance.is_finite() || tolerance<=0.0
@@ -317,7 +316,7 @@ mod tests {
                 }
             }
         }}
-        let p=CutterProfile::new(cutters()[1],0.2).unwrap();
+        let p=CutterProfile::new(cutters()[1],0.0).unwrap();
         let perp=0.7_f64;
         let reach=((p.radius()-perp)*(p.radius()+perp)).sqrt();
         let slope=1.7_f64;
@@ -345,7 +344,7 @@ mod tests {
                 if m<=cone {0.1*(norm-1.)}else{3.*m-h_t-(3.-tangent)*cone}];
             for (c,e) in cutters().into_iter().zip(expected){for a in [0.,0.2]{
                 let p=CutterProfile::new(c,a).unwrap();
-                check(continuous_tip_bounds_triangle(t,0.,0.,&p,TOL).unwrap().unwrap(),10.+e+a*norm);
+                check(continuous_tip_bounds_triangle(t,0.,0.,&p,TOL).unwrap().unwrap(),10.+e+a*(1.0+m));
             }}
         }
     }
@@ -376,7 +375,7 @@ mod tests {
         let t=[v(-4.,-2.,1.),v(4.,-1.,5.),v(1.,4.,2.)];
         for a in [0.1,0.5]{
             let p=CutterProfile::new(cutters()[1],a).unwrap();
-            let r=ball_tip_height_triangle(t,0.,0.,3.+a).unwrap().unwrap()+a;
+            let r=bull_tip_height_triangle(t,0.,0.,3.,3.,a).unwrap().unwrap();
             check(continuous_tip_bounds_triangle(t,0.,0.,&p,TOL).unwrap().unwrap(),r);
             let p=CutterProfile::new(cutters()[2],a).unwrap();
             let r=bull_tip_height_triangle(t,0.,0.,3.,0.5,a).unwrap().unwrap();
