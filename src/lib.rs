@@ -13,3 +13,7 @@ pub mod nc_verify;
 pub mod toolpath;
 pub mod toolpath_links;
 pub mod toolpath_validation;
+
+#[cfg(test)]
+#[path = "../tests/diagnostics/diagnostico_envolvente_monotona.rs"]
+mod diagnostico_envolvente_monotona;
