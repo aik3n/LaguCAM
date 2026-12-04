@@ -72,6 +72,7 @@ pub struct SparseMaterial {
     snapshots: Vec<Snapshot>,
     cursor: f64,
     replayed_moves: usize,
+    operation_mode: bool,
 }
 
 impl SparseMaterial {
@@ -106,6 +107,7 @@ impl SparseMaterial {
             snapshots: Vec::new(),
             cursor: 0.0,
             replayed_moves: 0,
+            operation_mode: false,
         })
     }
 
@@ -118,7 +120,7 @@ impl SparseMaterial {
         cancel: &AtomicBool,
         progress: &AtomicUsize,
     ) -> Result<(), String> {
-        if self.cursor != 0.0 || !self.tiles.is_empty() {
+        if self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty() {
             return Err("El calculo final requiere un bruto nuevo".into());
         }
         if segments.len() > MAX_SIM_MOVES {
@@ -143,6 +145,74 @@ impl SparseMaterial {
         self.trim_snapshots()?;
         Ok(())
     }
+    /// Aplica una operacion sobre el material restante sin modificar el estado
+    /// de entrada en caso de error o cancelacion. El resultado se publica solo
+    /// despues de completar todos los movimientos y verificar el presupuesto.
+    /// La fresa es la de esta instancia: la resolucion multiherramienta queda
+    /// pendiente de un contrato propio. No modifica el cursor NC de reproduccion.
+    pub fn apply_operation(
+        &mut self,
+        segments: &[CutSegment],
+        cancel: &AtomicBool,
+        progress: &AtomicUsize,
+    ) -> Result<(), String> {
+        if self.cursor != 0.0 || !self.snapshots.is_empty()
+            || (!self.operation_mode && !self.tiles.is_empty())
+        {
+            return Err("El material de operaciones no admite historial NC activo".into());
+        }
+        if segments.len() > MAX_SIM_MOVES {
+            return Err("La operacion excede el limite de movimientos".into());
+        }
+        progress.store(0, Ordering::Relaxed);
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Operacion cancelada".into());
+        }
+        // Clonar Arc y el indice, nunca los datos de las alturas. Las tiles
+        // solo se copian al escribir; el estado original sigue intacto.
+        let mut candidate = Self {
+            config: self.config,
+            cells: self.cells,
+            spacing: self.spacing,
+            tiles: self.tiles.clone(),
+            dirty_tiles: HashSet::new(),
+            snapshots: Vec::new(),
+            cursor: 0.0,
+            replayed_moves: 0,
+            operation_mode: true,
+        };
+        for (index, segment) in segments.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Operacion cancelada".into());
+            }
+            candidate.apply(segment, 0.0, 1.0)?;
+            if (index + 1) % 64 == 0 {
+                candidate.check_operation_budget(self)?;
+            }
+            progress.store(index + 1, Ordering::Relaxed);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Operacion cancelada".into());
+        }
+        candidate.check_operation_budget(self)?;
+        self.tiles = candidate.tiles;
+        self.dirty_tiles.extend(candidate.dirty_tiles);
+        self.operation_mode = true;
+        Ok(())
+    }
+
+    fn check_operation_budget(&self, previous: &Self) -> Result<(), String> {
+        // Contar una sola vez las tiles compartidas entre ambos estados.
+        let copied = self.tiles.iter().filter(|(key, tile)| {
+            previous.tiles.get(*key).is_none_or(|old| !Arc::ptr_eq(old, tile))
+        }).count();
+        let bytes = previous.tiles.len().saturating_add(copied).saturating_mul(TILE_BYTES);
+        if bytes > self.budget_bytes() {
+            return Err("La transaccion supera el presupuesto de alturas".into());
+        }
+        Ok(())
+    }
+
     pub fn fresh(&self) -> Result<Self, String> {
         Self::new(self.config)
     }
@@ -410,6 +480,9 @@ impl SparseMaterial {
     /// fraccion = parte del movimiento siguiente.
     /// El estado anterior permanece sin cambios si falla la validacion.
     pub fn seek(&mut self, segments: &[CutSegment], target: f64) -> Result<(), String> {
+        if self.operation_mode {
+            return Err("El material de operaciones no admite reproduccion NC".into());
+        }
         if segments.len() > MAX_SIM_MOVES
             || !target.is_finite()
             || !(0.0..=segments.len() as f64).contains(&target)
@@ -522,6 +595,95 @@ mod tests {
         let progress = AtomicUsize::new(0);
         assert!(field.calculate_final(&movements(), &cancelled, &progress).is_err());
         assert_eq!(progress.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn operations_preserve_material_and_match_one_continuous_sweep() {
+        for shape in [CutterShape::Flat, CutterShape::Ball] {
+            let moves = movements();
+            let mut field = SparseMaterial::new(config(shape, 0.1)).unwrap();
+            let mut reference = SparseMaterial::new(config(shape, 0.1)).unwrap();
+            let cancel = AtomicBool::new(false);
+            let progress = AtomicUsize::new(0);
+            field.apply_operation(&moves[..2], &cancel, &progress).unwrap();
+            assert_eq!(progress.load(Ordering::Relaxed), 2);
+            assert!(field.height_at(100, 50).unwrap() < 8.0);
+            let first = field.height_at(100, 50).unwrap();
+            field.apply_operation(&moves[2..], &cancel, &progress).unwrap();
+            reference.calculate_final(&moves, &cancel, &progress).unwrap();
+            for y in 0..201 {
+                for x in 0..201 {
+                    assert_eq!(field.height_at(x, y), reference.height_at(x, y));
+                }
+            }
+            assert!(field.height_at(100, 50).unwrap() <= first);
+            assert_eq!(field.stats().cursor, 0.0);
+            assert_eq!(field.stats().checkpoints, 0);
+            assert!(field.seek(&moves, 1.0).is_err());
+            assert!(field.calculate_final(&moves, &cancel, &progress).is_err());
+        }
+    }
+
+    #[test]
+    fn operation_failure_and_cancellation_preserve_previous_material() {
+        let moves = movements();
+        let mut field = SparseMaterial::new(config(CutterShape::Flat, 0.1)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        field.apply_operation(&moves[..2], &cancel, &progress).unwrap();
+        field.take_dirty_regions();
+        let previous = field.height_at(100, 50);
+        let previous_tiles = field.stats().tiles;
+        let before: Vec<_> = (0..201)
+            .flat_map(|y| (0..201).map(move |x| (x, y)))
+            .map(|(x, y)| field.height_at(x, y))
+            .collect();
+        let mut deeper = moves[1];
+        deeper.from_model_mm[2] = 2.0;
+        deeper.to_model_mm[2] = 2.0;
+        let mut invalid = deeper;
+        invalid.to_model_mm[0] = f64::NAN;
+        assert!(field.apply_operation(&[deeper, invalid], &cancel, &progress).is_err());
+        for (index, expected) in before.into_iter().enumerate() {
+            assert_eq!(field.height_at(index % 201, index / 201), expected);
+        }
+        assert_eq!(field.height_at(100, 50), previous);
+        assert_eq!(field.stats().tiles, previous_tiles);
+        assert!(field.take_dirty_regions().is_empty());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(field.apply_operation(&moves[2..], &cancel, &progress).is_err());
+        assert_eq!(field.height_at(100, 50), previous);
+        assert!(field.take_dirty_regions().is_empty());
+    }
+
+    #[test]
+    fn operation_budget_failure_preserves_previous_material() {
+        let mut cfg = config(CutterShape::Flat, 0.1);
+        cfg.height_budget_mib = 1;
+        cfg.stock.size_mm = [200.0, 200.0, 8.0];
+        let mut field = SparseMaterial::new(cfg).unwrap();
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let row = CutSegment {
+            from_model_mm: [1.0, 1.0, 4.0],
+            to_model_mm: [199.0, 1.0, 4.0],
+            spindle_on: true,
+            rapid: false,
+            nc_line: 1,
+        };
+        field.apply_operation(&[row], &cancel, &progress).unwrap();
+        let height = field.height_at(1000, 10);
+        field.take_dirty_regions();
+        let rows: Vec<_> = (0..160).map(|i| CutSegment {
+            from_model_mm: [1.0, 2.0 + i as f64 * 1.2, 3.0],
+            to_model_mm: [199.0, 2.0 + i as f64 * 1.2, 3.0],
+            spindle_on: true,
+            rapid: false,
+            nc_line: i + 2,
+        }).collect();
+        assert!(field.apply_operation(&rows, &cancel, &progress).is_err());
+        assert_eq!(field.height_at(1000, 10), height);
+        assert!(field.take_dirty_regions().is_empty());
     }
     fn config(shape: CutterShape, spacing_mm: f64) -> SparseConfig {
         SparseConfig {
