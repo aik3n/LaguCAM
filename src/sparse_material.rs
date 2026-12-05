@@ -69,6 +69,224 @@ struct HfNode { lo: [f64; 3], hi: [f64; 3], begin: usize, end: usize, children: 
 #[derive(Default)]
 struct HfTreeStats { nodes: u64, pruned_nodes: u64, pruned_refs: u64, leaf_calls: u64, fallback_tiles: u64, effective_radius: bool }
 
+// Read-only experiment: exact axis-aligned contiguous, monotone NC runs.
+// A compatible run is a candidate, not a proof of numerical equivalence.
+const HF_MIN_PASS_SEGMENTS: usize = 8;
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct HfPassStats {
+    passes: [usize; 2],
+    moves: [usize; 2],
+    reverse_passes: [usize; 2],
+    longest: [usize; 2],
+    short_moves: usize,
+    other_moves: usize,
+    rapid_moves: usize,
+}
+
+fn hf_pass_direction(m: &CutSegment) -> Option<(usize, bool)> {
+    if m.rapid || !m.from_model_mm.iter().chain(m.to_model_mm.iter()).all(|v| v.is_finite()) {
+        return None;
+    }
+    let dx = m.to_model_mm[0] - m.from_model_mm[0];
+    let dy = m.to_model_mm[1] - m.from_model_mm[1];
+    let dz = m.to_model_mm[2] - m.from_model_mm[2];
+    if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() { return None; }
+    // Same nonvertical threshold as the continuous sweep. No snapping.
+    if dy == 0.0 && dx.abs() > 1e-8 && (dx*dx).is_finite() { Some((0, dx < 0.0)) }
+    else if dx == 0.0 && dy.abs() > 1e-8 && (dy*dy).is_finite() { Some((1, dy < 0.0)) }
+    else { None }
+}
+
+fn hf_classify_passes(segments: &[CutSegment], cancel: &AtomicBool) -> Result<HfPassStats, String> {
+    let mut stats = HfPassStats::default();
+    let mut i = 0;
+    while i < segments.len() {
+        if cancel.load(Ordering::Relaxed) { return Err("Analisis de pasadas cancelado".into()); }
+        let Some((axis, reverse)) = hf_pass_direction(&segments[i]) else {
+            stats.other_moves += 1;
+            if segments[i].rapid { stats.rapid_moves += 1; }
+            i += 1;
+            continue;
+        };
+        let start = i;
+        i += 1;
+        while i < segments.len()
+            && segments[i-1].to_model_mm == segments[i].from_model_mm
+            && hf_pass_direction(&segments[i]) == Some((axis, reverse)) {
+            if cancel.load(Ordering::Relaxed) { return Err("Analisis de pasadas cancelado".into()); }
+            i += 1;
+        }
+        let len = i - start;
+        if len >= HF_MIN_PASS_SEGMENTS {
+            stats.passes[axis] += 1;
+            stats.moves[axis] += len;
+            stats.longest[axis] = stats.longest[axis].max(len);
+            stats.reverse_passes[axis] += usize::from(reverse);
+        } else { stats.short_moves += len; }
+    }
+    Ok(stats)
+}
+
+// Experimental hybrid sweep. The ordering property is mathematical;
+// floating-point contact bounds and disk tangencies can break numerical order.
+// Verification is the default experimental mode; hybrid-only is opt-in.
+#[derive(Default)]
+struct HfMonotoneStats {
+    runs: usize,
+    run_refs: usize,
+    general_refs: usize,
+    run_fallbacks: usize,
+    rows: u64,
+    rows_pruned: u64,
+    blocks_tested: u64,
+    blocks_pruned: u64,
+    block_samples_pruned: u64,
+    row_fallbacks: u64,
+    calls: u64,
+    compared_tiles: usize,
+    budget_tiles: usize,
+    compared_slots: u64,
+    different_tiles: usize,
+    different_bits: u64,
+    lower_samples: u64,
+    higher_samples: u64,
+    max_error_mm: f64,
+    hybrid_s: f64,
+    reference_s: f64,
+    compare_s: f64,
+}
+
+struct HfMonoRun {
+    begin: usize,
+    end: usize,
+    axis: usize,
+    reverse: bool,
+    z_min: f64,
+}
+
+// Same canonical projection and contact solver as the generic production
+// sweep. The index has already excluded segments outside the stock in Z.
+fn hf_mono_value(profile: &crate::cam_geometry::tool_profile::CutterProfile,
+    m: &CutSegment, p: [f64;2], bottom: f64) -> Result<f64,String> {
+    let a=m.from_model_mm; let b=m.to_model_mm;
+    let dx=b[0]-a[0]; let dy=b[1]-a[1]; let dz=b[2]-a[2];
+    let px=p[0]-a[0]; let py=p[1]-a[1];
+    let horizontal2=dx*dx+dy*dy; let horizontal=horizontal2.sqrt();
+    let t0=(px*dx+py*dy)/horizontal2;
+    let perpendicular2=(px*px+py*py-t0*t0*horizontal2).max(0.0);
+    let r=profile.radius(); let r2=r*r;
+    if perpendicular2>r2 {return Ok(f64::INFINITY);}
+    let window=(r2-perpendicular2).max(0.0).sqrt()/horizontal;
+    let lo=(t0-window).max(0.0); let hi=(t0+window).min(1.0);
+    if lo>hi {return Ok(f64::INFINITY);}
+    let perpendicular=perpendicular2.sqrt();
+    let z0=a[2]-bottom;
+    if dz==0.0 {
+        let t=t0.clamp(lo,hi);
+        let rho=perpendicular.hypot((t-t0)*horizontal).min(r);
+        return Ok(z0+profile.height_at(rho).ok_or("Perfil radial invalido")?);
+    }
+    let bounds=line_max(profile,(lo-t0)*horizontal,(hi-t0)*horizontal,
+        -(z0+dz*lo),-(z0+dz*hi),0.0,perpendicular,1e-6)
+        .map_err(|e|format!("Linea {}: envolvente monotona: {e:?}",m.nc_line))?;
+    Ok(-bounds.lower)
+}
+
+struct HfMonoRow<'a> {
+    ids: &'a [u32],
+    segments: &'a [CutSegment],
+    profile: &'a crate::cam_geometry::tool_profile::CutterProfile,
+    cancel: &'a AtomicBool,
+    axis: usize,
+    reverse: bool,
+    first: usize,
+    origin: f64,
+    spacing: f64,
+    fixed: f64,
+    bottom: f64,
+    top: f64,
+    reach: f64,
+    guard: f64,
+    values: [f32; TILE],
+    calls: u64,
+}
+
+impl HfMonoRow<'_> {
+    fn segment(&self,i:usize)->&CutSegment {
+        let j=if self.reverse {self.ids.len()-1-i} else {i};
+        &self.segments[self.ids[j] as usize]
+    }
+    fn sample(&self,j:usize)->f64 {
+        self.origin+(self.first+j) as f64*self.spacing
+    }
+    // Ordered raw segment endpoints; the guard covers canonical endpoint
+    // rounding. Reverse runs change search order, never NC parametrization.
+    fn edge(&self,i:usize,upper:bool)->f64 {
+        let m=self.segment(i);
+        let a=m.from_model_mm[self.axis]; let b=m.to_model_mm[self.axis];
+        if upper {a.max(b)} else {a.min(b)}
+    }
+    fn bound(&self,x:f64,upper:bool)->usize {
+        let mut a=0; let mut b=self.ids.len();
+        while a<b {
+            let mid=a+(b-a)/2;
+            let before=if upper {self.edge(mid,false)<=x} else {self.edge(mid,true)<x};
+            if before {a=mid+1;} else {b=mid;}
+        }
+        a
+    }
+    fn scan(&mut self,j:usize,a:usize,b:usize)->Result<Option<usize>,String> {
+        if self.cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+        let x=self.sample(j);
+        let lo=self.bound(x-self.reach-self.guard,false).max(a);
+        let hi=self.bound(x+self.reach+self.guard,true).min(b+1);
+        let mut p=[0.0;2]; p[self.axis]=x; p[1-self.axis]=self.fixed;
+        let mut best=f64::INFINITY; let mut winner=None;
+        for i in lo..hi {
+            if i%256==0 && self.cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+            self.calls+=1;
+            let v=hf_mono_value(self.profile,self.segment(i),p,self.bottom)?;
+            if v<best {best=v;winner=Some(i);}
+        }
+        self.values[j]=best.clamp(0.0,self.top) as f32;
+        Ok(winner)
+    }
+    fn visit(&mut self,left:usize,right:usize,a:usize,b:usize)->Result<bool,String> {
+        if left>right {return Ok(true);}
+        let j=left+(right-left)/2;
+        let Some(w)=self.scan(j,a,b)? else {return Ok(false);};
+        if j>left && !self.visit(left,j-1,a,w)? {return Ok(false);}
+        if j<right && !self.visit(j+1,right,w,b)? {return Ok(false);}
+        Ok(true)
+    }
+    fn solve_range(&mut self,mut l:usize,mut end:usize)->Result<bool,String> {
+        let last=self.ids.len()-1;
+        let min=self.edge(0,false)-self.reach-self.guard;
+        let max=self.edge(last,true)+self.reach+self.guard;
+        while l<end && self.sample(l)<min {l+=1;}
+        while end>l && self.sample(end-1)>max {end-=1;}
+        // Unlike the synthetic diagnostic, a tile/run can have no contact at
+        // its ends. Find the first/last feasible sample without assuming one.
+        let mut a=None;
+        while l<end {
+            a=self.scan(l,0,last)?;
+            if a.is_some() {break;}
+            l+=1;
+        }
+        let Some(a)=a else {return Ok(true);};
+        let mut r=end-1;
+        while r>l {
+            if let Some(b)=self.scan(r,0,last)? {
+                if b<a {return Ok(false);}
+                return if r-l>1 {self.visit(l+1,r-1,a,b)} else {Ok(true)};
+            }
+            r-=1;
+        }
+        Ok(true)
+    }
+}
+
 fn hf_build(entries: &mut [HfEntry], base: usize, nodes: &mut Vec<HfNode>) -> usize {
     let mut lo = [f64::INFINITY;3];
     let mut hi = [f64::NEG_INFINITY;3];
@@ -195,6 +413,16 @@ impl SparseMaterial {
         if segments.len() > MAX_SIM_MOVES {
             return Err("El programa NC excede el limite de movimientos".into());
         }
+        if std::env::var_os("LAGUCAM_HEIGHTFIELD_PASS_DIAG").is_some_and(|v| v == "1") {
+            let start = std::time::Instant::now();
+            let s = hf_classify_passes(segments, cancel)?;
+            let compatible = s.moves[0] + s.moves[1];
+            let percent = 100.0 * compatible as f64 / segments.len().max(1) as f64;
+            eprintln!("[HF PASSES] seconds={:.6} moves={} min_segments={} x_passes={} y_passes={} x_moves={} y_moves={} x_reverse={} y_reverse={} x_longest={} y_longest={} short_moves={} other_moves={} rapid_moves={} compatible={} compatible_pct={percent:.4}",
+                start.elapsed().as_secs_f64(), segments.len(), HF_MIN_PASS_SEGMENTS,
+                s.passes[0], s.passes[1], s.moves[0], s.moves[1], s.reverse_passes[0], s.reverse_passes[1],
+                s.longest[0], s.longest[1], s.short_moves, s.other_moves, s.rapid_moves, compatible);
+        }
         if std::env::var_os("LAGUCAM_HEIGHTFIELD_TILED").is_some_and(|v| v == "1") {
             return self.calculate_final_tiled(segments, cancel, progress);
         }
@@ -260,12 +488,33 @@ impl SparseMaterial {
         // Experimental opt-in; the existing single-thread path is the default.
         let workers = std::env::var("LAGUCAM_HEIGHTFIELD_THREADS").ok()
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1,8);
+        let mode=std::env::var("LAGUCAM_HEIGHTFIELD_MONOTONE").unwrap_or_default();
+        let experimental=matches!(mode.as_str(),"1"|"verify"|"hybrid");
+        if experimental && matches!(self.config.cutter.shape,CutterShape::Profile(_)) {
+            // Unverified hybrid is explicitly experimental; default remains BVH.
+            return self.calculate_final_tiled_experiment(segments,cancel,progress,hierarchical,1,true,mode!="hybrid");
+        }
+        if experimental {eprintln!("[HF MONOTONE] unsupported_profile=true; using reference");}
         self.calculate_final_tiled_workers(segments,cancel,progress,hierarchical,workers)
     }
 
     fn calculate_final_tiled_workers(
         &mut self, segments: &[CutSegment], cancel: &AtomicBool,
         progress: &AtomicUsize, hierarchical: bool, requested_workers: usize,
+    ) -> Result<(), String> {
+        self.calculate_final_tiled_mode(segments,cancel,progress,hierarchical,requested_workers,false)
+    }
+
+    fn calculate_final_tiled_mode(
+        &mut self, segments: &[CutSegment], cancel: &AtomicBool,
+        progress: &AtomicUsize, hierarchical: bool, requested_workers: usize, hybrid: bool,
+    ) -> Result<(), String> {
+        self.calculate_final_tiled_experiment(segments,cancel,progress,hierarchical,requested_workers,hybrid,true)
+    }
+
+    fn calculate_final_tiled_experiment(
+        &mut self, segments: &[CutSegment], cancel: &AtomicBool,
+        progress: &AtomicUsize, hierarchical: bool, requested_workers: usize, hybrid: bool, verify: bool,
     ) -> Result<(), String> {
         if self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty()
             || segments.len() > MAX_SIM_MOVES {
@@ -346,17 +595,42 @@ impl SparseMaterial {
         // exceeds the height budget, retain the original sparse serial path.
         // This budget does not include index/BVH scratch or allocator metadata.
         let budget_fallback = keys.len().saturating_mul(TILE_BYTES)>self.budget_bytes();
-        let workers = if budget_fallback { 1 } else {
+        let workers = if budget_fallback || hybrid { 1 } else {
             requested_workers.clamp(1,8).min(keys.len().max(1))
         };
+        let mut mono_stats=HfMonotoneStats::default();
         let sweep_start=std::time::Instant::now();
         if workers == 1 {
             for key in keys {
                 if candidate.tiles.len().saturating_add(1).saturating_mul(TILE_BYTES)>self.budget_bytes() {
                     return Err("Presupuesto de alturas insuficiente para calculo por tiles".into());
                 }
-                candidate.hf_calculate_tile(key,&index[&key],segments,cancel,&mut diag,
-                    hierarchical,prune,spatial,&mut tree_stats,&done,refs,progress)?;
+                if hybrid && candidate.tiles.len().saturating_add(if verify {2} else {1}).saturating_mul(TILE_BYTES)<=self.budget_bytes() {
+                    let tick=std::time::Instant::now();
+                    candidate.hf_monotone_tile(key,&index[&key],segments,cancel,hierarchical,prune,spatial,
+                        tree_stats.effective_radius,&mut mono_stats)?;
+                    mono_stats.hybrid_s+=tick.elapsed().as_secs_f64();
+                    if verify {
+                        let tick=std::time::Instant::now();
+                        let mut reference=Self::new(self.config)?;
+                        reference.hf_calculate_tile(key,&index[&key],segments,cancel,&mut diag,
+                            hierarchical,prune,spatial,&mut tree_stats,&done,refs,progress)?;
+                        mono_stats.reference_s+=tick.elapsed().as_secs_f64();
+                        let tick=std::time::Instant::now();
+                        candidate.hf_verify_monotone_tile(&mut reference,key,&mut mono_stats);
+                        mono_stats.compare_s+=tick.elapsed().as_secs_f64();
+                    } else {
+                        let completed=done.fetch_add(index[&key].len(),Ordering::Relaxed)+index[&key].len();
+                        let scaled=((completed as u128 * segments.len() as u128)/refs.max(1) as u128) as usize;
+                        progress.fetch_max(scaled.min(segments.len().saturating_sub(1)),Ordering::Relaxed);
+                    }
+                } else {
+                    if hybrid {mono_stats.budget_tiles+=1;}
+                    let tick=std::time::Instant::now();
+                    candidate.hf_calculate_tile(key,&index[&key],segments,cancel,&mut diag,
+                        hierarchical,prune,spatial,&mut tree_stats,&done,refs,progress)?;
+                    if hybrid {mono_stats.reference_s+=tick.elapsed().as_secs_f64();}
+                }
             }
         } else {
             // Schedule heavier tiles first, then dynamically claim remaining
@@ -433,6 +707,19 @@ impl SparseMaterial {
                 start.elapsed().as_secs_f64(),segments.len(),d.candidates,d.updates,d.optimizer_calls,d.optimizer_pruned,d.spatial_candidates_pruned,candidate.height_bytes());
             eprintln!("[HF HASH] fnv64={:016x}",candidate.height_fingerprint());
         }
+        if hybrid {
+            let s=&mono_stats;
+            let speedup=if verify && s.hybrid_s>0.0 {s.reference_s/s.hybrid_s} else {0.0};
+            eprintln!("[HF MONOTONE PERF] moves={} index_s={index_s:.6} hybrid_s={:.6} reference_s={:.6} compare_s={:.6} speedup={speedup:.4} total_s={:.6} reference_diag={enabled} workers=1 verify={verify}",
+                segments.len(),s.hybrid_s,s.reference_s,s.compare_s,start.elapsed().as_secs_f64());
+            eprintln!("[HF MONOTONE WORK] runs={} run_refs={} general_refs={} run_fallbacks={} rows={} rows_pruned={} row_fallbacks={} candidate_calls={} refs={refs}",
+                s.runs,s.run_refs,s.general_refs,s.run_fallbacks,s.rows,s.rows_pruned,s.row_fallbacks,s.calls);
+            eprintln!("[HF MONOTONE BLOCKS] tested={} pruned={} samples_pruned={}",
+                s.blocks_tested,s.blocks_pruned,s.block_samples_pruned);
+            eprintln!("[HF MONOTONE CHECK] compared_tiles={} budget_tiles={} compared_slots={} different_tiles={} different_bits={} lower_samples={} higher_samples={} max_error_mm={:.12} published_reference_equivalent={verify}",
+                s.compared_tiles,s.budget_tiles,s.compared_slots,s.different_tiles,s.different_bits,s.lower_samples,s.higher_samples,s.max_error_mm);
+            eprintln!("[HF MONOTONE HASH] fnv64={:016x}",candidate.height_fingerprint());
+        }
         *self = candidate;
         progress.store(segments.len(),Ordering::Relaxed);
         Ok(())
@@ -467,6 +754,227 @@ impl SparseMaterial {
             if pending!=0 {advance(pending);}
         }
         Ok(())
+    }
+
+    // Experimental serial hybrid, with optional external tile verification.
+    // The existing index supplies original NC ids in chronological order.
+    fn hf_monotone_tile(&mut self,key:Key,ids:&[u32],segments:&[CutSegment],
+        cancel:&AtomicBool,hierarchical:bool,prune:bool,spatial:bool,
+        effective_radius:bool,stats:&mut HfMonotoneStats)->Result<(),String> {
+        let profile=self.config.cutter.nominal_profile()?;
+        let stock=self.config.stock;
+        let top=stock.size_mm[2] as f32;
+        let r=profile.radius();
+        let lo=[key.0*TILE,key.1*TILE];
+        let hi=[(lo[0]+TILE-1).min(self.cells[0]-1),(lo[1]+TILE-1).min(self.cells[1]-1)];
+        let rect=(lo[0],hi[0],lo[1],hi[1]);
+        let mut runs=Vec::new(); let mut general=Vec::new();
+        runs.try_reserve_exact(ids.len()/HF_MIN_PASS_SEGMENTS).map_err(|_|"Memoria insuficiente para pasadas locales")?;
+        general.try_reserve_exact(ids.len()).map_err(|_|"Memoria insuficiente para movimientos generales")?;
+        let mut i=0;
+        while i<ids.len() {
+            if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+            let start=i; let m=&segments[ids[i] as usize];
+            let Some((axis,reverse))=hf_pass_direction(m) else {general.push(ids[i]);i+=1;continue;};
+            let mut z_min=(m.from_model_mm[2]-stock.min_mm[2]).min(m.to_model_mm[2]-stock.min_mm[2]);
+            i+=1;
+            while i<ids.len() && ids[i-1].checked_add(1)==Some(ids[i])
+                && segments[ids[i-1] as usize].to_model_mm==segments[ids[i] as usize].from_model_mm
+                && hf_pass_direction(&segments[ids[i] as usize])==Some((axis,reverse)) {
+                if i%256==0 && cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+                let m=&segments[ids[i] as usize];
+                z_min=z_min.min(m.from_model_mm[2]-stock.min_mm[2]).min(m.to_model_mm[2]-stock.min_mm[2]);
+                i+=1;
+            }
+            if i-start>=HF_MIN_PASS_SEGMENTS {
+                runs.push(HfMonoRun{begin:start,end:i,axis,reverse,z_min});
+            } else {general.extend_from_slice(&ids[start..i]);}
+        }
+        // General motions still use the original tile kernel. No original
+        // movement is modified, and every indexed reference is assigned once.
+        stats.general_refs+=general.len();
+        if !general.is_empty() {
+            let mut d=None;
+            let mut tree=HfTreeStats{effective_radius,..HfTreeStats::default()};
+            let done=AtomicUsize::new(0); let progress=AtomicUsize::new(0);
+            self.hf_calculate_tile(key,&general,segments,cancel,&mut d,hierarchical,prune,spatial,
+                &mut tree,&done,general.len(),&progress)?;
+        }
+        // Prepare fixed longitudinal bounds once per run. Rows can then
+        // schedule runs by their own transverse contact lower bound.
+        const MONO_BLOCK:usize=16;
+        const MONO_BLOCKS:usize=TILE.div_ceil(MONO_BLOCK);
+        let block_prune=prune && !std::env::var_os("LAGUCAM_HEIGHTFIELD_NO_MONO_BLOCKS").is_some_and(|v|v=="1");
+        let mut prepared=Vec::new();
+        prepared.try_reserve_exact(runs.len()).map_err(|_|"Memoria insuficiente para cotas de pasadas")?;
+        for run in runs {
+            if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+            let axis=run.axis; let transverse=1-axis;
+            let pass=&ids[run.begin..run.end];
+            let a=segments[pass[0] as usize].from_model_mm;
+            let b=segments[*pass.last().unwrap() as usize].to_model_mm;
+            let scale=a.iter().chain(b.iter()).chain(stock.min_mm.iter()).chain(stock.size_mm.iter())
+                .map(|v|v.abs()).fold(r.max(profile.nominal_max_height().abs()).max(run.z_min.abs()).max(1.0),f64::max);
+            let guard=1e-6+256.0*f64::EPSILON.sqrt()*scale;
+            // Extreme coordinates or near-degenerate geometry: keep the
+            // canonical general sweep rather than trusting a narrow bound.
+            if !guard.is_finite() || guard>=r*0.05 {
+                stats.run_fallbacks+=1; stats.general_refs+=pass.len();
+                for &id in pass {
+                    if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+                    self.apply_profiled_region(&segments[id as usize],0.0,1.0,None,prune,spatial,Some(rect),None)?;
+                }
+                continue;
+            }
+            stats.runs+=1; stats.run_refs+=pass.len();
+            // Fixed longitudinal blocks; precompute a conservative local tip-Z
+            // minimum once per run. Nominal radius, NOT an effective radius,
+            // bounds the support, independent of transverse row or material.
+            let n=hi[axis]-lo[axis]+1;
+            let blocks=n.div_ceil(MONO_BLOCK);
+            let mut floors=[f64::INFINITY;MONO_BLOCKS];
+            if block_prune {
+                for &id in pass {
+                    if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+                    let m=&segments[id as usize];
+                    let a=m.from_model_mm;
+                    let b:[f64;3]=std::array::from_fn(|j|a[j]+(m.to_model_mm[j]-a[j]));
+                    let z=(a[2]-stock.min_mm[2]).min(b[2]-stock.min_mm[2]);
+                    let left=a[axis].min(b[axis])-r-guard;
+                    let right=a[axis].max(b[axis])+r+guard;
+                    for block in 0..blocks {
+                        let begin=lo[axis]+block*MONO_BLOCK;
+                        let end=(begin+MONO_BLOCK-1).min(hi[axis]);
+                        let x0=stock.min_mm[axis]+begin as f64*self.spacing[axis];
+                        let x1=stock.min_mm[axis]+end as f64*self.spacing[axis];
+                        if left<=x1 && right>=x0 {floors[block]=floors[block].min(z);}
+                    }
+                }
+            }
+            prepared.push((run,a[transverse],guard,floors));
+        }
+        // Evaluate the lowest potential height first for each transverse row.
+        // Ordering is a heuristic only; pruning still uses conservative bounds.
+        // All original references remain assigned to exactly one path.
+        let mut candidates=Vec::new();
+        candidates.try_reserve_exact(prepared.len()).map_err(|_|"Memoria insuficiente para orden transversal")?;
+        for axis in 0..2 {
+            if !prepared.iter().any(|(run,_,_,_)|run.axis==axis) {continue;}
+            let transverse=1-axis;
+            let n=hi[axis]-lo[axis]+1;
+            let blocks=n.div_ceil(MONO_BLOCK);
+            for k in lo[transverse]..=hi[transverse] {
+                if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+                let fixed=stock.min_mm[transverse]+k as f64*self.spacing[transverse];
+                let row_rect=if axis==0 {(lo[0],hi[0],k,k)} else {(k,k,lo[1],hi[1])};
+                let mut current=self.hf_rect_max(key,row_rect);
+                candidates.clear();
+                for (i,(run,position,guard,_)) in prepared.iter().enumerate() {
+                    if run.axis!=axis {continue;}
+                    if i%256==0 && cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+                    let d=(fixed-*position).abs();
+                    if d>r+*guard {continue;}
+                    stats.rows+=1;
+                    if current==0.0 {stats.rows_pruned+=1;continue;}
+                    let h=profile.height_at((d-*guard).max(0.0).min(r)).ok_or("Perfil radial invalido")?;
+                    let bound=run.z_min+h-*guard;
+                    if prune && bound>current as f64 {stats.rows_pruned+=1;continue;}
+                    candidates.push((i,d,h,bound));
+                }
+                if prune {candidates.sort_unstable_by(|a,b|a.3.total_cmp(&b.3).then(a.0.cmp(&b.0)));}
+                for &(i,d,h,bound) in &candidates {
+                    if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+                    if current==0.0 || (prune && bound>current as f64) {
+                        stats.rows_pruned+=1;continue;
+                    }
+                    let (run,_,guard,floors)=&prepared[i];
+                    let guard=*guard;
+                    let pass=&ids[run.begin..run.end];
+                    let mut row=HfMonoRow {ids:pass,segments,profile:&profile,cancel,axis,reverse:run.reverse,
+                        first:lo[axis],origin:stock.min_mm[axis],spacing:self.spacing[axis],fixed,
+                        bottom:stock.min_mm[2],top:stock.size_mm[2],reach:((r-d).max(0.0)*(r+d)).sqrt(),
+                        guard,values:[top;TILE],calls:0};
+                    // Near disk tangency retain the general sweep. Else only
+                    // skip a block if every point is already below its bound.
+                    // Solve consecutive surviving blocks as one interval: this
+                    // preserves monotone search across adjacent active blocks.
+                    let mut solved=d<r-guard;
+                    if solved && block_prune {
+                        let mut active=[true;MONO_BLOCKS];
+                        for block in 0..blocks {
+                            let begin=lo[axis]+block*MONO_BLOCK;
+                            let end=(begin+MONO_BLOCK-1).min(hi[axis]);
+                            let subrect=if axis==0 {(begin,end,k,k)} else {(k,k,begin,end)};
+                            let local_top=self.hf_rect_max(key,subrect);
+                            let bound=floors[block]+h-guard;
+                            stats.blocks_tested+=1;
+                            if local_top==0.0 || (bound.is_finite() && bound>local_top as f64) {
+                                active[block]=false;
+                                stats.blocks_pruned+=1;
+                                stats.block_samples_pruned+=(end-begin+1) as u64;
+                            }
+                        }
+                        let mut block=0;
+                        while block<blocks {
+                            if !active[block] {block+=1;continue;}
+                            let begin=block;
+                            while block<blocks && active[block] {block+=1;}
+                            if !row.solve_range(begin*MONO_BLOCK,(block*MONO_BLOCK).min(n))? {
+                                solved=false;break;
+                            }
+                        }
+                    } else if solved {
+                        solved=row.solve_range(0,n)?;
+                    }
+                    stats.calls+=row.calls;
+                    if !solved {
+                        stats.row_fallbacks+=1;
+                        for &id in pass {
+                            if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
+                            self.apply_profiled_region(&segments[id as usize],0.0,1.0,None,prune,spatial,Some(row_rect),None)?;
+                        }
+                        current=self.hf_rect_max(key,row_rect);
+                    } else {
+                        let mut changed=false;
+                        for j in 0..n {
+                            let (x,y)=if axis==0 {(lo[0]+j,k)} else {(k,lo[1]+j)};
+                            changed |= self.lower_sample(x,y,row.values[j],top);
+                        }
+                        if changed {current=self.hf_rect_max(key,row_rect);}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Compare the entire tile representation, including its padding and
+    // existence. Any discrepancy is measured and replaced by the reference.
+    fn hf_verify_monotone_tile(&mut self,reference:&mut Self,key:Key,stats:&mut HfMonotoneStats) {
+        let top=self.config.stock.size_mm[2] as f32;
+        let mut differences=0u64;
+        let presence_diff={
+            let a=self.tiles.get(&key); let b=reference.tiles.get(&key);
+            for i in 0..SAMPLES_PER_TILE {
+                let x=a.map_or(top,|tile|tile[i]); let y=b.map_or(top,|tile|tile[i]);
+                if x.to_bits()!=y.to_bits() {
+                    differences+=1;
+                    stats.lower_samples+=u64::from(x<y);stats.higher_samples+=u64::from(x>y);
+                    stats.max_error_mm=stats.max_error_mm.max((x as f64-y as f64).abs());
+                }
+            }
+            a.is_some()!=b.is_some()
+        };
+        stats.compared_tiles+=1; stats.compared_slots+=SAMPLES_PER_TILE as u64;
+        stats.different_bits+=differences;
+        if differences!=0 || presence_diff {
+            stats.different_tiles+=1;
+            self.tiles.remove(&key); self.dirty_tiles.remove(&key);
+            if let Some(tile)=reference.tiles.remove(&key) {
+                self.tiles.insert(key,tile);
+                if reference.dirty_tiles.contains(&key) {self.dirty_tiles.insert(key);}
+            }
+        }
     }
 
     // Build one local BVH at a time per worker; no duplication of CutSegment payloads.
@@ -1223,6 +1731,160 @@ impl SparseMaterial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pass_classification_exact_axes_and_fallback() {
+        let mut moves = Vec::new();
+        let mut push = |a, b, rapid| moves.push(CutSegment {
+            from_model_mm:a, to_model_mm:b, spindle_on:true, rapid, nc_line:1,
+        });
+        for i in 0..10 { let x=i as f64; push([x,0.,1.],[x+1.,0.,1.],false); }
+        push([10.,0.,1.],[10.,1.,1.],true);
+        for i in 0..9 { let x=10.-i as f64; push([x,1.,1.],[x-1.,1.,1.],false); }
+        for i in 0..8 { let y=1.+i as f64; push([1.,y,1.],[1.,y+1.,1.],false); }
+        push([1.,9.,1.],[2.,9.+1e-10,1.],false);
+        push([2.,9.,1.],[3.,9.,1.],false);
+        push([4.,9.,1.],[5.,9.,1.],false);
+        push([5.,9.,1.],[5.,9.,2.],false);
+        let s=hf_classify_passes(&moves,&AtomicBool::new(false)).unwrap();
+        assert_eq!(s.passes,[2,1]); assert_eq!(s.moves,[19,8]);
+        assert_eq!(s.reverse_passes,[1,0]); assert_eq!(s.longest,[10,8]);
+        assert_eq!(s.short_moves,2); assert_eq!(s.other_moves,3); assert_eq!(s.rapid_moves,1);
+        assert_eq!(s.moves.iter().sum::<usize>()+s.short_moves+s.other_moves,moves.len());
+    }
+
+    #[test]
+    fn pass_classification_cancel_and_nonfinite() {
+        let mut m=movements()[0];
+        m.from_model_mm[0]=f64::NAN;
+        assert_eq!(hf_classify_passes(&[m],&AtomicBool::new(false)).unwrap().other_moves,1);
+        assert!(hf_classify_passes(&[m],&AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn monotone_hybrid_verified_mixed_nc() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let mut cfg=config(CutterShape::Profile(CutterGeometry::ConicalBall{
+            diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0}),0.1);
+        cfg.cutter.cutting_length_mm=30.0;
+        cfg.stock.min_mm=[-2.0,1.0,-3.0];
+        cfg.stock.size_mm=[20.0,16.0,20.0];
+        let mut moves=Vec::new();
+        let mut push=|a,b,rapid| moves.push(CutSegment{from_model_mm:a,to_model_mm:b,
+            spindle_on:true,rapid,nc_line:1});
+        for (axis,reverse,fixed) in [(0usize,false,4.0),(0,true,4.3),(1,false,7.0),(1,true,7.2)] {
+            let point=|i:usize| {let t=if reverse {120-i} else {i};
+                let q=2.0+t as f64*0.1; let z=5.0+0.3*(q*2.7).sin();
+                if axis==0 {[q,fixed,z]} else {[fixed,q,z]}};
+            for i in 0..120 {push(point(i),point(i+1),false);}
+        }
+        push([2.,2.,9.],[8.,8.,3.],true);
+        push([8.,8.,3.],[8.,8.,1.],false);
+        let cancel=AtomicBool::new(false); let progress=AtomicUsize::new(0);
+        let mut reference=SparseMaterial::new(cfg).unwrap();
+        reference.calculate_final_tiled_workers(&moves,&cancel,&progress,true,1).unwrap();
+        let mut experiment=SparseMaterial::new(cfg).unwrap();
+        experiment.calculate_final_tiled_mode(&moves,&cancel,&progress,true,1,true).unwrap();
+        assert_eq!(reference.height_fingerprint(),experiment.height_fingerprint());
+        assert_eq!(reference.dirty_tiles,experiment.dirty_tiles);
+        assert_eq!(progress.load(Ordering::Relaxed),moves.len());
+        let mut raw=SparseMaterial::new(cfg).unwrap();
+        let mut stats=HfMonotoneStats::default();
+        let ids:Vec<u32>=(0..moves.len() as u32).collect();
+        raw.hf_monotone_tile((0,0),&ids,&moves,&cancel,true,true,true,true,&mut stats).unwrap();
+        assert_eq!(stats.runs,4);assert_eq!(stats.run_refs,480);assert_eq!(stats.general_refs,2);
+        assert!(stats.calls>0);
+    }
+
+    #[test]
+    fn monotone_longitudinal_block_pruning_matches_reference() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let mut cfg=config(CutterShape::Profile(CutterGeometry::ConicalBall{
+            diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0}),0.1);
+        cfg.cutter.cutting_length_mm=30.0;
+        cfg.stock.size_mm=[12.7,2.4,8.0];
+        let mut moves=Vec::new();
+        for pass in 0..2 {
+            let p=|i:usize| {let x=i as f64*0.1;
+                let z=if pass==0 {1.0+((x-5.0).clamp(0.0,1.0))*5.0} else {3.0};
+                [x,1.2,z]};
+            for i in 0..127 {moves.push(CutSegment{from_model_mm:p(i),to_model_mm:p(i+1),
+                spindle_on:true,rapid:false,nc_line:moves.len()+1});}
+        }
+        let ids:Vec<u32>=(0..moves.len() as u32).collect();
+        let cancel=AtomicBool::new(false);
+        let mut raw=SparseMaterial::new(cfg).unwrap();
+        let mut stats=HfMonotoneStats::default();
+        raw.hf_monotone_tile((0,0),&ids,&moves,&cancel,true,true,true,true,&mut stats).unwrap();
+        if !std::env::var_os("LAGUCAM_HEIGHTFIELD_NO_MONO_BLOCKS").is_some_and(|v|v=="1") {
+            assert!(stats.blocks_tested>0);assert!(stats.blocks_pruned>0);
+        }
+        let mut reference=SparseMaterial::new(cfg).unwrap();
+        let mut tree=HfTreeStats{effective_radius:true,..HfTreeStats::default()};
+        reference.hf_tree_tile((0,0),&ids,&moves,&cancel,&mut None,true,&mut tree).unwrap();
+        assert_eq!(raw.height_fingerprint(),reference.height_fingerprint());
+        let mut single=SparseMaterial::new(cfg).unwrap();
+        let progress=AtomicUsize::new(0);
+        single.calculate_final_tiled_experiment(&moves,&cancel,&progress,true,1,true,false).unwrap();
+        assert_eq!(single.height_fingerprint(),reference.height_fingerprint());
+        assert_eq!(progress.load(Ordering::Relaxed),moves.len());
+    }
+
+    #[test]
+    fn monotone_transverse_order_matches_reference() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let mut cfg=config(CutterShape::Profile(CutterGeometry::ConicalBall{
+            diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0}),0.125);
+        cfg.cutter.cutting_length_mm=30.0;
+        cfg.stock.size_mm=[8.0,4.0,8.0];
+        let mut moves=Vec::new();
+        // Deliberately non-spatial NC order, close parallel passes, both
+        // directions and different heights. Exact binary XY increments.
+        for (p,y) in [1.75,1.0,2.0,1.25,1.5].into_iter().enumerate() {
+            let point=|i:usize| {let j=if p%2==0 {i} else {64-i};
+                [j as f64*0.125,y,3.0+(p%3) as f64*0.125]};
+            for i in 0..64 {moves.push(CutSegment{from_model_mm:point(i),to_model_mm:point(i+1),
+                spindle_on:true,rapid:false,nc_line:moves.len()+1});}
+        }
+        let ids:Vec<u32>=(0..moves.len() as u32).collect();
+        let cancel=AtomicBool::new(false);
+        let mut raw=SparseMaterial::new(cfg).unwrap();
+        let mut stats=HfMonotoneStats::default();
+        raw.hf_monotone_tile((0,0),&ids,&moves,&cancel,true,true,true,true,&mut stats).unwrap();
+        assert_eq!(stats.runs,5);assert!(stats.rows_pruned>0);assert!(stats.calls>0);
+        let mut reference=SparseMaterial::new(cfg).unwrap();
+        let mut tree=HfTreeStats{effective_radius:true,..HfTreeStats::default()};
+        reference.hf_tree_tile((0,0),&ids,&moves,&cancel,&mut None,true,&mut tree).unwrap();
+        assert_eq!(raw.height_fingerprint(),reference.height_fingerprint());
+        for y in 0..raw.cells()[1] {for x in 0..raw.cells()[0] {
+            assert_eq!(raw.height_at(x,y),reference.height_at(x,y));
+        }}
+    }
+
+    #[test]
+    fn monotone_verification_replaces_different_tile() {
+        let cfg=config(CutterShape::Flat,0.1);
+        let mut a=SparseMaterial::new(cfg).unwrap();let mut b=SparseMaterial::new(cfg).unwrap();
+        let top=cfg.stock.size_mm[2] as f32;
+        a.lower_sample(0,0,1.0,top);b.lower_sample(0,0,2.0,top);
+        a.lower_sample(1,0,3.0,top);
+        let mut stats=HfMonotoneStats::default();
+        a.hf_verify_monotone_tile(&mut b,(0,0),&mut stats);
+        assert_eq!(stats.different_tiles,1);assert_eq!(stats.different_bits,2);
+        assert_eq!(stats.lower_samples,2);assert_eq!(stats.max_error_mm,5.0);
+        assert_eq!(a.height_at(0,0),Some(2.0));assert_eq!(a.height_at(1,0),Some(top as f64));
+        let mut empty=SparseMaterial::new(cfg).unwrap();
+        a.hf_verify_monotone_tile(&mut empty,(0,0),&mut stats);
+        assert!(a.tiles.is_empty());assert!(a.dirty_tiles.is_empty());
+    }
+
+    #[test]
+    fn monotone_hybrid_cancel_does_not_publish() {
+        let mut field=SparseMaterial::new(config(CutterShape::Flat,0.1)).unwrap();
+        let cancel=AtomicBool::new(true); let progress=AtomicUsize::new(0);
+        assert!(field.calculate_final_tiled_mode(&movements(),&cancel,&progress,true,1,true).is_err());
+        assert!(field.tiles.is_empty());assert_eq!(field.cursor,0.0);assert!(field.dirty_tiles.is_empty());
+    }
 
     #[test]
     fn tiled_final_matches_sequential_all_profiles() {
