@@ -512,6 +512,8 @@ pub struct SparseMaterial {
     tiles: TileMap,
     dirty_tiles: HashSet<Key>,
     snapshots: Vec<Snapshot>,
+    // Immutable input of a local playback; never evicted with checkpoints.
+    playback_base: Option<TileMap>,
     cursor: f64,
     replayed_moves: usize,
     operation_mode: bool,
@@ -704,6 +706,7 @@ impl SparseMaterial {
             tiles: HashMap::new(),
             dirty_tiles: HashSet::new(),
             snapshots: Vec::new(),
+            playback_base: None,
             cursor: 0.0,
             replayed_moves: 0,
             operation_mode: false,
@@ -728,7 +731,7 @@ impl SparseMaterial {
         cancel: &AtomicBool,
         progress: &dyn SweepProgress,
     ) -> Result<(), String> {
-        if self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty() {
+        if self.playback_base.is_some() || self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty() {
             return Err("El calculo final requiere un bruto nuevo".into());
         }
         if segments.len() > MAX_SIM_MOVES {
@@ -865,7 +868,7 @@ impl SparseMaterial {
         &mut self, segments: &[CutSegment], cancel: &AtomicBool,
         progress: &dyn SweepProgress, hierarchical: bool, requested_workers: usize, hybrid: bool, verify: bool,
     ) -> Result<(), String> {
-        if self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty()
+        if self.playback_base.is_some() || self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty()
             || segments.len() > MAX_SIM_MOVES {
             return Err("Estado inicial o longitud NC invalida".into());
         }
@@ -1477,7 +1480,7 @@ impl SparseMaterial {
         cancel: &AtomicBool,
         progress: &dyn SweepProgress,
     ) -> Result<(), String> {
-        if self.cursor != 0.0 || !self.snapshots.is_empty()
+        if self.playback_base.is_some() || self.cursor != 0.0 || !self.snapshots.is_empty()
             || (!self.operation_mode && !self.tiles.is_empty())
         {
             return Err("El material de operaciones no admite historial NC activo".into());
@@ -1530,6 +1533,7 @@ impl SparseMaterial {
             tiles: self.tiles.clone(),
             dirty_tiles: HashSet::new(),
             snapshots: Vec::new(),
+            playback_base: None,
             cursor: 0.0,
             replayed_moves: 0,
             operation_mode: true,
@@ -1614,7 +1618,7 @@ impl SparseMaterial {
         cancel: &AtomicBool,
         progress: &AtomicUsize,
     ) -> Result<(), String> {
-        if self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty()
+        if self.playback_base.is_some() || self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty()
             || !self.snapshots.is_empty() {
             return Err("El calculo final multiherramienta requiere un bruto nuevo".into());
         }
@@ -1663,6 +1667,37 @@ impl SparseMaterial {
         *self = candidate;
         progress.store(segments.len(), Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Consume an exact operation boundary (or original stock), making its
+    /// heights the immutable zero of a local playback. The configured cutter
+    /// belongs to the new operation, not to the previous material.
+    pub fn into_playback_base(mut self, cutter: CutterSpec) -> Result<Self, String> {
+        cutter.validate()?;
+        if self.playback_base.is_some() || self.cursor != 0.0
+            || !self.snapshots.is_empty() || (!self.operation_mode && !self.tiles.is_empty()) {
+            return Err("Se requiere un limite completo de operaciones".into());
+        }
+        self.config.cutter = cutter;
+        self.playback_base = Some(self.tiles.clone());
+        self.operation_mode = false;
+        self.replayed_moves = 0;
+        self.dirty_tiles.extend(self.tiles.keys().copied());
+        self.trim_snapshots()?;
+        Ok(self)
+    }
+
+    /// A clean local playback at cursor zero. Shares immutable input blocks,
+    /// not the current swept heights or the old checkpoints.
+    pub fn fresh_playback_base(&self) -> Result<Self, String> {
+        let mut field = Self::new(self.config)?;
+        if let Some(base) = &self.playback_base {
+            field.tiles = base.clone();
+            field.playback_base = Some(base.clone());
+            field.dirty_tiles.extend(field.tiles.keys().copied());
+            field.trim_snapshots()?;
+        }
+        Ok(field)
     }
 
     pub fn fresh(&self) -> Result<Self, String> {
@@ -1732,6 +1767,9 @@ impl SparseMaterial {
         let mut unique = HashSet::new();
         for tile in self.tiles.values() {
             unique.insert(tile.as_ptr() as *const f32 as usize);
+        }
+        if let Some(base) = &self.playback_base {
+            for tile in base.values() { unique.insert(tile.as_ptr() as *const f32 as usize); }
         }
         for snapshot in &self.snapshots {
             for tile in snapshot.tiles.values() {
@@ -2234,7 +2272,11 @@ impl SparseMaterial {
                 self.tiles = snapshot.tiles.clone();
                 snapshot.completed
             } else {
-                self.tiles.clear();
+                if let Some(base) = &self.playback_base {
+                    self.tiles = base.clone();
+                } else {
+                    self.tiles.clear();
+                }
                 0
             }
         };
@@ -3568,6 +3610,60 @@ mod tests {
         assert!(cache.restore(2).unwrap().is_none());
         assert_eq!(cache.retained_prefixes(),1);
         assert_eq!(cache.restore(1).unwrap().unwrap().height_fingerprint(),before);
+    }
+
+    #[test]
+    fn local_playback_restores_cached_input_after_checkpoint_eviction() {
+        let mut cfg = config(CutterShape::Flat, 0.125);
+        cfg.checkpoint_every = 1;
+        cfg.max_checkpoints = 1;
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let ctx = prefix_context(MaterialCacheDomain::Nc);
+        let mut cache = MaterialPrefixCache::new(cfg, ctx, 16, 8).unwrap();
+        cache.synchronize(cfg, ctx, &[[1;32]]).unwrap();
+        cache.calculate_next(0, cfg.cutter, &prefix_moves(5.,4.), &cancel, &progress).unwrap();
+        let original = cache.restore(1).unwrap().unwrap();
+        let hash = original.height_fingerprint();
+        let ball = CutterSpec { shape:CutterShape::Ball, ..cfg.cutter };
+        let mut local = original.into_playback_base(ball).unwrap();
+        let moves = [prefix_moves(5.,2.)[0], prefix_moves(8.,3.)[0]];
+        local.seek(&moves, 2.0).unwrap();
+        assert_eq!(local.stats().checkpoints,1);
+        let final_hash = local.height_fingerprint();
+        assert_ne!(hash, final_hash);
+        local.seek(&moves, 0.0).unwrap();
+        assert_eq!(hash, local.height_fingerprint());
+        local.seek(&moves, 2.0).unwrap();
+        assert_eq!(final_hash, local.height_fingerprint());
+        assert_eq!(cache.restore(1).unwrap().unwrap().height_fingerprint(),hash);
+        let display = local.fresh_playback_base().unwrap();
+        assert_eq!(display.stats().cursor,0.0);
+        assert_eq!(display.height_fingerprint(),hash);
+        assert_eq!(display.config.cutter,ball);
+    }
+
+    #[test]
+    fn local_playback_counts_pinned_blocks_and_keeps_fractional_origin() {
+        let cfg = config(CutterShape::Flat, 0.125);
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut input = SparseMaterial::new(cfg).unwrap();
+        input.apply_operation(&prefix_moves(5.,4.), &cancel, &progress).unwrap();
+        let hash = input.height_fingerprint();
+        let mut local = input.into_playback_base(cfg.cutter).unwrap();
+        let initial_bytes = local.stats().height_bytes;
+        let moves = prefix_moves(5.,2.);
+        local.seek(&moves, 0.5).unwrap();
+        assert!(local.stats().height_bytes > initial_bytes);
+        let partial_hash = local.height_fingerprint();
+        local.seek(&moves,1.0).unwrap();
+        local.seek(&moves,0.5).unwrap();
+        assert_eq!(partial_hash,local.height_fingerprint());
+        local.seek(&moves,0.0).unwrap();
+        assert_eq!(hash,local.height_fingerprint());
+        assert!(local.apply_operation(&moves,&cancel,&progress).is_err());
+        assert!(local.calculate_final(&moves,&cancel,&progress).is_err());
     }
 
     #[test]
