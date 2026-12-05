@@ -517,6 +517,163 @@ pub struct SparseMaterial {
     operation_mode: bool,
 }
 
+/// Material estimated from neutral CAM paths and material simulated from final NC
+/// must never share cached results, even if their operation keys coincide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialCacheDomain {
+    Cam,
+    Nc,
+}
+
+/// The caller fingerprints the immutable setup and the exact operation inputs.
+/// In NC mode this includes the interpreted motions and their outgoing links;
+/// in CAM mode it includes neutral planned motions. Never use a tree index,
+/// name, visibility flag or T/M6 alone as an identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaterialCacheContext {
+    pub domain: MaterialCacheDomain,
+    pub setup: [u8; 32],
+}
+
+/// Stable fingerprint of a resolved operation's material-affecting inputs.
+pub type MaterialOperationKey = [u8; 32];
+
+struct CachedMaterialPrefix {
+    completed: usize,
+    tiles: TileMap,
+}
+
+/// RAM-only cache of complete accumulated operation boundaries. Prefix 0 is
+/// always implicit (original stock). Not a playback history or a rest solver.
+/// The retention budget counts UNIQUE height blocks across cached prefixes;
+/// the working solver has its own existing height budget. Map metadata, GPU
+/// buffers and temporary solver allocations are not included in this counter.
+/// A caller must serialize access and synchronize provenance before use.
+pub struct MaterialPrefixCache {
+    config: SparseConfig,
+    context: MaterialCacheContext,
+    keys: Vec<MaterialOperationKey>,
+    prefixes: Vec<CachedMaterialPrefix>,
+    retention_bytes: usize,
+    max_prefixes: usize,
+}
+
+impl MaterialPrefixCache {
+    pub fn new(config: SparseConfig, context: MaterialCacheContext,
+        retention_mib: usize, max_prefixes: usize) -> Result<Self, String> {
+        SparseMaterial::new(config)?;
+        let retention_bytes = retention_mib.checked_mul(1024 * 1024)
+            .filter(|&bytes| bytes > 0).ok_or("Presupuesto de cache invalido")?;
+        if max_prefixes == 0 { return Err("Limite de estados de cache invalido".into()); }
+        Ok(Self { config, context, keys: Vec::new(), prefixes: Vec::new(),
+            retention_bytes, max_prefixes })
+    }
+
+    /// Keep only the longest unchanged ordered prefix. Changing setup, domain,
+    /// stock or grid invalidates everything. Eviction never changes provenance.
+    /// Returns the number of matching operation keys, not the number cached.
+    pub fn synchronize(&mut self, config: SparseConfig, context: MaterialCacheContext,
+        keys: &[MaterialOperationKey]) -> Result<usize, String> {
+        SparseMaterial::new(config)?;
+        let same_setup = self.context == context
+            && self.config.stock == config.stock
+            && self.config.spacing_mm == config.spacing_mm
+            && self.config.cutter == config.cutter
+            && self.config.checkpoint_every == config.checkpoint_every
+            && self.config.max_checkpoints == config.max_checkpoints
+            && self.config.height_budget_mib == config.height_budget_mib;
+        let common = if same_setup {
+            self.keys.iter().zip(keys).take_while(|(a,b)| a == b).count()
+        } else { 0 };
+        // Allocate the new provenance before changing the current cache.
+        let mut next = Vec::new();
+        next.try_reserve_exact(keys.len()).map_err(|_| "Memoria insuficiente para procedencia de cache")?;
+        next.extend_from_slice(keys);
+        self.prefixes.retain(|entry| entry.completed <= common);
+        self.keys = next;
+        self.config = config;
+        self.context = context;
+        Ok(common)
+    }
+
+    pub fn retained_height_bytes(&self) -> usize {
+        let mut unique = HashSet::new();
+        for entry in &self.prefixes {
+            for tile in entry.tiles.values() { unique.insert(tile.as_ptr() as usize); }
+        }
+        unique.len().saturating_mul(TILE_BYTES)
+    }
+
+    pub fn retained_prefixes(&self) -> usize { self.prefixes.len() }
+
+    /// Find a reusable input for the requested boundary. Prefix 0 is free.
+    pub fn nearest_prefix(&self, completed: usize) -> Option<usize> {
+        if completed > self.keys.len() { return None; }
+        Some(self.prefixes.iter().filter(|e| e.completed <= completed)
+            .map(|e| e.completed).max().unwrap_or(0))
+    }
+
+    /// Material at exactly this boundary, not a silently substituted earlier
+    /// state. Returned tiles are shared COW; caller owns this working state.
+    /// It is an operation-mode field, not a seekable playback baseline yet.
+    pub fn restore(&self, completed: usize) -> Result<Option<SparseMaterial>, String> {
+        if completed > self.keys.len() { return Ok(None); }
+        let mut field = SparseMaterial::new(self.config)?;
+        if completed != 0 {
+            let Some(entry) = self.prefixes.iter().find(|e| e.completed == completed) else {
+                return Ok(None);
+            };
+            field.tiles = entry.tiles.clone();
+            field.dirty_tiles.extend(field.tiles.keys().copied());
+            field.operation_mode = true;
+        }
+        Ok(Some(field))
+    }
+
+    /// Compute one complete operation from an exact retained boundary. The
+    /// caller guarantees cutter and segments match the synchronized key at
+    /// `completed` (zero-based operation index). Failure/cancellation leaves
+    /// the cache unchanged. If retention is impossible, return the valid
+    /// working result with `retained == false`, rather than treating a cache
+    /// miss as a geometry failure. No partial material is cached.
+    pub fn calculate_next(&mut self, completed: usize, cutter: CutterSpec,
+        segments: &[CutSegment], cancel: &AtomicBool, progress: &AtomicUsize)
+        -> Result<(SparseMaterial, bool), String> {
+        if completed >= self.keys.len() { return Err("Operacion fuera de la cache sincronizada".into()); }
+        if cancel.load(Ordering::Relaxed) { return Err("Operacion cancelada".into()); }
+        if segments.is_empty() { return Err("Operacion sin movimientos".into()); }
+        if let Some(field) = self.restore(completed + 1)? {
+            progress.store(segments.len(), Ordering::Relaxed);
+            return Ok((field, true));
+        }
+        let mut field = self.restore(completed)?.ok_or("Material de entrada no retenido")?;
+        field.apply_operation_with_cutter(cutter, segments, cancel, progress)?;
+        if cancel.load(Ordering::Relaxed) { return Err("Operacion cancelada".into()); }
+        let retained = self.retain_boundary(completed + 1, &field);
+        Ok((field, retained))
+    }
+
+    fn retain_boundary(&mut self, completed: usize, field: &SparseMaterial) -> bool {
+        // A single state that exceeds retention must not evict useful entries.
+        if field.tiles.len().saturating_mul(TILE_BYTES) > self.retention_bytes {
+            return false;
+        }
+        self.prefixes.retain(|e| e.completed != completed);
+        self.prefixes.push(CachedMaterialPrefix { completed, tiles: field.tiles.clone() });
+        // Prefer the newly computed boundary, then the deepest older prefixes.
+        // Dropping references releases only blocks no longer shared elsewhere.
+        while self.prefixes.len() > self.max_prefixes
+            || self.retained_height_bytes() > self.retention_bytes {
+            let victim = self.prefixes.iter().enumerate()
+                .filter(|(_,e)| e.completed != completed)
+                .min_by_key(|(_,e)| e.completed).map(|(i,_)| i)
+                .expect("New boundary fits retention by itself");
+            self.prefixes.remove(victim);
+        }
+        true
+    }
+}
+
 impl SparseMaterial {
     pub fn new(config: SparseConfig) -> Result<Self, String> {
         config.stock.validate()?;
@@ -3285,6 +3442,132 @@ mod tests {
             assert!((hx-final_field.height_at(ix,iy).unwrap()).abs() <= 1e-5);
         }}
         assert!(final_field.seek_program(&va,0.).is_err());
+    }
+
+    fn prefix_context(domain: MaterialCacheDomain) -> MaterialCacheContext {
+        MaterialCacheContext { domain, setup: [42; 32] }
+    }
+
+    fn prefix_moves(y: f64, z: f64) -> [CutSegment; 1] {
+        [CutSegment { from_model_mm: [2., y, z], to_model_mm: [18., y, z],
+            spindle_on: true, rapid: false, nc_line: 1 }]
+    }
+
+    #[test]
+    fn prefix_cache_reuses_only_common_ordered_prefix() {
+        let cfg = config(CutterShape::Flat, 0.125);
+        let ctx = prefix_context(MaterialCacheDomain::Nc);
+        let keys = [[1;32], [2;32], [3;32]];
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut cache = MaterialPrefixCache::new(cfg, ctx, 16, 8).unwrap();
+        assert_eq!(cache.synchronize(cfg, ctx, &keys).unwrap(), 0);
+        for i in 0..3 {
+            let (_, retained) = cache.calculate_next(i, cfg.cutter,
+                &prefix_moves(3. + i as f64 * 5., 4.), &cancel, &progress).unwrap();
+            assert!(retained);
+        }
+        let old_a = cache.restore(1).unwrap().unwrap().height_fingerprint();
+        assert_eq!(cache.synchronize(cfg, ctx, &[[1;32],[3;32],[2;32]]).unwrap(), 1);
+        assert_eq!(cache.retained_prefixes(), 1);
+        assert_eq!(cache.nearest_prefix(3), Some(1));
+        assert!(cache.restore(2).unwrap().is_none());
+        assert_eq!(cache.restore(1).unwrap().unwrap().height_fingerprint(), old_a);
+        assert_eq!(cache.synchronize(cfg, ctx, &[[1;32]]).unwrap(), 1);
+        assert_eq!(cache.nearest_prefix(2), None);
+    }
+
+    #[test]
+    fn prefix_cache_isolates_domain_setup_and_resolution() {
+        let cfg = config(CutterShape::Flat, 0.125);
+        let nc = prefix_context(MaterialCacheDomain::Nc);
+        let cam = prefix_context(MaterialCacheDomain::Cam);
+        let keys = [[1;32]];
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut cache = MaterialPrefixCache::new(cfg, nc, 16, 8).unwrap();
+        cache.synchronize(cfg, nc, &keys).unwrap();
+        cache.calculate_next(0, cfg.cutter, &prefix_moves(4., 3.), &cancel, &progress).unwrap();
+        assert_eq!(cache.synchronize(cfg, cam, &keys).unwrap(), 0);
+        assert!(cache.restore(1).unwrap().is_none());
+        cache.calculate_next(0, cfg.cutter, &prefix_moves(4., 3.), &cancel, &progress).unwrap();
+        let changed = MaterialCacheContext { setup: [43;32], ..cam };
+        assert_eq!(cache.synchronize(cfg, changed, &keys).unwrap(), 0);
+        cache.calculate_next(0, cfg.cutter, &prefix_moves(4., 3.), &cancel, &progress).unwrap();
+        let fine = SparseConfig { spacing_mm: 0.1, ..cfg };
+        assert_eq!(cache.synchronize(fine, changed, &keys).unwrap(), 0);
+        assert_eq!(cache.retained_height_bytes(), 0);
+        assert_eq!(cache.restore(0).unwrap().unwrap().spacing_mm(), [0.1,0.1]);
+    }
+
+    #[test]
+    fn prefix_cache_shares_unchanged_tiles_and_matches_direct_sweep() {
+        let cfg = config(CutterShape::Flat, 0.125);
+        let ctx = prefix_context(MaterialCacheDomain::Nc);
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut cache = MaterialPrefixCache::new(cfg, ctx, 16, 8).unwrap();
+        cache.synchronize(cfg, ctx, &[[1;32],[2;32],[3;32]]).unwrap();
+        let a = prefix_moves(4., 3.);
+        let b = prefix_moves(18., 2.);
+        let ball = CutterSpec { shape:CutterShape::Ball, ..cfg.cutter };
+        cache.calculate_next(0,cfg.cutter,&a,&cancel,&progress).unwrap();
+        let first = cache.restore(1).unwrap().unwrap();
+        cache.calculate_next(1,ball,&b,&cancel,&progress).unwrap();
+        let second = cache.restore(2).unwrap().unwrap();
+        assert!(first.tiles.iter().all(|(k,t)| Arc::ptr_eq(t,&second.tiles[k])));
+        assert_eq!(cache.retained_height_bytes(), second.tiles.len()*TILE_BYTES);
+        let (third,_) = cache.calculate_next(2,cfg.cutter,&prefix_moves(4.,1.),&cancel,&progress).unwrap();
+        assert_eq!(first.height_at(32,32),Some(3.));
+        assert_eq!(third.height_at(32,32),Some(1.));
+        let mut direct = SparseMaterial::new(cfg).unwrap();
+        direct.apply_operation_with_cutter(cfg.cutter,&a,&cancel,&progress).unwrap();
+        direct.apply_operation_with_cutter(ball,&b,&cancel,&progress).unwrap();
+        direct.apply_operation_with_cutter(cfg.cutter,&prefix_moves(4.,1.),&cancel,&progress).unwrap();
+        assert_eq!(direct.height_fingerprint(),third.height_fingerprint());
+    }
+
+    #[test]
+    fn prefix_cache_eviction_counts_unique_blocks_and_keeps_newest() {
+        let cfg = config(CutterShape::Flat, 0.125);
+        let ctx = prefix_context(MaterialCacheDomain::Nc);
+        let mut cache = MaterialPrefixCache::new(cfg, ctx, 1, 2).unwrap();
+        cache.synchronize(cfg,ctx,&[[1;32],[2;32],[3;32],[4;32]]).unwrap();
+        // Synthetic tile maps exercise retention accounting only, not geometry.
+        let mut field = SparseMaterial::new(cfg).unwrap();
+        for i in 0..16 { field.tiles.insert((i,0),Arc::from(vec![1.;SAMPLES_PER_TILE])); }
+        assert!(cache.retain_boundary(1,&field));
+        assert!(cache.retain_boundary(2,&field));
+        assert_eq!(cache.retained_height_bytes(),1024*1024);
+        field.tiles.insert((0,0),Arc::from(vec![0.;SAMPLES_PER_TILE]));
+        assert!(cache.retain_boundary(3,&field));
+        assert_eq!(cache.retained_prefixes(),1);
+        assert_eq!(cache.nearest_prefix(2),Some(0));
+        assert_eq!(cache.nearest_prefix(3),Some(3));
+        field.tiles.insert((16,0),Arc::from(vec![0.;SAMPLES_PER_TILE]));
+        assert!(!cache.retain_boundary(4,&field));
+        assert_eq!(cache.retained_prefixes(),1);
+        assert_eq!(cache.retained_height_bytes(),1024*1024);
+    }
+
+    #[test]
+    fn prefix_cache_cancel_and_invalid_geometry_do_not_publish() {
+        let cfg = config(CutterShape::Flat, 0.125);
+        let ctx = prefix_context(MaterialCacheDomain::Cam);
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut cache = MaterialPrefixCache::new(cfg,ctx,16,8).unwrap();
+        cache.synchronize(cfg,ctx,&[[1;32],[2;32]]).unwrap();
+        cache.calculate_next(0,cfg.cutter,&prefix_moves(4.,3.),&cancel,&progress).unwrap();
+        let before = cache.restore(1).unwrap().unwrap().height_fingerprint();
+        cancel.store(true,Ordering::Relaxed);
+        assert!(cache.calculate_next(1,cfg.cutter,&prefix_moves(4.,1.),&cancel,&progress).is_err());
+        cancel.store(false,Ordering::Relaxed);
+        let bad = CutterSpec { diameter_mm:0., ..cfg.cutter };
+        assert!(cache.calculate_next(1,bad,&prefix_moves(4.,1.),&cancel,&progress).is_err());
+        assert!(cache.restore(2).unwrap().is_none());
+        assert_eq!(cache.retained_prefixes(),1);
+        assert_eq!(cache.restore(1).unwrap().unwrap().height_fingerprint(),before);
     }
 
     #[test]
