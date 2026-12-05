@@ -968,7 +968,7 @@ impl App {
                 let mut show_links = self.options.show_planner_links();
                 if ui
                     .checkbox(&mut show_links, "Mostrar enlaces")
-                    .on_hover_text("Enlaces del planificador entre operaciones activas calculadas")
+                    .on_hover_text("Enlaces entre operaciones activas calculadas; se muestran si la operacion de destino es visible")
                     .changed()
                 {
                     self.options.set_show_planner_links(show_links);

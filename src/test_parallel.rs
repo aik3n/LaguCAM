@@ -2723,7 +2723,8 @@ impl TestParallelPanel {
 /// Proyecta los enlaces neutrales del planificador sin copiar trayectorias CAM.
 /// Solo consume extremos de operaciones activas y listas, en orden de proyecto.
 /// Una activa pendiente interrumpe la cadena: no se inventan saltos sobre ella.
-/// La visibilidad individual no cambia el plan; la capa tiene su propio control.
+/// Solo se dibuja el enlace de entrada si su operacion de destino es visible.
+/// Una operacion oculta sigue participando en la cadena de extremos activos.
 fn planner_preview_links(
     project: &Project,
     mut endpoints: impl FnMut(usize) -> Option<([f64; 3], [f64; 3])>,
@@ -2758,7 +2759,9 @@ fn planner_preview_links(
             previous = None;
             continue;
         };
-        if let Some(from) = previous {
+        if operation.visible
+            && let Some(from) = previous
+        {
             let planned = cam_libre_visor::cam_plan::transition(from, first, from[2], first[2]);
             for movement in planned.into_iter().flatten() {
                 let Ok(a) =
@@ -2816,18 +2819,30 @@ mod planner_preview_tests {
     }
 
     #[test]
-    fn links_follow_active_order_not_individual_visibility() {
+    fn links_follow_destination_visibility_without_changing_active_order() {
         let (mut project, mut ends) = fixture();
         let expected = vec![(ends[0].1, ends[1].0), (ends[1].1, ends[2].0)];
-        assert_eq!(planner_preview_links(&project, |i| Some(ends[i])), expected);
+        for mask in 0..8 {
+            for (i, op) in project.operations.items.iter_mut().enumerate() {
+                op.visible = mask & (1 << i) != 0;
+            }
+            let visible: Vec<_> = expected
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(i, link)| (mask & (1 << (i + 1)) != 0).then_some(link))
+                .collect();
+            assert_eq!(planner_preview_links(&project, |i| Some(ends[i])), visible);
+        }
+        // Desactivar no equivale a ocultar: el plan enlaza la anterior activa.
         project.operations.items[1].visible = false;
-        assert_eq!(planner_preview_links(&project, |i| Some(ends[i])), expected);
         project.operations.items[1].active = false;
         assert_eq!(
             planner_preview_links(&project, |i| Some(ends[i])),
             vec![(ends[0].1, ends[2].0)]
         );
         project.operations.items[1].active = true;
+        project.operations.items[1].visible = true;
         assert!(project.operations.move_item(1, 2));
         ends.swap(1, 2);
         assert_eq!(
@@ -2841,6 +2856,10 @@ mod planner_preview_tests {
         let (mut project, mut ends) = fixture();
         project.operations.items[1].status = OperationStatus::NotCalculated;
         assert!(planner_preview_links(&project, |i| Some(ends[i])).is_empty());
+        // Ocultar una activa pendiente no permite inventar un enlace sobre ella.
+        project.operations.items[1].visible = false;
+        assert!(planner_preview_links(&project, |i| Some(ends[i])).is_empty());
+        project.operations.items[1].visible = true;
         project.operations.items[1].status = OperationStatus::Ready;
         assert!(planner_preview_links(&project, |i| (i != 1).then_some(ends[i])).is_empty());
         ends[1].0 = ends[0].1;
