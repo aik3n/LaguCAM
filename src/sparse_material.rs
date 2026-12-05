@@ -56,6 +56,33 @@ type Key = (usize, usize);
 type Tile = Arc<[f32]>;
 type TileMap = HashMap<Key, Tile>;
 
+// Own the immutable NC movements so validation cannot become stale between seeks.
+pub struct ValidatedPlaybackSegments(Vec<CutSegment>);
+
+impl ValidatedPlaybackSegments {
+    pub fn new(segments: Vec<CutSegment>) -> Result<Self, String> {
+        if segments.len() > MAX_SIM_MOVES {
+            return Err("Posicion de reproduccion NC invalida".into());
+        }
+        validate_playback_coordinates(&segments)?;
+        Ok(Self(segments))
+    }
+
+    pub fn contains_cursor(&self, cursor: f64) -> bool {
+        cursor.is_finite() && (0.0..=self.0.len() as f64).contains(&cursor)
+    }
+}
+
+fn validate_playback_coordinates(segments: &[CutSegment]) -> Result<(), String> {
+    for segment in segments {
+        if segment.from_model_mm.iter().chain(segment.to_model_mm.iter())
+            .any(|v| !v.is_finite()) {
+            return Err(format!("Linea {}: coordenadas NC invalidas", segment.nc_line));
+        }
+    }
+    Ok(())
+}
+
 // Experimental final-only index. Bounds refer to the tool TIP, not its swept disk.
 const HF_SUB: usize = 16;
 const HF_LEAF: usize = 8;
@@ -1682,6 +1709,15 @@ impl SparseMaterial {
     /// fraccion = parte del movimiento siguiente.
     /// El estado anterior permanece sin cambios si falla la validacion.
     pub fn seek(&mut self, segments: &[CutSegment], target: f64) -> Result<(), String> {
+        self.seek_impl(segments, target, true)
+    }
+
+    /// Same sweep and cursor contract, with immutable prevalidated NC.
+    pub fn seek_validated(&mut self, segments: &ValidatedPlaybackSegments, target: f64) -> Result<(), String> {
+        self.seek_impl(&segments.0, target, false)
+    }
+
+    fn seek_impl(&mut self, segments: &[CutSegment], target: f64, validate_all: bool) -> Result<(), String> {
         if self.operation_mode {
             return Err("El material de operaciones no admite reproduccion NC".into());
         }
@@ -1691,18 +1727,8 @@ impl SparseMaterial {
         {
             return Err("Posicion de reproduccion NC invalida".into());
         }
-        for segment in segments {
-            if segment
-                .from_model_mm
-                .iter()
-                .chain(segment.to_model_mm.iter())
-                .any(|v| !v.is_finite())
-            {
-                return Err(format!(
-                    "Linea {}: coordenadas NC invalidas",
-                    segment.nc_line
-                ));
-            }
+        if validate_all {
+            validate_playback_coordinates(segments)?;
         }
         if target == self.cursor {
             return Ok(());
@@ -2467,6 +2493,34 @@ mod tests {
             assert!(s.height_at(50, 50).unwrap() < 8.0);
         }
     }
+    #[test]
+    fn validated_playback_matches_regular_seek() {
+        let moves = movements();
+        let mut invalid = moves.to_vec();
+        invalid[0].from_model_mm[0] = f64::NAN;
+        assert!(ValidatedPlaybackSegments::new(invalid).is_err());
+        let validated = ValidatedPlaybackSegments::new(moves.to_vec()).unwrap();
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let shapes = [CutterShape::Flat, CutterShape::Ball,
+            CutterShape::Profile(CutterGeometry::BullNose { diameter_model: 2.0, corner_radius_model: 0.3 }),
+            CutterShape::Profile(CutterGeometry::VBit { diameter_model: 2.0, included_angle_deg: 90.0 }),
+            CutterShape::Profile(CutterGeometry::ConicalFlat { diameter_model: 2.0, tip_diameter_model: 0.4, included_angle_deg: 90.0 }),
+            CutterShape::Profile(CutterGeometry::ConicalBall { diameter_model: 2.0, tip_sphere_radius_model: 0.2, included_angle_deg: 60.0 })];
+        assert!(!validated.contains_cursor(5.0));
+        for shape in shapes {
+            let mut a = SparseMaterial::new(config(shape, 0.1)).unwrap();
+            let mut b = SparseMaterial::new(config(shape, 0.1)).unwrap();
+            for target in [0.1, 0.3, 1.0, 2.0, 4.0, 1.5, 0.0, 4.0] {
+                a.seek(&moves, target).unwrap();
+                b.seek_validated(&validated, target).unwrap();
+                assert_eq!(a.height_fingerprint(), b.height_fingerprint());
+                assert_eq!(a.dirty_tiles, b.dirty_tiles);
+                assert_eq!(a.cursor, b.cursor);
+            }
+            assert!(b.seek_validated(&validated, f64::NAN).is_err());
+        }
+    }
+
     #[test]
     fn fractional_forward_seek_reuses_current_material_state() {
         for shape in [CutterShape::Flat, CutterShape::Ball] {
