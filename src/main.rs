@@ -959,6 +959,12 @@ impl App {
                 }
             });
             ui.menu_button("Vista", |ui| {
+                let mut simulator = self.nc_playback_ui.simulator_panel_open();
+                if ui.checkbox(&mut simulator, "Simulador").changed() {
+                    self.nc_playback_ui.set_simulator_panel_open(simulator);
+                    ui.ctx().request_repaint();
+                }
+                ui.separator();
                 let mut show_links = self.options.show_planner_links();
                 if ui
                     .checkbox(&mut show_links, "Mostrar enlaces")
@@ -1025,64 +1031,104 @@ impl App {
                 self.nc_export_ui.open_for_operation(index);
                 Ok(())
             }
-            OperationCommand::Simulate(_) => {
-                if self.nc_playback_ui.simulation_open() {
-                    return Err("Cierra la simulacion anterior antes de iniciar otra".into());
-                }
-                let accumulated = self.project.operations.items[index].active
-                    && self.project.operations.items[..index]
-                        .iter()
-                        .any(|op| op.active);
-                // First active operation participates in the same cache whenever
-                // it has a batch-compatible NC. Custom individual post blocks retain
-                // their existing independent interpretation.
-                let input = if self.project.operations.items[index].active {
-                    match cam_combined_nc::NcBatchExportUi::simulation_input_until(
-                        &self.project,
-                        &self.test_parallel,
-                        &self.tool_library,
-                        &self.post_ui,
-                        index,
-                    ) {
-                        Ok(input) => Some(input),
-                        Err(error) if accumulated => return Err(error),
-                        Err(_) => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(input) = input {
-                    self.nc_playback_ui.load_generated_operation(
-                        input,
-                        &self.project,
-                        &self.tool_library,
-                        index,
-                    )?;
-                } else {
-                    let (text, xyz, tool) = self.nc_export_ui.playback_for_operation(
-                        index,
-                        &self.project,
-                        &self.test_parallel,
-                        &self.post_ui,
-                    )?;
-                    let stamp = nc_playback_ui::IndependentSimulationStamp::capture(
-                        &self.project,
-                        &self.test_parallel,
-                        &self.post_ui,
-                        index,
-                    )?;
-                    self.nc_playback_ui.load_generated_compact(
-                        text,
-                        xyz,
-                        tool,
-                        &self.project,
-                        &self.tool_library,
-                        stamp,
-                    )?;
-                }
-                Ok(())
-            }
+            OperationCommand::Simulate(_) => self.load_operation_material(index, true),
         }
+    }
+
+    /// La misma procedencia NC para calcular o para abrir una vista de cache.
+    fn load_operation_material(&mut self, index: usize, calculate: bool) -> Result<(), String> {
+        if self.nc_playback_ui.material_calculation_running() {
+            return Err("Hay un calculo de material en curso".into());
+        }
+        if self.project.operations.items.get(index).is_none() {
+            return Err("Operacion inexistente".into());
+        }
+        let accumulated = self.project.operations.items[index].active
+            && self.project.operations.items[..index]
+                .iter()
+                .any(|op| op.active);
+        // First active operation participates in the same cache whenever
+        // it has a batch-compatible NC. Custom individual post blocks retain
+        // their existing independent interpretation.
+        let input = if self.project.operations.items[index].active {
+            match cam_combined_nc::NcBatchExportUi::simulation_input_until(
+                &self.project,
+                &self.test_parallel,
+                &self.tool_library,
+                &self.post_ui,
+                index,
+            ) {
+                Ok(input) => Some(input),
+                Err(error) if accumulated => return Err(error),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(input) = input {
+            self.nc_playback_ui.load_generated_operation(
+                input,
+                &self.project,
+                &self.tool_library,
+                index,
+                calculate,
+            )?;
+        } else {
+            let (text, xyz, tool) = self.nc_export_ui.playback_for_operation(
+                index,
+                &self.project,
+                &self.test_parallel,
+                &self.post_ui,
+            )?;
+            let stamp = nc_playback_ui::IndependentSimulationStamp::capture(
+                &self.project,
+                &self.test_parallel,
+                &self.post_ui,
+                index,
+            )?;
+            self.nc_playback_ui.load_generated_compact(
+                text,
+                xyz,
+                tool,
+                &self.project,
+                &self.tool_library,
+                stamp,
+                calculate,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn sync_simulator_panel(&mut self, ctx: &egui::Context) {
+        use project::selection::Selection;
+        self.nc_playback_ui
+            .tick_detached(ctx, &self.project, &self.tool_library);
+        if !self.nc_playback_ui.simulator_panel_open()
+            || self.nc_playback_ui.material_calculation_running()
+            || self.nc_playback_ui.compact_visible(&self.project)
+        {
+            return;
+        }
+        if self.nc_playback_ui.compact_active() {
+            self.nc_playback_ui.close_compact();
+        }
+        if !self.nc_playback_ui.cached_material_available(
+            &self.project,
+            &self.test_parallel,
+            &self.tool_library,
+            &self.post_ui,
+        ) {
+            return;
+        }
+        let result = match self.project.selection {
+            Selection::Operation(index) => self.load_operation_material(index, false),
+            Selection::Operations => self.start_batch_simulation(false),
+            _ => return,
+        };
+        if let Err(error) = result {
+            self.nc_playback_ui.set_panel_error(&self.project, error);
+        }
+        ctx.request_repaint();
     }
 
     fn request_cam_command(&mut self, command: project_ui::OperationCommand, ctx: &egui::Context) {
@@ -1106,8 +1152,8 @@ impl App {
             let simulate = command == OperationCommand::SimulateAll;
             if self.project.selection != project::selection::Selection::Operations {
                 self.message = "ERROR: Selecciona el nodo Operaciones".into();
-            } else if simulate && self.nc_playback_ui.simulation_open() {
-                self.message = "ERROR: Cierra la simulacion anterior".into();
+            } else if simulate && self.nc_playback_ui.material_calculation_running() {
+                self.message = "ERROR: Hay un calculo de material en curso".into();
             } else {
                 self.start_batch_calculation(ctx, simulate);
             }
@@ -1126,9 +1172,10 @@ impl App {
             self.message = "ERROR: La seleccion de la operacion ha cambiado".into();
             return;
         }
-        if matches!(command, OperationCommand::Simulate(_)) && self.nc_playback_ui.simulation_open()
+        if matches!(command, OperationCommand::Simulate(_))
+            && self.nc_playback_ui.material_calculation_running()
         {
-            self.message = "ERROR: Cierra la simulacion anterior".into();
+            self.message = "ERROR: Hay un calculo de material en curso".into();
             return;
         }
         if matches!(command, OperationCommand::Simulate(_))
@@ -1223,9 +1270,9 @@ impl App {
         }
     }
 
-    fn start_batch_simulation(&mut self) -> Result<(), String> {
-        if self.nc_playback_ui.simulation_open() {
-            return Err("Cierra la simulacion anterior".into());
+    fn start_batch_simulation(&mut self, calculate: bool) -> Result<(), String> {
+        if self.nc_playback_ui.material_calculation_running() {
+            return Err("Hay un calculo de material en curso".into());
         }
         let input = cam_combined_nc::NcBatchExportUi::simulation_input(
             &self.project,
@@ -1233,8 +1280,12 @@ impl App {
             &self.tool_library,
             &self.post_ui,
         )?;
-        self.nc_playback_ui
-            .load_generated_batch(input, &self.project, &self.tool_library)
+        self.nc_playback_ui.load_generated_batch(
+            input,
+            &self.project,
+            &self.tool_library,
+            calculate,
+        )
     }
 
     fn start_batch_calculation(&mut self, ctx: &egui::Context, simulate_after: bool) {
@@ -1376,7 +1427,7 @@ impl App {
             }
         }
         if batch.simulate_after && batch.errors.is_empty() {
-            match self.start_batch_simulation() {
+            match self.start_batch_simulation(true) {
                 Ok(()) => self.message = "Calculando simulacion final conjunta".into(),
                 Err(error) => self.message = format!("ERROR: {error}"),
             }
@@ -1386,7 +1437,24 @@ impl App {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.set_height(28.0);
         ui.horizontal(|ui| {
-            if self.sample_profile_job.is_some() {
+            if let Some((label, fraction)) = self.nc_playback_ui.detached_progress(&self.project) {
+                ui.label(label);
+                if let Some(fraction) = fraction {
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(140.0)
+                            .show_percentage(),
+                    );
+                } else {
+                    ui.spinner();
+                }
+                if ui.button("Cancelar").clicked() {
+                    self.nc_playback_ui.close_compact();
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(80));
+            } else if let Some(error) = self.nc_playback_ui.detached_error(&self.project) {
+                ui.colored_label(egui::Color32::RED, error);
+            } else if self.sample_profile_job.is_some() {
                 ui.label("Calculando perfiles");
                 ui.spinner();
                 ui.ctx().request_repaint_after(Duration::from_millis(80));
@@ -1815,7 +1883,7 @@ impl App {
                 projection,
             );
         }
-        if self.nc_playback_ui.compact_active()
+        if self.nc_playback_ui.compact_visible(&self.project)
             && self.nc_playback_ui.compact_controls(
                 ui.ctx(),
                 rect,
@@ -1823,7 +1891,17 @@ impl App {
                 &self.tool_library,
             )
         {
-            self.nc_playback_ui.close_compact();
+            self.nc_playback_ui.set_simulator_panel_open(false);
+        }
+        let material_busy = self.busy()
+            || self.test_parallel.calculation_running()
+            || self.batch_calculation.is_some()
+            || self.pending_cam_command.is_some();
+        if let Some(command) =
+            self.nc_playback_ui
+                .idle_simulator_panel(ui.ctx(), rect, &self.project, material_busy)
+        {
+            self.request_cam_command(command, ui.ctx());
         }
         self.nc_playback_ui.paint(
             ui,
@@ -2025,7 +2103,7 @@ impl eframe::App for App {
         let enabled = !self.busy();
         let before_transform = self.project.model_transform;
         let before_clearance = self.project.clearance_mm;
-        let simulation_open = self.nc_playback_ui.simulation_open();
+        let simulation_open = self.nc_playback_ui.material_calculation_running();
         let open_docked = self.panels.show_docked(
             ui,
             &mut self.project,
@@ -2033,6 +2111,7 @@ impl eframe::App for App {
             enabled,
             simulation_open,
         );
+        self.sync_simulator_panel(ui.ctx());
         egui::CentralPanel::default().show(ui, |ui| self.viewport(ui));
         let open_floating = self.panels.show_floating(
             ui.ctx(),
@@ -2143,8 +2222,12 @@ impl eframe::App for App {
             &self.machine_ui,
         );
         if let Some((text, xyz, tool_signature)) = self.nc_export_ui.take_playback_request() {
-            self.nc_playback_ui
-                .load_generated(text, xyz, tool_signature);
+            if self.nc_playback_ui.material_calculation_running() {
+                self.message = "ERROR: Hay un calculo de material en curso".into();
+            } else {
+                self.nc_playback_ui
+                    .load_generated(text, xyz, tool_signature);
+            }
         }
         if !self.nc_playback_ui.compact_active() {
             self.nc_playback_ui
@@ -2156,7 +2239,7 @@ impl eframe::App for App {
             && !self.test_parallel.calculation_running()
             && self.batch_calculation.is_none()
             && self.pending_cam_command.is_none()
-            && !self.nc_playback_ui.simulation_open();
+            && !self.nc_playback_ui.material_calculation_running();
         self.options.show(ui.ctx(), geometry_editable);
         self.test_parallel
             .set_memory(self.options.memory_settings());

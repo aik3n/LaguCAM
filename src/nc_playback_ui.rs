@@ -396,6 +396,14 @@ struct FinalIdentity {
 }
 
 impl FinalIdentity {
+    fn selection(&self) -> crate::project::selection::Selection {
+        use crate::project::selection::Selection;
+        match &self.input {
+            FinalInput::Batch { stamp, .. } => stamp.selection(),
+            FinalInput::Independent { stamp, .. } => Selection::Operation(stamp.index),
+        }
+    }
+
     fn setup_current(&self, project: &Project, path: Option<&Path>, spacing_mm: f64) -> bool {
         self.context == material_cache_context(project)
             && self.spacing_mm == spacing_mm
@@ -629,6 +637,9 @@ mod compact_material_cursor_tests {
 }
 pub struct NcPlaybackUi {
     pub open: bool,
+    // Visibilidad del panel CAM, no propiedad de una sesion ni de un trabajo.
+    simulator_panel_open: bool,
+    panel_error: Option<(crate::project::selection::Selection, String)>,
     compact_generated: bool,
     compact_progressive: bool,
     batch_program: Option<std::sync::Arc<MaterialProgram>>,
@@ -680,6 +691,8 @@ impl Default for NcPlaybackUi {
     fn default() -> Self {
         Self {
             open: false,
+            simulator_panel_open: false,
+            panel_error: None,
             compact_generated: false,
             compact_progressive: false,
             batch_program: None,
@@ -739,7 +752,7 @@ impl NcPlaybackUi {
             self.input_preview = None;
             return (None, None);
         };
-        if self.compact_active()
+        if self.compact_visible(project)
             || !project.stock.as_ref().is_some_and(|s| s.visible)
             || !project
                 .operations
@@ -806,6 +819,248 @@ impl NcPlaybackUi {
     /// La ventana tecnica con texto NC cargado puede ser reemplazada.
     pub fn simulation_open(&self) -> bool {
         self.compact_active()
+    }
+
+    pub(crate) fn simulator_panel_open(&self) -> bool {
+        self.simulator_panel_open
+    }
+
+    pub(crate) fn set_simulator_panel_open(&mut self, open: bool) {
+        self.simulator_panel_open = open;
+        self.panel_error = None;
+        if !open {
+            self.deviation.clear();
+            if self.compact_generated && self.compact_progressive {
+                self.close_compact(); // solo descartar la reproduccion temporal
+            }
+        }
+    }
+
+    pub(crate) fn compact_visible(&self, project: &Project) -> bool {
+        self.simulator_panel_open
+            && self.compact_active()
+            && self
+                .final_request
+                .as_ref()
+                .is_some_and(|key| key.selection() == project.selection)
+    }
+
+    pub(crate) fn material_calculation_running(&self) -> bool {
+        self.simulation_open()
+            && !self.compact_progressive
+            && self.material.processing_progress().is_some()
+    }
+
+    /// El trabajo de material no depende del dibujo del panel.
+    pub(crate) fn tick_detached(
+        &mut self,
+        ctx: &egui::Context,
+        project: &Project,
+        library: &ToolLibrary,
+    ) {
+        if !self.compact_active() || self.compact_visible(project) {
+            return;
+        }
+        if self.compact_progressive {
+            self.close_compact();
+        } else {
+            self.material
+                .tick_compact(ctx, project, library, self.playhead);
+            self.remember_final();
+            // Una vez publicado, liberar el NC y los recursos de visualizacion
+            // si no corresponden al panel. Los prefijos y el Arc sobreviven.
+            if self.material.final_sparse_field().is_some() && self.cached_final().is_some() {
+                self.close_compact();
+            }
+        }
+    }
+
+    pub(crate) fn detached_progress(
+        &self,
+        project: &Project,
+    ) -> Option<(&'static str, Option<f32>)> {
+        if self.material_calculation_running() && !self.compact_visible(project) {
+            self.material.processing_progress()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn detached_error(&self, project: &Project) -> Option<String> {
+        if !self.compact_active() || self.compact_visible(project) {
+            return None;
+        }
+        let status = self.material.compact_status();
+        status.contains("ERROR").then_some(status)
+    }
+
+    /// Metadatos de la cache, sin recorrer movimientos ni hacer barridos.
+    pub(crate) fn cached_material_available(
+        &self,
+        project: &Project,
+        panel: &crate::test_parallel::TestParallelPanel,
+        library: &ToolLibrary,
+        post: &crate::post_ui::PostUi,
+    ) -> bool {
+        if self
+            .panel_error
+            .as_ref()
+            .is_some_and(|(selection, _)| *selection == project.selection)
+        {
+            return false;
+        }
+        if self.retained_final.as_ref().is_some_and(|(key, _)| {
+            key.selection() == project.selection
+                && key.setup_current(
+                    project,
+                    self.source_path.as_deref(),
+                    self.material.spacing_mm(),
+                )
+                && key.operations_current(project, panel, library, post)
+        }) {
+            return true;
+        }
+        if !self
+            .prefix_source
+            .as_ref()
+            .is_some_and(|source| source.metadata_current(self.source_path.as_deref()))
+        {
+            return false;
+        }
+        let Ok(guard) = self.prefix_cache.try_lock() else {
+            return false;
+        };
+        guard.as_ref().is_some_and(|state| {
+            state.context == material_cache_context(project)
+                && state.spacing_mm == self.material.spacing_mm()
+                && state
+                    .stamp
+                    .output_boundary(project, panel, library, post)
+                    .is_some_and(|boundary| state.cache.nearest_prefix(boundary) == Some(boundary))
+        })
+    }
+
+    pub(crate) fn set_panel_error(&mut self, project: &Project, error: String) {
+        self.panel_error = Some((project.selection, error));
+    }
+
+    fn simulator_title(project: &Project) -> String {
+        use crate::project::selection::Selection;
+        match project.selection {
+            Selection::Operations => "Todas".into(),
+            Selection::Operation(index) => project
+                .operations
+                .items
+                .get(index)
+                .map_or_else(|| "Simulador".into(), |op| op.name.clone()),
+            _ => "Simulador".into(),
+        }
+    }
+
+    /// Panel persistente cuando no hay una sesion visual para la seleccion.
+    /// Solo devuelve una peticion explicita: seleccionar nunca calcula.
+    pub(crate) fn idle_simulator_panel(
+        &mut self,
+        ctx: &egui::Context,
+        viewport: egui::Rect,
+        project: &Project,
+        busy: bool,
+    ) -> Option<crate::project_ui::OperationCommand> {
+        use crate::{project::selection::Selection, project_ui::OperationCommand};
+        if !self.simulator_panel_open || self.compact_visible(project) {
+            return None;
+        }
+        if self
+            .panel_error
+            .as_ref()
+            .is_some_and(|(selection, _)| *selection != project.selection)
+        {
+            self.panel_error = None;
+        }
+        let command = match project.selection {
+            Selection::Operations if project.operations.items.iter().any(|op| op.active) => {
+                Some(OperationCommand::SimulateAll)
+            }
+            Selection::Operation(index)
+                if project.operations.items.get(index).is_some_and(|op| {
+                    matches!(
+                        op.kind,
+                        crate::project::operations::OperationKind::ParallelTest(_)
+                    )
+                }) =>
+            {
+                Some(OperationCommand::Simulate(index))
+            }
+            _ => None,
+        };
+        let mut close = false;
+        let mut calculate = false;
+        let pending = self.material_calculation_running();
+        let width = 360.0_f32.min((viewport.width() - 36.0).max(100.0));
+        egui::Area::new(egui::Id::unique("lagucam_simulation_controls"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(egui::pos2(viewport.center().x, viewport.bottom() - 8.0))
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .fill(ui.visuals().window_fill())
+                    .stroke(ui.visuals().window_stroke())
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.horizontal(|ui| {
+                            ui.strong(Self::simulator_title(project));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    close = crate::icons::button(
+                                        ui,
+                                        crate::icons::CLOSE,
+                                        true,
+                                        "Cerrar simulador",
+                                    )
+                                    .clicked();
+                                },
+                            );
+                        });
+                        ui.add_enabled_ui(!busy && !pending && command.is_some(), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Paso XY");
+                                if self.material.spacing_selector(ui) {
+                                    self.retained_final = None;
+                                    self.panel_error = None;
+                                    self.input_preview = None;
+                                    self.deviation.clear();
+                                    ctx.request_repaint();
+                                }
+                            });
+                            if command.is_some() {
+                                calculate = ui.button("Calcular material").clicked();
+                            }
+                        });
+                        if pending {
+                            ui.small("Calculando material de otra seleccion");
+                        } else if command.is_none() {
+                            ui.small("Selecciona una operacion o el nodo Operaciones");
+                        } else {
+                            ui.small("Material no calculado o no retenido");
+                        }
+                        if let Some((_, error)) = &self.panel_error {
+                            ui.colored_label(egui::Color32::RED, error);
+                        }
+                    });
+            });
+        if close {
+            self.set_simulator_panel_open(false);
+            return None;
+        }
+        if calculate {
+            self.panel_error = None;
+            command
+        } else {
+            None
+        }
     }
 
     /// Solo invalida el NC derivado de una trayectoria CAM; conserva archivos externos.
@@ -1001,6 +1256,7 @@ impl NcPlaybackUi {
         project: &Project,
         library: &ToolLibrary,
         stamp: IndependentSimulationStamp,
+        calculate: bool,
     ) -> Result<(), String> {
         if stamp.signature != tool_signature {
             return Err("Procedencia NC individual incompatible".into());
@@ -1043,7 +1299,7 @@ impl NcPlaybackUi {
         });
         self.message =
             "Simulacion geometrica: posicion inicial teorica CAM; no verifica la maquina".into();
-        if let Err(error) = self.prepare_final(project, library) {
+        if let Err(error) = self.prepare_final_mode(project, library, calculate) {
             self.close_compact();
             return Err(error);
         }
@@ -1057,8 +1313,9 @@ impl NcPlaybackUi {
         input: BatchSimulationInput,
         project: &Project,
         library: &ToolLibrary,
+        calculate: bool,
     ) -> Result<(), String> {
-        self.load_generated_batch_mode(input, project, library, None)
+        self.load_generated_batch_mode(input, project, library, None, calculate)
     }
 
     pub(crate) fn load_generated_operation(
@@ -1067,6 +1324,7 @@ impl NcPlaybackUi {
         project: &Project,
         library: &ToolLibrary,
         project_index: usize,
+        calculate: bool,
     ) -> Result<(), String> {
         let operation = project
             .operations
@@ -1076,7 +1334,7 @@ impl NcPlaybackUi {
             .filter(|(_, op)| op.active)
             .position(|(index, _)| index == project_index)
             .ok_or("Operacion NC no activa")?;
-        self.load_generated_batch_mode(input, project, library, Some(operation))
+        self.load_generated_batch_mode(input, project, library, Some(operation), calculate)
     }
 
     fn load_generated_batch_mode(
@@ -1085,6 +1343,7 @@ impl NcPlaybackUi {
         project: &Project,
         library: &ToolLibrary,
         selected: Option<usize>,
+        calculate: bool,
     ) -> Result<(), String> {
         let BatchSimulationInput {
             batch,
@@ -1173,7 +1432,7 @@ impl NcPlaybackUi {
         self.compact_generated = true;
         self.visible = false;
         self.last_source_check = Some(Instant::now());
-        if let Err(error) = self.prepare_final(project, library) {
+        if let Err(error) = self.prepare_final_mode(project, library, calculate) {
             self.close_compact();
             return Err(error);
         }
@@ -1212,6 +1471,18 @@ impl NcPlaybackUi {
     /// Calcular solo si no existe el estado final vigente. Volver de Play
     /// usa directamente el Arc retenido; el visor repone sus regiones.
     fn prepare_final(&mut self, project: &Project, library: &ToolLibrary) -> Result<(), String> {
+        self.prepare_final_mode(project, library, true)
+    }
+
+    fn prepare_final_mode(
+        &mut self,
+        project: &Project,
+        library: &ToolLibrary,
+        calculate: bool,
+    ) -> Result<(), String> {
+        if calculate {
+            self.panel_error = None;
+        }
         self.compact_progressive = false;
         self.playing = false;
         self.show_cutter = false;
@@ -1224,12 +1495,44 @@ impl NcPlaybackUi {
             eprintln!("[HF FINAL] cache=hit");
             return self.material.restore_compact_final(project, library, field);
         }
-        self.retained_final = None;
         if let Some(program) = &self.batch_program {
             let (context, keys) = material_cache_keys(project, program);
             let operation = self
                 .batch_operation
                 .unwrap_or(program.operation_count() - 1);
+            // Confirmar las claves del NC interpretado, no solo el indice del arbol.
+            let restored = {
+                if let Ok(guard) = self.prefix_cache.try_lock() {
+                    if let (Some(state), Some(stamp)) = (guard.as_ref(), self.batch_stamp.as_ref())
+                    {
+                        if state.stamp.covers_prefix(stamp) && state.context == context {
+                            state.cache.restore_matching_nc_output(
+                                context,
+                                &keys,
+                                self.material.spacing_mm(),
+                                operation + 1,
+                            )?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(field) = restored {
+                eprintln!("[HF FINAL] prefix=hit");
+                return self.material.restore_compact_final(
+                    project,
+                    library,
+                    std::sync::Arc::new(field),
+                );
+            }
+            if !calculate {
+                return Err("Material vigente no retenido; pulsa Calcular material".into());
+            }
             self.material.prepare_local(
                 project,
                 program.clone(),
@@ -1241,6 +1544,9 @@ impl NcPlaybackUi {
                 true,
             )
         } else {
+            if !calculate {
+                return Err("Material vigente no retenido; pulsa Calcular material".into());
+            }
             let pb = self
                 .playback
                 .as_ref()
@@ -1293,7 +1599,7 @@ impl NcPlaybackUi {
         project: &Project,
         library: &ToolLibrary,
     ) -> bool {
-        if !self.compact_active() {
+        if !self.compact_visible(project) {
             return false;
         }
 
@@ -1356,6 +1662,7 @@ impl NcPlaybackUi {
         let final_ready = self.cached_final().is_some();
         let preparing = self.material.processing_progress().is_some();
         let mut start_playback = false;
+        let mut cancel_material = false;
         let mut close = false;
         let mut selected_progressive = self.compact_progressive;
         let mut spacing_changed = false;
@@ -1375,13 +1682,7 @@ impl NcPlaybackUi {
                     .show(ui, |ui| {
                         ui.set_width(panel_width);
                         ui.horizontal(|ui| {
-                            ui.strong(if self.batch_operation.is_some() {
-                                "Simulacion individual acumulada"
-                            } else if self.batch_program.is_some() {
-                                "Simulacion conjunta"
-                            } else {
-                                "Simulacion orientativa"
-                            });
+                            ui.strong(Self::simulator_title(project));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1412,6 +1713,9 @@ impl NcPlaybackUi {
                                         .desired_width(ui.available_width())
                                         .show_percentage(),
                                 );
+                            }
+                            if self.material_calculation_running() {
+                                cancel_material = ui.button("Cancelar").clicked();
                             }
                             ctx.request_repaint_after(Duration::from_millis(80));
                         }
@@ -1552,6 +1856,10 @@ impl NcPlaybackUi {
 
         // El cambio de modalidad reemplaza solo el material de la sesion.
         // No se reinterpreta el NC ni se regeneran operaciones CAM.
+        if cancel_material {
+            self.close_compact();
+            return close;
+        }
         if close {
             return true;
         }
@@ -2166,7 +2474,10 @@ impl NcPlaybackUi {
         pan: glam::Vec3,
         projection: Projection,
     ) {
-        if !self.open || !self.projection_current(project) {
+        if !self.open
+            || !self.projection_current(project)
+            || (self.compact_generated && !self.compact_visible(project))
+        {
             return;
         }
         let Some(pb) = &self.playback else {
@@ -2410,6 +2721,20 @@ mod tests {
         assert!(!playback.simulation_open());
         playback.close_compact();
         assert!(!playback.simulation_open());
+    }
+
+    #[test]
+    fn simulator_panel_is_independent_of_session_lifetime() {
+        let mut player = NcPlaybackUi::default();
+        assert!(!player.simulator_panel_open());
+        player.set_simulator_panel_open(true);
+        assert!(player.simulator_panel_open());
+        assert!(!player.compact_active());
+        player.close_compact();
+        assert!(player.simulator_panel_open());
+        assert!(!player.material_calculation_running());
+        player.set_simulator_panel_open(false);
+        assert!(!player.simulator_panel_open());
     }
 
     #[test]

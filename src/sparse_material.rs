@@ -863,6 +863,27 @@ impl MaterialPrefixCache {
         self.prefixes.len()
     }
 
+    /// Read only a complete NC result matching the actual ordered motion keys.
+    /// A miss never runs the material solver or changes cache provenance.
+    pub fn restore_matching_nc_output(
+        &self,
+        context: MaterialCacheContext,
+        keys: &[MaterialOperationKey],
+        spacing_mm: f64,
+        completed: usize,
+    ) -> Result<Option<SparseMaterial>, String> {
+        if completed == 0
+            || completed > keys.len()
+            || context.domain != MaterialCacheDomain::Nc
+            || self.context != context
+            || self.config.spacing_mm != spacing_mm
+            || !self.keys.starts_with(keys)
+        {
+            return Ok(None);
+        }
+        self.restore(completed)
+    }
+
     /// Find a reusable input for the requested boundary. Prefix 0 is free.
     pub fn nearest_prefix(&self, completed: usize) -> Option<usize> {
         if completed > self.keys.len() {
@@ -5838,6 +5859,58 @@ mod tests {
             rapid: false,
             nc_line: 1,
         }]
+    }
+
+    #[test]
+    fn cached_nc_output_lookup_is_exact_and_read_only() {
+        let cfg = config(CutterShape::Flat, 0.125);
+        let ctx = prefix_context(MaterialCacheDomain::Nc);
+        let keys = [[1; 32], [2; 32]];
+        let mut cache = MaterialPrefixCache::new(cfg, ctx, 16, 8).unwrap();
+        cache.synchronize(cfg, ctx, &keys).unwrap();
+        let (calculated, retained) = cache
+            .calculate_next(
+                0,
+                cfg.cutter,
+                &prefix_moves(3., 4.),
+                &AtomicBool::new(false),
+                &AtomicUsize::new(0),
+            )
+            .unwrap();
+        assert!(retained);
+        let restored = cache
+            .restore_matching_nc_output(ctx, &keys[..1], cfg.spacing_mm, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            restored.height_fingerprint(),
+            calculated.height_fingerprint()
+        );
+        assert!(
+            cache
+                .restore_matching_nc_output(ctx, &keys, cfg.spacing_mm, 2)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cache
+                .restore_matching_nc_output(ctx, &[[9; 32]], cfg.spacing_mm, 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cache
+                .restore_matching_nc_output(ctx, &keys, 0.25, 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cache
+                .restore_matching_nc_output(ctx, &keys, cfg.spacing_mm, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(cache.retained_prefixes(), 1);
     }
 
     #[test]

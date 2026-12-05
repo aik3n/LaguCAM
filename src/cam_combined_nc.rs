@@ -114,6 +114,44 @@ impl BatchSimulationStamp {
             .then_some(current.operations.len())
     }
 
+    /// Seleccion representada por este NC, independiente de la vista.
+    pub(crate) fn selection(&self) -> crate::project::selection::Selection {
+        use crate::project::selection::Selection;
+        self.limit
+            .map_or(Selection::Operations, Selection::Operation)
+    }
+
+    /// Limite de salida del material para la seleccion actual, sin generar NC.
+    pub(crate) fn output_boundary(
+        &self,
+        project: &Project,
+        panel: &TestParallelPanel,
+        library: &ToolLibrary,
+        post: &PostUi,
+    ) -> Option<usize> {
+        use crate::project::selection::Selection;
+        let limit = match project.selection {
+            Selection::Operations => None,
+            Selection::Operation(index)
+                if project
+                    .operations
+                    .items
+                    .get(index)
+                    .is_some_and(|op| op.active) =>
+            {
+                Some(index)
+            }
+            _ => return None,
+        };
+        let profiles = post.profiles_for_export();
+        let current = Self::capture(project, panel, library, profiles.first()?, limit).ok()?;
+        if current.operations.iter().any(|op| op.toolpath_id.is_none()) {
+            return None;
+        }
+        self.covers_prefix(&current)
+            .then_some(current.operations.len())
+    }
+
     pub(crate) fn is_current(
         &self,
         project: &Project,

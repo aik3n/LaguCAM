@@ -120,7 +120,7 @@ pub fn operation_commands(
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(active > 0, egui::Button::new("Calcular"))
+                .add_enabled(active > 0, egui::Button::new("Calcular trayectoria"))
                 .on_hover_text("Calcular operaciones activas en el orden del arbol")
                 .clicked()
             {
@@ -134,8 +134,8 @@ pub fn operation_commands(
                 command = Some(OperationCommand::GenerateAllNc);
             }
             if ui
-                .add_enabled(active > 0 && !simulation_open, egui::Button::new("Simular"))
-                .on_hover_text("Simular el material final acumulado de las operaciones activas")
+                .add_enabled(active > 0 && !simulation_open, egui::Button::new("Calcular material"))
+                .on_hover_text("Calcular el material final acumulado de las operaciones activas sin abrir el simulador")
                 .clicked()
             {
                 command = Some(OperationCommand::SimulateAll);
@@ -157,7 +157,7 @@ pub fn operation_commands(
     ui.separator();
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(configured, egui::Button::new("Calcular"))
+            .add_enabled(configured, egui::Button::new("Calcular trayectoria"))
             .clicked()
         {
             command = Some(OperationCommand::Calculate(index));
@@ -169,7 +169,10 @@ pub fn operation_commands(
             command = Some(OperationCommand::GenerateNc(index));
         }
         if ui
-            .add_enabled(configured && !simulation_open, egui::Button::new("Simular"))
+            .add_enabled(
+                configured && !simulation_open,
+                egui::Button::new("Calcular material"),
+            )
             .clicked()
         {
             command = Some(OperationCommand::Simulate(index));
