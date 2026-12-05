@@ -1823,6 +1823,166 @@ mod tests {
         assert!(hf_classify_passes(&[m],&AtomicBool::new(true)).is_err());
     }
 
+    // Raw final calculation: no verification replacement is permitted here.
+    // Flat and ball retain their dedicated analytical solver, as in production.
+    fn production_geometry_case(shape: CutterShape) {
+        let hybrid = matches!(shape, CutterShape::Profile(_));
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        for (spacing, offset) in [(0.125, [0.0, 0.0, 0.0]),
+                                   (0.13, [-4.25, 3.125, -2.75])] {
+            let mut cfg = config(shape, spacing);
+            cfg.cutter.cutting_length_mm = 30.0;
+            cfg.stock.min_mm = offset;
+            cfg.stock.size_mm = [34.0, 34.0, 8.0];
+            cfg.height_budget_mib = 64;
+            let grid = SparseMaterial::new(cfg).unwrap();
+            let step = grid.spacing_mm();
+            let radius = cfg.cutter.nominal_profile().unwrap().radius();
+            let mut moves = Vec::new();
+            let mut push = |a: [f64;3], b: [f64;3], rapid: bool| {
+                moves.push(CutSegment {
+                    from_model_mm: std::array::from_fn(|j| a[j] + offset[j]),
+                    to_model_mm: std::array::from_fn(|j| b[j] + offset[j]),
+                    spindle_on: !rapid, rapid, nc_line: moves.len()+1,
+                });
+            };
+            // Cross tile boundaries with exact continuity and opposite directions.
+            // Separate bands avoid hiding all errors under a single deeper pass.
+            for (axis, reverse, fixed, mode) in [
+                (0usize, false, 4.0, 0usize), (0, true, 4.3, 1),
+                (1, false, 18.0, 2), (1, true, 18.4, 3),
+                (0, false, 128.0*step[1]-radius, 1),
+                (0, true, 128.0*step[1]+radius+1e-8, 2),
+                (1, false, 128.0*step[0]+radius-1e-8, 0),
+                (0, false, 33.9, 3),
+            ] {
+                let point = |i: usize| {
+                    let j = if reverse { 272-i } else { i };
+                    let q = -0.5 + j as f64 * 0.125;
+                    let z = match mode {
+                        0 => 3.5,
+                        1 => 2.5 + 0.08*q,
+                        2 => 5.0 - 0.09*q,
+                        _ => 3.0 + 0.35*(q*1.7).sin(),
+                    };
+                    if axis == 0 { [q,fixed,z] } else { [fixed,q,z] }
+                };
+                for i in 0..272 { push(point(i),point(i+1),false); }
+            }
+            // General path fallback, zero motion, very short motion, rapid,
+            // above stock, and below the stock bottom.
+            push([1.,25.,6.],[6.,29.,2.],true);
+            push([6.,29.,2.],[6.,29.,-0.25],false);
+            push([6.,29.,-0.25],[6.,29.,-0.25],false);
+            push([9.,29.,3.],[9.+1e-9,29.,2.],false);
+            push([0.,0.,9.],[34.,34.,9.],true);
+            let mut reference = SparseMaterial::new(cfg).unwrap();
+            for m in &moves {
+                reference.apply_profiled(m,0.0,1.0,None,false,false).unwrap();
+            }
+            assert!(!reference.tiles.is_empty());
+            let compare = |actual: &SparseMaterial, mode: &str, workers: usize| {
+                let mut count = 0usize;
+                let mut max_error = 0.0_f64;
+                let mut first = None;
+                for y in 0..reference.cells[1] { for x in 0..reference.cells[0] {
+                    let a = actual.height_at(x,y).unwrap();
+                    let b = reference.height_at(x,y).unwrap();
+                    if a.to_bits() != b.to_bits() {
+                        count += 1;
+                        max_error = max_error.max((a-b).abs());
+                        if first.is_none() { first = Some((x,y,a,b)); }
+                    }
+                }}
+                eprintln!("[HF GEOMETRY] shape={shape:?} spacing={spacing} offset={offset:?} mode={mode} workers={workers} differences={count} max_error_mm={max_error:.12} first={first:?}");
+                assert_eq!(count,0,"{shape:?} {mode} workers={workers} spacing={spacing} first={first:?} max_error={max_error}");
+                assert_eq!(actual.height_fingerprint(),reference.height_fingerprint(),"tile representation differs: {shape:?} {mode} {workers}");
+                assert_eq!(actual.dirty_tiles,reference.dirty_tiles);
+                assert_eq!(actual.stats().checkpoints,0);
+                assert_eq!(actual.stats().cursor,moves.len() as f64);
+                assert_eq!(progress.load(Ordering::Relaxed),moves.len());
+            };
+            let mut bvh = SparseMaterial::new(cfg).unwrap();
+            bvh.calculate_final_tiled_workers(&moves,&cancel,&progress,true,1).unwrap();
+            compare(&bvh,"bvh",1);
+            for workers in [1,2,4,8] {
+                let mut actual = SparseMaterial::new(cfg).unwrap();
+                actual.calculate_final_tiled_experiment(&moves,&cancel,&progress,true,workers,hybrid,false).unwrap();
+                compare(&actual,if hybrid {"raw_hybrid"} else {"analytic_bvh"},workers);
+            }
+        }
+    }
+
+    #[test]
+    fn production_geometry_flat() { production_geometry_case(CutterShape::Flat); }
+    #[test]
+    fn production_geometry_ball() { production_geometry_case(CutterShape::Ball); }
+    #[test]
+    fn production_geometry_bull_nose() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        production_geometry_case(CutterShape::Profile(CutterGeometry::BullNose{diameter_model:2.0,corner_radius_model:0.3}));
+    }
+    #[test]
+    fn production_geometry_vbit() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        production_geometry_case(CutterShape::Profile(CutterGeometry::VBit{diameter_model:2.0,included_angle_deg:60.0}));
+    }
+    #[test]
+    fn production_geometry_conical_flat() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        production_geometry_case(CutterShape::Profile(CutterGeometry::ConicalFlat{diameter_model:2.0,tip_diameter_model:0.2,included_angle_deg:60.0}));
+    }
+    #[test]
+    fn production_geometry_conical_ball() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        production_geometry_case(CutterShape::Profile(CutterGeometry::ConicalBall{diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0}));
+    }
+
+    #[test]
+    fn production_geometry_raw_hybrid_rejects_invalid_and_cancelled() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let mut cfg=config(CutterShape::Profile(CutterGeometry::ConicalBall{diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0}),0.125);
+        cfg.cutter.cutting_length_mm=30.0;
+        let mut field=SparseMaterial::new(cfg).unwrap();
+        let cancel=AtomicBool::new(true);
+        let progress=AtomicUsize::new(0);
+        let mut moves=movements();
+        let original=field.height_fingerprint();
+        assert!(field.calculate_final_tiled_experiment(&moves,&cancel,&progress,true,8,true,false).is_err());
+        cancel.store(false,Ordering::Relaxed);
+        moves[3].to_model_mm[0]=f64::NAN;
+        assert!(field.calculate_final_tiled_experiment(&moves,&cancel,&progress,true,8,true,false).is_err());
+        assert_eq!(field.height_fingerprint(),original);
+        assert!(field.tiles.is_empty() && field.dirty_tiles.is_empty());
+        assert_eq!(field.cursor,0.0);
+    }
+
+    #[test]
+    fn production_geometry_raw_hybrid_budget_failure_is_atomic() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let mut cfg=config(CutterShape::Profile(CutterGeometry::ConicalBall{diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0}),0.25);
+        cfg.cutter.cutting_length_mm=30.0;
+        cfg.stock.size_mm=[160.0,160.0,8.0];
+        cfg.height_budget_mib=1;
+        let mut moves=Vec::new();
+        // 5x5 fully distinct tiles, each actually cut: 25*64 KiB > 1 MiB.
+        for y in [16.,48.,80.,112.,144.] {
+            for i in 0..160 {
+                moves.push(CutSegment{from_model_mm:[i as f64,y,2.0],to_model_mm:[(i+1) as f64,y,2.0],spindle_on:true,rapid:false,nc_line:moves.len()+1});
+            }
+        }
+        let cancel=AtomicBool::new(false);
+        let progress=AtomicUsize::new(0);
+        let mut field=SparseMaterial::new(cfg).unwrap();
+        let original=field.height_fingerprint();
+        let err=field.calculate_final_tiled_experiment(&moves,&cancel,&progress,true,8,true,false).unwrap_err();
+        assert!(err.to_lowercase().contains("presupuesto"),"unexpected error: {err}");
+        assert_eq!(field.height_fingerprint(),original);
+        assert!(field.tiles.is_empty() && field.dirty_tiles.is_empty());
+        assert_eq!(field.cursor,0.0);
+    }
+
     #[test]
     fn monotone_hybrid_verified_mixed_nc() {
         use crate::cam_geometry::tool_profile::CutterGeometry;
