@@ -442,6 +442,7 @@ impl NcExportUi {
         panel: &TestParallelPanel,
         post_ui: &PostUi,
     ) -> Result<(String, [f64; 3], ToolSignature), String> {
+        let _span = crate::diagnostics::Span::event("UI generar NC individual");
         let profiles = post_ui.profiles_for_export();
         let profile = profiles
             .iter()

@@ -15,6 +15,8 @@ pub const START: &str = "\u{e15f}";
 pub const END: &str = "\u{e160}";
 pub const CLOSE: &str = "\u{e1b2}";
 pub const INFO: &str = "\u{e0f9}";
+pub const CHECK_CIRCLE: &str = "\u{e226}";
+pub const CIRCLE: &str = "\u{e076}";
 
 fn font(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name(FAMILY.into()))

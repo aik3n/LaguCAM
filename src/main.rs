@@ -3,6 +3,7 @@
 mod cam_batch;
 mod cam_combined_nc;
 mod cam_markers_3d;
+mod diagnostics;
 mod icons;
 mod machine_ui;
 mod material_ui;
@@ -34,6 +35,7 @@ mod sparse_runtime;
 mod sparse_scene_gpu;
 mod stl;
 mod stock_render;
+mod task_progress;
 mod test_parallel;
 mod tools;
 mod tools_profile;
@@ -959,6 +961,11 @@ impl App {
                 }
             });
             ui.menu_button("Vista", |ui| {
+                if ui.button("Diagnóstico").clicked() {
+                    diagnostics::open(ui.ctx());
+                    ui.close();
+                }
+                ui.separator();
                 let mut simulator = self.nc_playback_ui.simulator_panel_open();
                 if ui.checkbox(&mut simulator, "Simulador").changed() {
                     self.nc_playback_ui.set_simulator_panel_open(simulator);
@@ -1037,6 +1044,7 @@ impl App {
 
     /// La misma procedencia NC para calcular o para abrir una vista de cache.
     fn load_operation_material(&mut self, index: usize, calculate: bool) -> Result<(), String> {
+        let _span = diagnostics::Span::event("UI preparar material individual");
         if self.nc_playback_ui.material_calculation_running() {
             return Err("Hay un calculo de material en curso".into());
         }
@@ -1100,6 +1108,7 @@ impl App {
     }
 
     fn sync_simulator_panel(&mut self, ctx: &egui::Context) {
+        let _span = diagnostics::Span::slow("UI sincronizar simulador");
         use project::selection::Selection;
         self.nc_playback_ui
             .tick_detached(ctx, &self.project, &self.tool_library);
@@ -1271,6 +1280,7 @@ impl App {
     }
 
     fn start_batch_simulation(&mut self, calculate: bool) -> Result<(), String> {
+        let _span = diagnostics::Span::event("UI preparar material conjunto");
         if self.nc_playback_ui.material_calculation_running() {
             return Err("Hay un calculo de material en curso".into());
         }
@@ -1504,6 +1514,7 @@ impl App {
 
     fn show_processing(&mut self, ctx: &egui::Context) {
         let cam = self.test_parallel.calculation_progress();
+        let phases = self.test_parallel.calculation_phases();
         if cam.is_some() || self.batch_calculation.is_some() {
             self.cam_progress_started.get_or_insert_with(Instant::now);
         } else {
@@ -1568,28 +1579,29 @@ impl App {
                     (elapsed / 60) % 60,
                     elapsed % 60
                 ));
-                if let Some((done, total, _)) = cam {
-                    if done == 0 {
-                        ui.label("Preparando geometría…");
-                    } else if done >= total {
-                        ui.label("Finalizando…");
-                    } else if let Some(eta) = self.test_parallel.calculation_eta_seconds() {
-                        ui.label(format!(
-                            "ETA: {:02}:{:02}:{:02}",
+                if !detail.is_empty() {
+                    ui.label(&detail);
+                }
+                ui.separator();
+                ui.set_min_width(300.0);
+                if let Some(phases) = &phases {
+                    let contacts = self.test_parallel.contact_phase_active(phases);
+                    phases.show(ui, if contacts { fraction } else { None }, cancelling);
+                    if contacts && let Some(eta) = self.test_parallel.calculation_eta_seconds() {
+                        ui.weak(format!(
+                            "ETA contactos: {:02}:{:02}:{:02}",
                             eta / 3600,
                             (eta / 60) % 60,
                             eta % 60
                         ));
-                    } else {
-                        ui.label("ETA: estimando…");
                     }
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Preparando siguiente operación…");
+                    });
                 }
-                if !detail.is_empty() {
-                    ui.label(&detail);
-                }
-                if let Some(value) = fraction {
-                    ui.add(egui::ProgressBar::new(value).show_percentage());
-                }
+                ui.separator();
                 cancel = ui
                     .add_enabled(
                         !cancelling,
@@ -1610,6 +1622,7 @@ impl App {
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui) {
+        let _span = diagnostics::Span::slow("UI viewport");
         // El indicador sigue la accion de orbita, no un boton fisico fijo.
         // Si se suelta incluso fuera de la vista, desaparece en el siguiente frame.
         let bindings = self.navigation_bindings;
@@ -1754,6 +1767,7 @@ impl App {
         ui.painter().add(egui::PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+                let _span = diagnostics::Span::slow("GL dibujar escena o marcadores CAM");
                 use glow::HasContext as _;
                 let clip = egui::PaintCallbackInfo {
                     clip_rect: info.clip_rect.intersect(info.viewport),
@@ -1932,6 +1946,7 @@ impl App {
             ui.painter().add(egui::PaintCallback {
                 rect,
                 callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+                    let _span = diagnostics::Span::slow("GL dibujar escena o marcadores CAM");
                     use glow::HasContext as _;
                     let clip = egui::PaintCallbackInfo {
                         clip_rect: info.clip_rect.intersect(info.viewport),
@@ -2078,6 +2093,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let _frame_span = diagnostics::Span::slow("UI frame");
         self.poll(ui.ctx());
         self.test_parallel
             .sync_tools(&mut self.project, &self.tool_library);
@@ -2256,6 +2272,7 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
         self.show_processing(ui.ctx());
+        diagnostics::show(ui.ctx());
         let name = self
             .project_path
             .as_deref()
@@ -2267,7 +2284,7 @@ impl eframe::App for App {
             if dirty { "* " } else { "" },
             name.as_deref().unwrap_or("Sin título")
         );
-        let title_id = egui::Id::new("lagucam_native_window_title");
+        let title_id = egui::Id::unique("lagucam_native_window_title");
         let changed = ui.ctx().data_mut(|data| {
             if data.get_temp::<String>(title_id).as_ref() == Some(&title) {
                 false

@@ -1,7 +1,17 @@
 //! Acabado paralelo — TEST. Previsualizacion geometrica, sin G-code ni movimientos CNC.
 //! El motor geometrico calcula alturas de contacto; esta capa define
 //! el muestreo y construye las trayectorias neutrales.
+use crate::task_progress::{PhaseProgress, PhaseSnapshot};
 use crate::tools::cam_adapter::ToolSignature;
+
+const CAM_PHASES: &[&str] = &[
+    "Comprobando entradas",
+    "Preparando geometría",
+    "Contactos y ensamblado",
+    "Finalizando trayectoria",
+    "Validando trayectoria",
+];
+const CAM_CONTACT_PHASE: usize = 2;
 use crate::{
     project::{
         Project,
@@ -467,6 +477,7 @@ struct Job {
     grid_cache: Arc<std::sync::Mutex<Option<CachedGrid>>>,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicUsize>,
+    phases: Arc<PhaseProgress>,
     eta_sample: std::sync::Mutex<Option<(std::time::Instant, usize, f64)>>,
     total: usize,
     receiver: Receiver<Result<Outcome, String>>,
@@ -500,6 +511,8 @@ impl Job {
         let token = Arc::clone(&cancel);
         let progress = Arc::new(AtomicUsize::new(0));
         let worker_progress = Arc::clone(&progress);
+        let phases = Arc::new(PhaseProgress::new(CAM_PHASES));
+        let worker_phases = Arc::clone(&phases);
         let total = plan.total();
         let (sender, receiver) = mpsc::sync_channel(1);
         let grid_cache = Arc::new(std::sync::Mutex::new(None));
@@ -519,10 +532,21 @@ impl Job {
                     &token,
                     &worker_progress,
                     Some((&cache_provenance, &mut cached_grid)),
+                    Some(&worker_phases),
                 );
                 if result.is_ok() && !token.load(Ordering::Relaxed) {
                     *returned_cache.lock().expect("Cache CAM") = cached_grid;
                 }
+                let status = if token.load(Ordering::Relaxed) {
+                    "cancelled"
+                } else if result.is_ok() {
+                    worker_phases.advance(CAM_PHASES.len());
+                    "complete"
+                } else {
+                    "error"
+                };
+                worker_phases.stop();
+                worker_phases.snapshot().log("CAM", status);
                 let _ = sender.try_send(result);
                 ctx.request_repaint();
             })
@@ -531,6 +555,7 @@ impl Job {
             grid_cache,
             cancel,
             progress,
+            phases,
             eta_sample: std::sync::Mutex::new(None),
             total,
             receiver,
@@ -574,6 +599,7 @@ fn compute(
         cancelled,
         progress,
         None,
+        None,
     )
 }
 
@@ -588,6 +614,7 @@ fn compute_cached(
     cancelled: &AtomicBool,
     progress: &AtomicUsize,
     cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
+    phases: Option<&PhaseProgress>,
 ) -> Result<Outcome, String> {
     // Opt-in override for repeatable A/B benchmarks; no UI/config change.
     let available = thread::available_parallelism().map_or(1, |n| n.get());
@@ -611,6 +638,7 @@ fn compute_cached(
         progress,
         requested,
         cache,
+        phases,
     )
 }
 
@@ -638,6 +666,7 @@ fn compute_with_workers(
         progress,
         requested,
         None,
+        None,
     )
 }
 
@@ -653,6 +682,7 @@ fn compute_with_workers_cached(
     progress: &AtomicUsize,
     requested: usize,
     cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
+    phases: Option<&PhaseProgress>,
 ) -> Result<Outcome, String> {
     let total_start = std::time::Instant::now();
     if cancelled.load(Ordering::Relaxed) {
@@ -666,6 +696,9 @@ fn compute_with_workers_cached(
         .len();
     if size != expected_size {
         return Err("El STL ha cambiado de tamano desde que se abrio".into());
+    }
+    if let Some(phases) = phases {
+        phases.advance(1);
     }
     if let Some(step) = plan.geometry_step_mm {
         return compute_zgrid(
@@ -681,6 +714,7 @@ fn compute_with_workers_cached(
             total_start,
             requested,
             cache,
+            phases,
         );
     }
     let engine_budget = plan.engine_budget()?;
@@ -720,6 +754,7 @@ fn compute_with_workers_cached(
         report.memory.index_capacity_bytes
     );
     eprintln!("{cache_diagnostics}");
+    crate::diagnostics::record(&cache_diagnostics);
     if report.triangles != expected_triangles as usize {
         return Err("El numero de triangulos del STL no coincide con el modelo abierto".into());
     }
@@ -762,6 +797,9 @@ fn compute_with_workers_cached(
         plan.params.pass_pattern,
     )
     .map_err(|error| format!("Error preparando trayectoria CAM: {error}"))?;
+    if let Some(phases) = phases {
+        phases.advance(CAM_CONTACT_PHASE);
+    }
     let mut assembly_time = Duration::ZERO;
     let mut contacts = 0;
     let mut total_nodes = 0_u64;
@@ -924,6 +962,9 @@ fn compute_with_workers_cached(
         .elapsed()
         .saturating_sub(assembly_time)
         .as_secs_f64();
+    if let Some(phases) = phases {
+        phases.advance(3);
+    }
     let trajectory_start = std::time::Instant::now();
     let toolpath = builder
         .finish()
@@ -943,7 +984,11 @@ fn compute_with_workers_cached(
     } else {
         drop(engines);
     }
-    let (mut outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Calculo cancelado".into());
+    }
+    let (mut outcome, planning_secs, validation_secs) =
+        finish_contact_path(toolpath, plan, phases, cancelled)?;
     let total_secs = total_start.elapsed().as_secs_f64();
     let n = plan.total().max(1) as f64;
     let contact_diagnostics = format!(
@@ -1003,6 +1048,8 @@ fn ensure_geometry_supported(
 fn finish_contact_path(
     toolpath: Toolpath,
     plan: &SamplingPlan,
+    phases: Option<&PhaseProgress>,
+    cancelled: &AtomicBool,
 ) -> Result<(Outcome, f64, f64), String> {
     let contacts = toolpath.contact_points;
     let planning_start = std::time::Instant::now();
@@ -1015,6 +1062,12 @@ fn finish_contact_path(
     .map_err(|e| format!("Error planificando movimientos propuestos: {e}"))?;
     // La validacion es inmutable y trabaja con la secuencia final de movimientos.
     let planning_secs = planning_start.elapsed().as_secs_f64();
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Calculo cancelado".into());
+    }
+    if let Some(phases) = phases {
+        phases.advance(4);
+    }
     let validation_start = std::time::Instant::now();
     let validation = validate_planned_toolpath(&linked);
     let conditions = plan.params.cutting_conditions();
@@ -1054,6 +1107,7 @@ fn compute_zgrid(
     total_start: std::time::Instant,
     requested: usize,
     mut cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
+    phases: Option<&PhaseProgress>,
 ) -> Result<Outcome, String> {
     plan.params.validate()?;
     crate::options::validate_geometry_step(Some(step))?;
@@ -1120,6 +1174,7 @@ fn compute_zgrid(
         source.grid().bytes()
     );
     eprintln!("{cache_diagnostics}");
+    crate::diagnostics::record(&cache_diagnostics);
     if source.source_len() != expected_size || source.triangles() != expected_triangles as usize {
         return Err("El STL no coincide con el modelo abierto".into());
     }
@@ -1151,6 +1206,9 @@ fn compute_zgrid(
         plan.params.pass_pattern,
     )
     .map_err(|e| format!("Error preparando trayectoria CAM: {e}"))?;
+    if let Some(phases) = phases {
+        phases.advance(CAM_CONTACT_PHASE);
+    }
     let mut assembly_time = Duration::ZERO;
     let mut contacts = 0usize;
     let mut grid_stats = GridContactStats::default();
@@ -1262,6 +1320,9 @@ fn compute_zgrid(
         .elapsed()
         .saturating_sub(assembly_time)
         .as_secs_f64();
+    if let Some(phases) = phases {
+        phases.advance(3);
+    }
     let trajectory_start = std::time::Instant::now();
     let toolpath = builder
         .finish()
@@ -1291,7 +1352,11 @@ fn compute_zgrid(
     } else {
         drop(source);
     }
-    let (mut outcome, planning_secs, validation_secs) = finish_contact_path(toolpath, plan)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Calculo cancelado".into());
+    }
+    let (mut outcome, planning_secs, validation_secs) =
+        finish_contact_path(toolpath, plan, phases, cancelled)?;
     if cancelled.load(Ordering::Relaxed) {
         return Err("Calculo cancelado".into());
     }
@@ -1511,6 +1576,16 @@ impl TestParallelPanel {
         })
     }
 
+    pub(crate) fn calculation_phases(&self) -> Option<PhaseSnapshot> {
+        self.active_job
+            .as_ref()
+            .map(|(_, job)| job.phases.snapshot())
+    }
+
+    pub(crate) fn contact_phase_active(&self, snapshot: &PhaseSnapshot) -> bool {
+        snapshot.active_index() == Some(CAM_CONTACT_PHASE)
+    }
+
     /// Estimate from observed contact progress, never from total job elapsed time.
     pub fn calculation_eta_seconds(&self) -> Option<u64> {
         let (_, job) = self.active_job.as_ref()?;
@@ -1682,6 +1757,7 @@ impl TestParallelPanel {
     /// Contrasta cada resultado (y el trabajo en curso) con sus entradas reales.
     /// Los calculos sin procedencia nunca se conservan como vigentes.
     pub fn sync_tools(&mut self, project: &mut Project, library: &ToolLibrary) {
+        let _span = crate::diagnostics::Span::slow("UI sincronizar resultados CAM");
         if self.grid_cache.as_ref().is_some_and(|entry| {
             !entry
                 .provenance
@@ -1737,6 +1813,7 @@ impl TestParallelPanel {
     pub fn poll(&mut self, ctx: &egui::Context, project: &mut Project, show_report: bool) {
         let completed = self.active_job.as_ref().and_then(|(_, job)| job.poll());
         if let Some(result) = completed {
+            let _span = crate::diagnostics::Span::event("UI recibir y publicar CAM");
             let (index, job) = self.active_job.take().expect("Existe trabajo terminado");
             let was_cancelling = std::mem::take(&mut self.cancelling);
             if was_cancelling {
@@ -1749,7 +1826,11 @@ impl TestParallelPanel {
             }
             match result {
                 Ok(mut outcome) => {
-                    if !job.provenance.source_samples_current() {
+                    let source_current = {
+                        let _span = crate::diagnostics::Span::event("UI comprobar procedencia STL");
+                        job.provenance.source_samples_current()
+                    };
+                    if !source_current {
                         self.results.remove(&index);
                         self.result_provenances.remove(&index);
                         if let Some(op) = project.operations.items.get_mut(index) {
@@ -1889,7 +1970,7 @@ impl TestParallelPanel {
         }
         let mut copied = self.report_copied;
         let modal =
-            egui::Modal::new(egui::Id::new("lagucam_cam_calculation_report")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("lagucam_cam_calculation_report")).show(ctx, |ui| {
                 ui.set_width(460.0);
                 let mut close = false;
                 ui.horizontal(|ui| {

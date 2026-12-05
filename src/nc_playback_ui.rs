@@ -1354,6 +1354,8 @@ impl NcPlaybackUi {
         let frame = Self::frame(project)?;
         let model = project.model.as_ref().ok_or("No hay modelo STL")?;
         let stock = project.stock.as_ref().ok_or("Define un bruto")?;
+        let interpretation_span =
+            crate::diagnostics::Span::event("UI interpretar NC conjunto y convertir coordenadas");
         let (trace, program) =
             material_program_from_generated_batch(&batch, &cutters, |work_xyz| {
                 project
@@ -1362,6 +1364,8 @@ impl NcPlaybackUi {
                     .map_err(|error| format!("Transformacion NC -> modelo: {error}"))
             })?;
         let all_moves = motion_list(&trace);
+        drop(interpretation_span);
+        let _span = crate::diagnostics::Span::event("UI preparar reproducción NC");
         if all_moves.len() != program.segments().len() || tools.len() != program.intervals().len() {
             return Err("Reproduccion NC y procedencia CAM no coinciden".into());
         }
@@ -1493,10 +1497,14 @@ impl NcPlaybackUi {
             .map_or(0.0, |pb| pb.moves.len() as f64);
         if let Some(field) = self.cached_final() {
             eprintln!("[HF FINAL] cache=hit");
+            crate::diagnostics::record("[HF FINAL] cache=hit");
             return self.material.restore_compact_final(project, library, field);
         }
         if let Some(program) = &self.batch_program {
-            let (context, keys) = material_cache_keys(project, program);
+            let (context, keys) = {
+                let _span = crate::diagnostics::Span::event("UI calcular claves NC");
+                material_cache_keys(project, program)
+            };
             let operation = self
                 .batch_operation
                 .unwrap_or(program.operation_count() - 1);
@@ -1524,6 +1532,7 @@ impl NcPlaybackUi {
             };
             if let Some(field) = restored {
                 eprintln!("[HF FINAL] prefix=hit");
+                crate::diagnostics::record("[HF FINAL] prefix=hit");
                 return self.material.restore_compact_final(
                     project,
                     library,
@@ -1897,7 +1906,10 @@ impl NcPlaybackUi {
             } else if let (Some(program), Some(operation)) =
                 (&self.batch_program, self.batch_operation)
             {
-                let (context, keys) = material_cache_keys(project, program);
+                let (context, keys) = {
+                    let _span = crate::diagnostics::Span::event("UI calcular claves NC");
+                    material_cache_keys(project, program)
+                };
                 self.material.prepare_local(
                     project,
                     program.clone(),
@@ -1996,6 +2008,7 @@ impl NcPlaybackUi {
     }
 
     fn interpret(&mut self, project: &Project) -> Result<(), String> {
+        let _span = crate::diagnostics::Span::event("UI interpretar NC individual");
         self.verification = None;
         self.verify_message.clear();
         self.material.clear();
@@ -2593,6 +2606,8 @@ impl NcPlaybackUi {
                 rect,
                 callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(
                     move |info, painter| {
+                        let _span =
+                            crate::diagnostics::Span::slow("GL dibujar material y herramienta");
                         use eframe::glow::HasContext as _;
                         let gl = painter.gl();
                         let clip = egui::PaintCallbackInfo {

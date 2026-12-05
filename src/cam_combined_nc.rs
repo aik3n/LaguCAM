@@ -208,6 +208,7 @@ impl NcBatchExportUi {
         profile: &PostProcessorProfile,
         limit: Option<usize>,
     ) -> Result<(GeneratedBatchNc, Vec<(usize, ToolSignature, Option<u32>)>), String> {
+        let _span = crate::diagnostics::Span::event("UI generar NC conjunto");
         let model = project.model.as_ref().ok_or("No hay modelo STL")?;
         let stock = project.stock.as_ref().ok_or("Define primero el bruto")?;
         let frame = WorkFrame::new(&project.origin, stock, &model.bounds)

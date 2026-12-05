@@ -201,6 +201,7 @@ impl MaterialUi {
         std::thread::Builder::new().name("lagucam-heightfield-batch".into())
             .spawn(move || {
                 let result = (|| -> Result<MaterialResult, String> {
+                    let _span = crate::diagnostics::Span::event("Worker preparar y calcular material");
                     let field = SparseMaterial::new(SparseConfig {
                         stock: stock_spec, cutter, spacing_mm, checkpoint_every: 25,
                         max_checkpoints: 4, height_budget_mib: budget_mib,
@@ -215,6 +216,7 @@ impl MaterialUi {
                     }
                     Ok(MaterialResult::BatchProgressive(field, program))
                 })();
+                crate::diagnostics::record(format!("Material trabajador: {}", if result.is_ok() { "resultado disponible" } else { "error o cancelación" }));
                 let _ = tx.send(result);
             }).map_err(|error| format!("No se pudo iniciar simulacion: {error}"))?;
         self.job = Some(MaterialJob {
@@ -292,6 +294,8 @@ impl MaterialUi {
             .name("lagucam-heightfield-prefix".into())
             .spawn(move || {
                 let result = (|| -> Result<MaterialResult, String> {
+                    let _span =
+                        crate::diagnostics::Span::event("Worker preparar y calcular material");
                     if worker_cancel.load(Ordering::Relaxed) {
                         return Err("Calculo cancelado".into());
                     }
@@ -348,6 +352,14 @@ impl MaterialUi {
                         ))
                     }
                 })();
+                crate::diagnostics::record(format!(
+                    "Material trabajador: {}",
+                    if result.is_ok() {
+                        "resultado disponible"
+                    } else {
+                        "error o cancelación"
+                    }
+                ));
                 let _ = tx.send(result);
             })
             .map_err(|error| format!("No se pudo iniciar simulacion: {error}"))?;
@@ -515,6 +527,7 @@ impl MaterialUi {
     /// El renderer conserva los buffers GPU al mover la camara.
     /// Rejilla implicita y textura residentes: se construye SOLO al iniciar sesion.
     pub fn render_sparse_surface(&self, project: &Project) -> Result<Option<Arc<Surface>>, String> {
+        let _span = crate::diagnostics::Span::slow("UI preparar superficie material");
         if !self.visible || self.job.is_some() {
             return Ok(None);
         }
@@ -681,6 +694,7 @@ impl MaterialUi {
             .name("lagucam-heightfield".into())
             .spawn(move || {
                 let result = (|| -> Result<MaterialResult, String> {
+                    let _span = crate::diagnostics::Span::event("Worker preparar y calcular material");
                     if use_sparse {
                         let mut field = SparseMaterial::new(SparseConfig {
                             stock: stock_spec,
@@ -724,6 +738,7 @@ impl MaterialUi {
                         .map(MaterialResult::Dense)
                     }
                 })();
+                crate::diagnostics::record(format!("Material trabajador: {}", if result.is_ok() { "resultado disponible" } else { "error o cancelación" }));
                 let _ = tx.send(result);
             })
             .map_err(|error| format!("No se pudo iniciar simulacion: {error}"))?;
@@ -785,6 +800,7 @@ impl MaterialUi {
                 if self.final_only {
                     // Publicar UNA sola version final: sin frames ni historial temporal.
                     let region_start = std::time::Instant::now();
+                    let _span = crate::diagnostics::Span::event("UI publicar regiones de material");
                     let regions = field.take_dirty_regions();
                     if std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1") {
                         eprintln!(
