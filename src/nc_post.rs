@@ -211,25 +211,6 @@ pub struct PostInput<'a> {
     pub conditions: ConfiguredCuttingConditions,
 }
 
-/// Texto NC por operacion, independiente de la estrategia y del perfil global.
-/// Se conserva como codigo libre: emitirlo no implica poder interpretarlo.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OperationNcBlocks<'a> {
-    pub before: &'a str,
-    pub after: &'a str,
-}
-
-impl OperationNcBlocks<'_> {
-    pub fn validate(&self) -> Result<(), PostError> {
-        validate_user_block(self.before)?;
-        validate_user_block(self.after)
-    }
-
-    fn is_empty(self) -> bool {
-        self.before.is_empty() && self.after.is_empty()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct GeneratedNc {
     pub text: String,
@@ -252,11 +233,9 @@ pub struct GeneratedNc {
 pub struct NcOperationSpan {
     pub operation_index: usize,
     pub lines: std::ops::Range<usize>,
-    /// Nominal planned displacements, excluding custom NC. Exact for empty custom blocks.
+    /// Number of actual displacements under the nominal initial state; not NC blocks.
     pub motion_count: usize,
-    /// Physical lines of the strategy's own movements, excluding entry and custom NC.
-    pub own_lines: std::ops::Range<usize>,
-    /// Number of this operation's own motions, excluding its incoming link and custom NC.
+    /// Number of this operation's own motions, excluding its incoming link.
     pub own_motion_count: usize,
 }
 
@@ -497,16 +476,7 @@ pub fn generate_program(
     profile: &PostProcessorProfile,
     input: PostInput<'_>,
 ) -> Result<GeneratedNc, PostError> {
-    generate_program_with_operation_nc(profile, input, OperationNcBlocks::default())
-}
-
-pub fn generate_program_with_operation_nc(
-    profile: &PostProcessorProfile,
-    input: PostInput<'_>,
-    blocks: OperationNcBlocks<'_>,
-) -> Result<GeneratedNc, PostError> {
     profile.validate()?;
-    blocks.validate()?;
     if !finite_positive(input.conditions.feed_mm_min)
         || !finite_positive(input.conditions.spindle_rpm)
     {
@@ -520,7 +490,7 @@ pub fn generate_program_with_operation_nc(
     }
     validate_moves(input.moves_work_mm)?;
     let plan = plan_single(input.moves_work_mm, input.conditions);
-    emit_plan(profile, &plan, NcGenerationMode::Individual, &[blocks]).map(|(nc, _)| nc)
+    emit_plan(profile, &plan, NcGenerationMode::Individual).map(|(nc, _)| nc)
 }
 
 fn emit_move(
@@ -626,23 +596,7 @@ pub fn generate_batch_program_with_provenance(
     profile: &PostProcessorProfile,
     operations: &[PostBatchOperation<'_>],
 ) -> Result<GeneratedBatchNc, PostError> {
-    generate_batch_program_with_operation_nc(profile, operations, &[])
-}
-
-/// Una pareja de bloques por operacion activa, en el mismo orden que el plan.
-/// Una lista vacia conserva exactamente el contrato y el texto anteriores.
-pub fn generate_batch_program_with_operation_nc(
-    profile: &PostProcessorProfile,
-    operations: &[PostBatchOperation<'_>],
-    blocks: &[OperationNcBlocks<'_>],
-) -> Result<GeneratedBatchNc, PostError> {
     profile.validate()?;
-    if !blocks.is_empty() && blocks.len() != operations.len() {
-        return Err(PostError::InvalidCustomCommands);
-    }
-    for block in blocks {
-        block.validate()?;
-    }
     if operations.is_empty() {
         return Err(PostError::EmptyToolpath);
     }
@@ -690,7 +644,7 @@ pub fn generate_batch_program_with_operation_nc(
         return Err(PostError::TooManyMoves);
     }
     let plan = plan_batch(operations);
-    let (nc, spans) = emit_plan(profile, &plan, NcGenerationMode::Batch, blocks)?;
+    let (nc, spans) = emit_plan(profile, &plan, NcGenerationMode::Batch)?;
     Ok(GeneratedBatchNc { nc, spans })
 }
 
@@ -700,21 +654,12 @@ enum NcGenerationMode {
     Batch,
 }
 
-fn emit_cam_modes(output: &mut NcWriter, profile: &PostProcessorProfile) -> Result<(), PostError> {
-    output.line(profile.units.code())?;
-    output.line("G90")?;
-    output.line("G94")?;
-    output.line("G17")?;
-    Ok(())
-}
-
 /// Unico emisor: recibe movimientos neutrales ya planificados y validados.
 /// La modalidad solo conserva diferencias existentes de cabecera y T/M6.
 fn emit_plan(
     profile: &PostProcessorProfile,
     plan: &BatchPlan<'_>,
     mode: NcGenerationMode,
-    blocks: &[OperationNcBlocks<'_>],
 ) -> Result<(GeneratedNc, Vec<NcOperationSpan>), PostError> {
     let mut output = NcWriter::new(profile);
     let mut spans: Vec<NcOperationSpan> = Vec::new();
@@ -726,17 +671,14 @@ fn emit_plan(
     if mode == NcGenerationMode::Individual {
         output.custom(&profile.start_commands)?;
     }
-    emit_cam_modes(&mut output, profile)?;
+    output.line(profile.units.code())?;
+    output.line("G90")?;
+    output.line("G94")?;
+    output.line("G17")?;
     let mut last_written = None;
     let mut count = 0;
     for (i, planned) in plan.operations.iter().enumerate() {
         let operation = &planned.operation;
-        let custom = blocks.get(i).copied().unwrap_or_default();
-        // El bloque posterior anterior puede haber cambiado unidades y modos.
-        // Restablecerlos antes de una nueva solicitud de herramienta.
-        if i > 0 && blocks.get(i - 1).is_some_and(|b| !b.after.is_empty()) {
-            emit_cam_modes(&mut output, profile)?;
-        }
         if mode == NcGenerationMode::Batch {
             // M6 depende exclusivamente del perfil, no de la identidad geometrica.
             if let Some(number) = operation.tool_number {
@@ -745,13 +687,6 @@ fn emit_plan(
                 }
                 output.line(&format!("T{number} M6"))?;
             }
-        }
-        let custom_start = output.physical_lines + 1;
-        if !custom.before.is_empty() {
-            output.custom(custom.before)?;
-            // No atribuir al texto libre la responsabilidad de los modos CAM.
-            // No se inventan offsets, origen, compensaciones ni efectos de macros.
-            emit_cam_modes(&mut output, profile)?;
         }
         let rpm = format_number(operation.conditions.spindle_rpm, profile.spindle_decimals)?;
         if rpm.parse::<f64>().ok().is_none_or(|value| value <= 0.0) {
@@ -776,7 +711,6 @@ fn emit_plan(
         if i > 0 {
             last_written = Some(entry_words);
         }
-        let own_start = output.physical_lines + 1;
         let mut feed_written = false;
         for movement in operation.moves_work_mm {
             let print_feed = if movement.kind != PlannedMoveKind::RapidTraverse && !feed_written {
@@ -794,18 +728,11 @@ fn emit_plan(
             )?;
             count += 1;
         }
-        let own_end = output.physical_lines + 1;
-        output.custom(custom.after)?;
         if mode == NcGenerationMode::Batch {
             spans.push(NcOperationSpan {
                 operation_index: i,
-                lines: (if custom.before.is_empty() {
-                    first_motion_line
-                } else {
-                    custom_start
-                })..output.physical_lines + 1,
+                lines: first_motion_line..output.physical_lines + 1,
                 motion_count: incoming_moves + operation.moves_work_mm.len(),
-                own_lines: own_start..own_end,
                 own_motion_count: operation.moves_work_mm.len(),
             });
         }
@@ -848,9 +775,8 @@ fn emit_plan(
             last_cam_position_work_mm: last,
             cam_move_count: count,
             requires_nc_interpretation: true,
-            has_custom_blocks: blocks.iter().any(|b| !b.is_empty())
-                || (mode == NcGenerationMode::Individual
-                    && (!profile.start_commands.is_empty() || !profile.end_commands.is_empty())),
+            has_custom_blocks: mode == NcGenerationMode::Individual
+                && (!profile.start_commands.is_empty() || !profile.end_commands.is_empty()),
         },
         spans,
     ))
@@ -977,90 +903,6 @@ mod batch_generation_tests {
             assert!(motion_lines[1].contains(" G0 X"));
         }
         assert!(lines[batch.spans()[1].lines.start].contains("G0 X5.000 Y0.000"));
-    }
-
-    #[test]
-    fn operation_nc_is_emitted_in_order_and_restores_cam_modes() {
-        let a = operation([0.0, 0.0, 12.0], [0.0, 0.0, 1.0]);
-        let b = operation([5.0, 0.0, 12.0], [5.0, 0.0, 2.0]);
-        let mut profile = PostProcessorProfile::grbl_3axis_mm();
-        profile.tool_change = PostToolChange::M6;
-        let paths = [op(&a, Some(1), 100.0, 12.0), op(&b, Some(2), 220.0, 12.0)];
-        let custom = [
-            OperationNcBlocks {
-                before: "(PRE A)\nG91",
-                after: "(POST A)\nG20",
-            },
-            OperationNcBlocks {
-                before: "(PRE B)",
-                after: "(POST B)",
-            },
-        ];
-        let batch = generate_batch_program_with_operation_nc(&profile, &paths, &custom).unwrap();
-        let text = &batch.nc().text;
-        assert!(text.contains("T1 M6\n(PRE A)\nG91\nG21\nG90\nG94\nG17\nS8000\nM3\nG0 Z12.000\n"));
-        assert!(text.contains("(POST A)\nG20\nG21\nG90\nG94\nG17\nM5\nT2 M6\n(PRE B)\n"));
-        assert!(text.ends_with("(POST B)\nM5\nM30\n"));
-        assert!(batch.nc().has_custom_blocks);
-        let lines: Vec<_> = text.lines().collect();
-        for (i, span) in batch.spans().iter().enumerate() {
-            assert_eq!(span.own_lines.len(), 2);
-            let own = &lines[span.own_lines.start - 1..span.own_lines.end - 1];
-            assert!(own.iter().all(|l| l.starts_with("G1 ")));
-            let all = &lines[span.lines.start - 1..span.lines.end - 1];
-            assert_eq!(
-                all.first().copied(),
-                Some(if i == 0 { "(PRE A)" } else { "(PRE B)" })
-            );
-            assert_eq!(
-                all.last().copied(),
-                Some(if i == 0 { "G20" } else { "(POST B)" })
-            );
-        }
-        assert!(generate_batch_program_with_operation_nc(&profile, &paths, &custom[..1]).is_err());
-        let empty = [OperationNcBlocks::default(); 2];
-        let old = generate_batch_program_with_provenance(&profile, &paths).unwrap();
-        let new = generate_batch_program_with_operation_nc(&profile, &paths, &empty).unwrap();
-        assert_eq!(old.nc(), new.nc());
-        assert_eq!(old.spans(), new.spans());
-    }
-
-    #[test]
-    fn individual_operation_nc_keeps_global_start_end_separate() {
-        let a = operation([0.0, 0.0, 12.0], [0.0, 0.0, 1.0]);
-        let mut profile = PostProcessorProfile::grbl_3axis_mm();
-        profile.start_commands = "(GLOBAL START)".into();
-        profile.end_commands = "(GLOBAL END)".into();
-        let input = PostInput {
-            moves_work_mm: &a,
-            conditions: conditions(100.0, 8000.0),
-        };
-        let nc = generate_program_with_operation_nc(
-            &profile,
-            input,
-            OperationNcBlocks {
-                before: "(OP PRE)",
-                after: "(OP POST)",
-            },
-        )
-        .unwrap();
-        assert!(
-            nc.text
-                .starts_with("(GLOBAL START)\nG21\nG90\nG94\nG17\n(OP PRE)\n")
-        );
-        assert!(nc.text.ends_with("(OP POST)\n(GLOBAL END)\nM5\nM30\n"));
-        assert!(nc.has_custom_blocks);
-        assert!(
-            generate_program_with_operation_nc(
-                &profile,
-                input,
-                OperationNcBlocks {
-                    before: "G90\0M30",
-                    after: ""
-                }
-            )
-            .is_err()
-        );
     }
 
     #[test]

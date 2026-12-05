@@ -18,7 +18,7 @@ Este documento especifica **responsabilidades**, no certifica su cumplimiento fu
 ## C3. Postprocesador
 
 - Traduce el plan neutral a **G-code definitivo** del controlador configurado (cabecera, modos, F/S, T/M6, G53 y final cuando procedan).
-- **No calcula trayectorias ni enlaces**. Emitir M6 no significa ejecutar ni verificar un cambio físico de herramienta. El núcleo admite texto libre por operación tras la preparación de herramienta y antes de la entrada, y después de la trayectoria propia. Restablece unidades, G90, G94 y G17 antes de los movimientos CAM; no puede restablecer offsets desconocidos ni garantizar la semántica de macros del controlador. La integración con el editor y la exportación de la aplicación está pendiente.
+- **No calcula trayectorias ni enlaces**. Emitir M6 no significa ejecutar ni verificar un cambio físico de herramienta. No se admiten bloques NC libres por operación. Se conservan los bloques Start/End del perfil global y las restricciones actuales del NC individual/conjunto.
 - Mantiene reglas diferenciadas para NC individual y conjunto, aunque compartan el motor interno de emisión. La macro M6 debe restablecer el sistema de trabajo y modos del perfil; la interpretación nominal supone que devuelve la punta a la misma posición y no reconstruye sus movimientos internos.
 
 ## C4. Configuración de máquina
@@ -35,7 +35,6 @@ Este documento especifica **responsabilidades**, no certifica su cumplimiento fu
 ## C6. Simulador
 
 - Recibe los movimientos interpretados y calcula **material restante orientativo** con un Heightfield de 3 ejes verticales. En NC CAM interno la primera entrada usa una posición inicial teórica redondeada al NC: no se inventa el recorrido desde una posición física desconocida. Las entradas nulas no añaden desplazamientos al material; los enlaces reales de entrada se simulan con la fresa de destino, independientemente de M6.
-- El núcleo atribuye los movimientos de los bloques NC libres y la entrada resultante a la operación por sus líneas físicas interpretadas. Comprueba también el número de movimientos propios de estrategia. Rechaza cambios T/M6 o fin de programa dentro de los bloques si no tienen procedencia CAM; las instrucciones no soportadas impiden publicar material. La posición inicial sigue siendo nominal, incluida la interpretación de un bloque previo inicial.
 - Ofrece **resultado final** y **reproducción progresiva**, usando el mismo motor, sin alterar G-code ni trayectoria.
 - No representa socavados ni colisiones completas de herramienta, mango, portaherramientas, fijaciones o máquina. No es una herramienta de certificación CNC.
 
