@@ -2011,6 +2011,7 @@ impl eframe::App for App {
         egui::Panel::bottom("lagucam_status").show(ui, |ui| self.status_bar(ui));
         let enabled = !self.busy();
         let before_transform = self.project.model_transform;
+        let before_clearance = self.project.clearance_mm;
         let simulation_open = self.nc_playback_ui.simulation_open();
         let open_docked = self.panels.show_docked(
             ui,
@@ -2052,6 +2053,12 @@ impl eframe::App for App {
                     .index()
                     .map(|index| command.with_index(remap_index_after_move(index, from, to)));
             }
+        }
+        if self.project.clearance_mm != before_clearance {
+            self.test_parallel
+                .sync_tools(&mut self.project, &self.tool_library);
+            self.nc_batch_export.invalidate();
+            self.message = "Z de seguridad global modificada: trayectorias CAM invalidadas".into();
         }
         if self.project.model_transform != before_transform {
             self.section_profiles = None;

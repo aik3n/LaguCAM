@@ -88,15 +88,15 @@ enum Phase {
     AtClearance,
     ToContact,
     Cutting,
-    ToClearance,
+    BetweenSegments,
 }
 
 fn vertical(m: &PlannedMove) -> bool {
     m.from[0] == m.to[0] && m.from[1] == m.to[1]
 }
 
-/// Valida el contrato actual de G25.3 (dos aproximaciones, cortes, dos
-/// retiradas; enlaces solo horizontales a Zdespeje). No altera la trayectoria.
+/// Valida el acabado paralelo: entrada/salida global, aproximaciones y
+/// retiradas locales, enlaces XY a Z de aproximacion. No altera la trayectoria.
 /// No inspecciona STL ni material restante; no certifica seguridad de maquina.
 pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
     let mut report = ValidationReport::default();
@@ -186,17 +186,17 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
         }
         match m.kind {
             PlannedMoveKind::RapidTraverse => {
-                if m.from[2] != path.clearance_z || m.to[2] != path.clearance_z {
+                if m.from[2] != path.approach_z || m.to[2] != path.approach_z {
                     report.error(
                         IssueCode::WrongClearance,
                         at,
                         format!(
                             "G0 horizontal exige Z={} en ambos extremos; Z={} -> {}",
-                            path.clearance_z, m.from[2], m.to[2]
+                            path.approach_z, m.from[2], m.to[2]
                         ),
                     );
                 }
-                if phase != Phase::AtClearance || !done_segment || pending_rapid.is_some() {
+                if phase != Phase::BetweenSegments || !done_segment || pending_rapid.is_some() {
                     report.error(
                         IssueCode::WrongOrder,
                         at,
@@ -224,7 +224,7 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
                 }
                 match (phase, m.kind) {
                     (Phase::AtClearance, PlannedMoveKind::Approach) => {
-                        if m.from[2] != path.clearance_z || m.to[2] != path.approach_z {
+                        if i != 0 || m.from[2] != path.clearance_z || m.to[2] != path.approach_z {
                             report.error(
                                 IssueCode::WrongClearance,
                                 at,
@@ -253,7 +253,25 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
                         pending_rapid = None;
                         phase = Phase::ToContact;
                     }
-                    (Phase::ToContact, PlannedMoveKind::Approach) => {
+                    (Phase::ToContact | Phase::BetweenSegments, PlannedMoveKind::Approach) => {
+                        if phase == Phase::BetweenSegments {
+                            if completed_pass.is_some_and(|pass| m.pass_index < pass) {
+                                report.error(
+                                    IssueCode::BackwardPass,
+                                    at,
+                                    "El indice de pasada retrocede",
+                                );
+                            }
+                            if pending_rapid.is_some_and(|pass| pass != m.pass_index) {
+                                report.error(
+                                    IssueCode::WrongPass,
+                                    at,
+                                    "El enlace G0 apunta a otra pasada",
+                                );
+                            }
+                            current_pass = Some(m.pass_index);
+                            pending_rapid = None;
+                        }
                         if m.from[2] != path.approach_z || m.to[2] > path.reference_z {
                             report.error(
                                 IssueCode::WrongClearance,
@@ -271,9 +289,22 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
                                 "Primera retirada: contacto bajo Zref -> Zapróximacion",
                             );
                         }
-                        phase = Phase::ToClearance;
+                        done_segment = true;
+                        completed_pass = current_pass;
+                        current_pass = None;
+                        phase = Phase::BetweenSegments;
                     }
-                    (Phase::ToClearance, PlannedMoveKind::Retract) => {
+                    (Phase::BetweenSegments, PlannedMoveKind::Retract) => {
+                        if i + 1 != path.moves.len() || pending_rapid.is_some() {
+                            report.error(
+                                IssueCode::WrongOrder,
+                                at,
+                                "La retirada global solo corresponde al final de la operacion",
+                            );
+                        }
+                        if completed_pass != Some(m.pass_index) {
+                            report.error(IssueCode::WrongPass, at, "Retirada final de otra pasada");
+                        }
                         if m.from[2] != path.approach_z || m.to[2] != path.clearance_z {
                             report.error(
                                 IssueCode::WrongClearance,
@@ -281,9 +312,6 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
                                 "Segunda retirada: Zapróximacion -> Zdespeje",
                             );
                         }
-                        done_segment = true;
-                        completed_pass = current_pass;
-                        current_pass = None;
                         phase = Phase::AtClearance;
                     }
                     _ => report.error(
@@ -307,7 +335,10 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
             }
         }
     }
-    if phase != Phase::AtClearance || pending_rapid.is_some() {
+    if phase != Phase::AtClearance
+        || pending_rapid.is_some()
+        || last_end.is_none_or(|end| end[2] != path.clearance_z)
+    {
         report.error(
             IssueCode::UnfinishedSequence,
             None,
@@ -364,21 +395,21 @@ mod tests {
     #[test]
     fn catches_discontinuity_with_exact_movement_index() {
         let mut path = plan(RasterPattern::Zigzag);
-        path.moves[5].to[0] += 0.25;
+        path.moves[4].to[0] += 0.25;
         let report = validate_planned_toolpath(&path);
         let issue = report
             .issues
             .iter()
             .find(|x| x.code == IssueCode::Discontinuity)
             .unwrap();
-        assert_eq!((issue.move_index, issue.pass_index), (Some(6), Some(1)));
+        assert_eq!((issue.move_index, issue.pass_index), (Some(5), Some(1)));
         assert!(!report.is_structurally_valid());
     }
     #[test]
-    fn catches_rapid_below_clearance() {
+    fn catches_rapid_below_local_approach() {
         let mut path = plan(RasterPattern::Zigzag);
-        path.moves[5].from[2] -= 1.0;
-        path.moves[5].to[2] -= 1.0;
+        path.moves[4].from[2] -= 1.0;
+        path.moves[4].to[2] -= 1.0;
         assert!(has(
             &validate_planned_toolpath(&path),
             IssueCode::WrongClearance
@@ -465,10 +496,10 @@ mod tests {
     #[test]
     fn catches_wrong_and_backward_pass_indices() {
         let mut path = plan(RasterPattern::Unidirectional);
-        path.moves[4].pass_index = 12;
+        path.moves[3].pass_index = 12;
         assert!(has(&validate_planned_toolpath(&path), IssueCode::WrongPass));
         let mut path = plan(RasterPattern::Unidirectional);
-        for movement in &mut path.moves[..5] {
+        for movement in &mut path.moves[..4] {
             movement.pass_index = 3;
         }
         assert!(has(
@@ -517,14 +548,14 @@ mod tests {
     #[test]
     fn dangling_or_repeated_rapid_is_rejected() {
         let mut path = plan(RasterPattern::Zigzag);
-        path.moves.truncate(6);
+        path.moves.truncate(5);
         assert!(has(
             &validate_planned_toolpath(&path),
             IssueCode::UnfinishedSequence
         ));
         let mut path = plan(RasterPattern::Zigzag);
-        let duplicate = path.moves[5];
-        path.moves.insert(6, duplicate);
+        let duplicate = path.moves[4];
+        path.moves.insert(5, duplicate);
         assert!(has(
             &validate_planned_toolpath(&path),
             IssueCode::WrongOrder

@@ -1,7 +1,7 @@
 //! G25.3: propuesta de recorridos entre tramos de contacto, SIN G-code.
 //!
-//! Los movimientos azules son TRAVESIAS horizontales tipo G0 a una Z de
-//! despeje fija; aproximaciones, retiradas y corte son movimientos controlados
+//! Los movimientos azules son TRAVESIAS horizontales tipo G0 a la Z de
+//! aproximacion local; aproximaciones, retiradas y corte son movimientos controlados
 //! (rojos). Esta geometria NO certifica seguridad: carece de comprobacion de
 //! fijaciones, mango, portaherramientas, material restante y maquina.
 
@@ -39,6 +39,7 @@ pub struct PlannedToolpath {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanningError {
     InvalidHeights,
+    ClearanceTooLow,
     NonFiniteContact,
     ArithmeticRange,
     InsufficientMemory,
@@ -50,6 +51,7 @@ impl fmt::Display for PlanningError {
             Self::InvalidHeights => {
                 f.write_str("Alturas CAM invalidas: despeje > aproximacion > 0")
             }
+            Self::ClearanceTooLow => f.write_str("Despeje global insuficiente para la aproximacion y los contactos de esta operacion"),
             Self::NonFiniteContact => f.write_str("Contacto CAM no finito o vacio"),
             Self::ArithmeticRange => f.write_str("Alturas CAM fuera de rango aritmetico"),
             Self::InsufficientMemory => f.write_str("Memoria insuficiente para movimientos CAM"),
@@ -59,7 +61,9 @@ impl fmt::Display for PlanningError {
 impl std::error::Error for PlanningError {}
 
 impl PlannedToolpath {
-    /// Dos cotas relativas a Zref = max(cima STL, cima bruto, puntas calculadas).
+    /// Despeje fijo sobre max(cima STL, cima bruto), comun al proyecto.
+    /// Aproximacion relativa a max(cima STL, cima bruto, puntas calculadas).
+    /// Si no cabe la aproximacion, rechazar; nunca elevar el despeje localmente.
     /// Las operaciones anteriores y el orden zigzag quedan intactos.
     /// La primera posicion se supone en el inicio del primer segmento a Zsegura:
     /// NO se genera un movimiento desde origen maquina o posicion actual.
@@ -92,12 +96,16 @@ impl PlannedToolpath {
             }
         }
         let approach_z = reference_z + approach_above_top_mm;
-        let clearance_z = reference_z + clearance_above_top_mm;
+        let clearance_z = model_stock_top_z + clearance_above_top_mm;
         if !approach_z.is_finite()
             || !clearance_z.is_finite()
-            || !(reference_z < approach_z && approach_z < clearance_z)
+            || reference_z >= approach_z
+            || model_stock_top_z >= clearance_z
         {
             return Err(PlanningError::ArithmeticRange);
+        }
+        if approach_z >= clearance_z {
+            return Err(PlanningError::ClearanceTooLow);
         }
 
         // Cada segmento tiene N-1 cortes, cuatro movimientos verticales y
@@ -114,32 +122,38 @@ impl PlannedToolpath {
             .try_reserve_exact(upper)
             .map_err(|_| PlanningError::InsufficientMemory)?;
         let mut previous_safe: Option<[f64; 3]> = None;
-        for segment in &path.segments {
+        for (index, segment) in path.segments.iter().enumerate() {
             let first = segment.points[0];
             let last = *segment.points.last().expect("Segmento verificado no vacio");
             let safe_start = [first[0], first[1], clearance_z];
             let approach_start = [first[0], first[1], approach_z];
             let approach_end = [last[0], last[1], approach_z];
             let safe_end = [last[0], last[1], clearance_z];
-            // Nunca hay G0 por debajo de clearance_z, ni un corte sobre un hueco.
-            if let Some(safe) = previous_safe
-                && safe != safe_start
+            // Only the first segment enters from global clearance. Subsequent
+            // segments traverse at local approach height; never cut across gaps.
+            if index == 0 {
+                moves.push(PlannedMove {
+                    kind: PlannedMoveKind::Approach,
+                    from: safe_start,
+                    to: approach_start,
+                    pass_index: segment.pass_index,
+                });
+            } else if let Some(safe) = previous_safe
+                && safe != approach_start
             {
                 moves.push(PlannedMove {
                     kind: PlannedMoveKind::RapidTraverse,
                     from: safe,
-                    to: safe_start,
+                    to: approach_start,
                     pass_index: segment.pass_index,
                 });
             }
-            for (from, to) in [(safe_start, approach_start), (approach_start, first)] {
-                moves.push(PlannedMove {
-                    kind: PlannedMoveKind::Approach,
-                    from,
-                    to,
-                    pass_index: segment.pass_index,
-                });
-            }
+            moves.push(PlannedMove {
+                kind: PlannedMoveKind::Approach,
+                from: approach_start,
+                to: first,
+                pass_index: segment.pass_index,
+            });
             for pair in segment.points.windows(2) {
                 moves.push(PlannedMove {
                     kind: PlannedMoveKind::Cutting,
@@ -148,15 +162,21 @@ impl PlannedToolpath {
                     pass_index: segment.pass_index,
                 });
             }
-            for (from, to) in [(last, approach_end), (approach_end, safe_end)] {
+            moves.push(PlannedMove {
+                kind: PlannedMoveKind::Retract,
+                from: last,
+                to: approach_end,
+                pass_index: segment.pass_index,
+            });
+            if index + 1 == path.segments.len() {
                 moves.push(PlannedMove {
                     kind: PlannedMoveKind::Retract,
-                    from,
-                    to,
+                    from: approach_end,
+                    to: safe_end,
                     pass_index: segment.pass_index,
                 });
             }
-            previous_safe = Some(safe_end);
+            previous_safe = Some(approach_end);
         }
         Ok(Self {
             moves,
@@ -181,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn blue_traverses_only_at_clearance_and_all_movements_are_continuous() {
+    fn local_traverses_and_global_endpoints_are_continuous() {
         let path = toolpath(
             vec![
                 vec![p(0.0, 0.0, 5.0), p(1.0, 0.0, 7.0)],
@@ -200,8 +220,18 @@ mod tests {
             .filter(|m| m.kind == PlannedMoveKind::RapidTraverse)
             .collect();
         assert_eq!(rapid.len(), 1);
-        assert_eq!(rapid[0].from[2].to_bits(), plan.clearance_z.to_bits());
-        assert_eq!(rapid[0].to[2].to_bits(), plan.clearance_z.to_bits());
+        assert_eq!(rapid[0].from[2].to_bits(), plan.approach_z.to_bits());
+        assert_eq!(rapid[0].to[2].to_bits(), plan.approach_z.to_bits());
+        assert_eq!(plan.moves.first().unwrap().from[2], plan.clearance_z);
+        assert_eq!(plan.moves.last().unwrap().to[2], plan.clearance_z);
+        assert_eq!(
+            plan.moves
+                .iter()
+                .filter(|m| m.from[2] == plan.clearance_z || m.to[2] == plan.clearance_z)
+                .count(),
+            2
+        );
+        assert_eq!(plan.moves.len(), 9);
         for pair in plan.moves.windows(2) {
             assert_eq!(pair[0].to, pair[1].from);
         }
@@ -228,7 +258,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(plan.moves.len(), 9);
+        assert_eq!(plan.moves.len(), 7);
     }
 
     #[test]
@@ -254,12 +284,25 @@ mod tests {
     }
 
     #[test]
-    fn stock_top_and_contact_tip_both_influence_reference() {
-        let path = toolpath(vec![vec![p(0.0, 0.0, 12.0)]], RasterPattern::Unidirectional);
-        let lower_stock = PlannedToolpath::from_toolpath(&path, 5.0, 1.0, 5.0).unwrap();
-        assert_eq!(lower_stock.reference_z, 12.0);
-        let higher_stock = PlannedToolpath::from_toolpath(&path, 20.0, 1.0, 5.0).unwrap();
-        assert_eq!(higher_stock.reference_z, 20.0);
+    fn global_clearance_is_independent_of_contact_height() {
+        let high = toolpath(vec![vec![p(0.0, 0.0, 12.0)]], RasterPattern::Unidirectional);
+        let low = toolpath(vec![vec![p(0.0, 0.0, 3.0)]], RasterPattern::Unidirectional);
+        let a = PlannedToolpath::from_toolpath(&high, 5.0, 1.0, 10.0).unwrap();
+        let b = PlannedToolpath::from_toolpath(&low, 5.0, 1.0, 10.0).unwrap();
+        assert_eq!((a.reference_z, a.approach_z), (12.0, 13.0));
+        assert_eq!((b.reference_z, b.approach_z), (5.0, 6.0));
+        assert_eq!(a.clearance_z, 15.0);
+        assert_eq!(a.clearance_z, b.clearance_z);
+        assert_eq!(a.moves.first().unwrap().from[2], a.clearance_z);
+        assert_eq!(b.moves.last().unwrap().to[2], b.clearance_z);
+        assert_eq!(
+            PlannedToolpath::from_toolpath(&high, 5.0, 1.0, 8.0).unwrap_err(),
+            PlanningError::ClearanceTooLow
+        );
+        assert_eq!(
+            PlannedToolpath::from_toolpath(&high, 5.0, 1.0, 5.0).unwrap_err(),
+            PlanningError::ClearanceTooLow
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ use std::{
 };
 
 // Cambiar al modificar la semantica del muestreo o la planificacion de enlaces.
-const CALCULATION_VERSION: u32 = 3;
+const CALCULATION_VERSION: u32 = 4;
 
 /// Parametros que determinan el contacto y los movimientos en coordenadas modelo.
 /// No incluye F/S (tecnologia), nombre ni el diametro legado: la herramienta
@@ -33,7 +33,6 @@ struct CalculationInputs {
     allowance_mm: f64,
     offset_z_mm: f64,
     pass_pattern: RasterPattern,
-    clearance_mm: f64,
     approach_mm: f64,
     area_xy: Option<TestAreaXY>,
 }
@@ -47,7 +46,6 @@ impl From<ParallelTestParameters> for CalculationInputs {
             allowance_mm: p.allowance_mm,
             offset_z_mm: p.offset_z_mm,
             pass_pattern: p.pass_pattern,
-            clearance_mm: p.clearance_mm,
             approach_mm: p.approach_mm,
             area_xy: p.area_xy,
         }
@@ -70,6 +68,7 @@ pub struct CamProvenance {
     stock_size: [f64; 3],
     tool: ToolSignature,
     calculation: CalculationInputs,
+    clearance_mm: f64,
     geometry_step_mm: Option<f64>,
     version: u32,
 }
@@ -99,7 +98,7 @@ impl CamProvenance {
         let OperationKind::ParallelTest(params) = &operation.kind else {
             return Err("La operacion no es acabado paralelo TEST".into());
         };
-        (*params).validate()?;
+        params.validate_with_clearance(project.clearance_mm)?;
         if operation.tool_id.as_deref() != Some(tool.tool_id.as_str()) {
             return Err("La herramienta CAM no coincide con la operacion".into());
         }
@@ -131,6 +130,7 @@ impl CamProvenance {
             stock_size: stock.size,
             tool,
             calculation: (*params).into(),
+            clearance_mm: project.clearance_mm,
             geometry_step_mm,
             version: CALCULATION_VERSION,
         })
@@ -167,6 +167,7 @@ impl CamProvenance {
             || project.model_transform != self.model_transform
             || stock.min != self.stock_min
             || stock.size != self.stock_size
+            || self.clearance_mm != project.clearance_mm
             || self.calculation != (*params).into()
             || !signature_current(library, op.tool_id.as_deref(), &self.tool)
         {
@@ -317,6 +318,16 @@ mod tests {
         assert!(grid.is_current(&project, 0, &library, Some(0.025)));
         assert!(!grid.is_current(&project, 0, &library, Some(0.05)));
         assert!(!grid.is_current(&project, 0, &library, None));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn global_clearance_change_expires_results_but_keeps_target_geometry() {
+        let (mut project, library, path, stamp) = sample_fixture();
+        assert!(stamp.is_current(&project, 0, &library, None));
+        project.clearance_mm += 1.0;
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        assert!(stamp.target_geometry_current(&project, None));
         fs::remove_file(path).unwrap();
     }
 

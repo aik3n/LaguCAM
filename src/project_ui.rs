@@ -710,6 +710,29 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
         }
 
         Selection::Operations => {
+            ui.heading("Movimientos del proyecto");
+            let mut clearance = project.clearance_mm;
+            ui.horizontal(|ui| {
+                ui.label("Z de seguridad sobre bruto/STL (+):");
+                if units.drag_mm(ui, &mut clearance, 0.5, Some((0.01, 1_000_000.0))).changed() {
+                    let validation = crate::project::validate_clearance_mm(clearance).and_then(|()| {
+                        for op in &project.operations.items {
+                            if let OperationKind::ParallelTest(params) = &op.kind {
+                                if params.approach_mm >= clearance {
+                                    return Err(format!("La aproximacion de '{}' debe ser inferior a la Z de seguridad", op.name));
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+                    match validation {
+                        Ok(()) => { project.clearance_mm = clearance; error.clear(); }
+                        Err(message) => *error = message,
+                    }
+                }
+                ui.label(units.symbol());
+            });
+            ui.separator();
             ui.label(format!("Operaciones: {}", project.operations.items.len()));
             ui.label(format!(
                 "Activas: {}",

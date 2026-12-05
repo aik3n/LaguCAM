@@ -5,14 +5,14 @@ Este documento especifica **responsabilidades**, no certifica su cumplimiento fu
 ## C1. Estrategia CAM
 
 - Produce trayectoria **neutral** con corte, aproximación, retirada y enlaces internos entre pasadas.
-- Empieza en su **primer XY**, a la **Z de seguridad de esa operación**; no obliga a desplazarse primero al origen o a un aparcamiento.
+- Empieza y termina a la **Z de seguridad global del proyecto**, en coordenadas modelo. La entrada es su primer XY; no obliga a desplazarse primero al origen o a un aparcamiento. El despeje se mide sobre el máximo Z superior del STL y bruto. La aproximación sigue siendo propia de cada operación. El acabado paralelo enlaza sus tramos internos a la altura de aproximación y solo retira a la Z global al terminar. Si los contactos o la aproximación exceden el despeje, no se eleva automáticamente: se rechaza la planificación.
 - No emite G-code, G53, M6, homing ni transiciones entre operaciones. No conoce la posición física inicial de la CNC.
 
 ## C2. Planificador de operaciones
 
 - Recibe operaciones **activas y ordenadas**, trayectorias válidas, fresas y condiciones de mecanizado.
 - Produce enlaces neutrales entre operaciones y solicitudes de herramienta **T**, incluso repetidas, cuando correspondan. Una operación individual es un caso del mismo motor interno de planificación.
-- Para enlazar operaciones, usa desplazamientos **G0 en Z de seguridad**, primero XY a altura suficiente y después el ajuste de Z de entrada, respetando los límites geométricos realmente conocidos; no asume que el espacio está libre si no ha sido verificado.
+- Para enlazar operaciones usa desplazamientos **G0** y la Z de seguridad global. Se conserva el planificador como capa común; la siguiente entrega hará explícita la entrada Z antes de XY de cada operación, incluso si es redundante. Los extremos de operaciones del proyecto coinciden en la cota común; el desplazamiento horizontal sigue siendo un movimiento real del NC. No asume espacio libre si no ha sido verificado.
 - No transforma los cortes ni inventa condiciones de despeje. La salida individual y la conjunta mantienen sus contratos específicos.
 
 ## C3. Postprocesador

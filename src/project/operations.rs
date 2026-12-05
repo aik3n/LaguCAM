@@ -49,13 +49,7 @@ pub struct ParallelTestParameters {
     /// Orden de corte de las pasadas: el patrón predeterminado es unidireccional.
     #[serde(default, skip_serializing_if = "RasterPattern::is_unidirectional")]
     pub pass_pattern: RasterPattern,
-    /// Distancia positiva sobre la referencia Z superior del STL y bruto.
-    #[serde(
-        default = "default_clearance_mm",
-        skip_serializing_if = "clearance_is_default"
-    )]
-    pub clearance_mm: f64,
-    /// Distancia positiva sobre la misma referencia para la aproximacion.
+    /// Distancia positiva de aproximacion sobre la referencia local de contactos.
     #[serde(
         default = "default_approach_mm",
         skip_serializing_if = "approach_is_default"
@@ -69,14 +63,8 @@ fn allowance_is_zero(value: &f64) -> bool {
     *value == 0.0
 }
 
-fn default_clearance_mm() -> f64 {
-    10.0
-}
 fn default_approach_mm() -> f64 {
     2.0
-}
-fn clearance_is_default(value: &f64) -> bool {
-    *value == default_clearance_mm()
 }
 fn approach_is_default(value: &f64) -> bool {
     *value == default_approach_mm()
@@ -94,7 +82,6 @@ impl Default for ParallelTestParameters {
             cutting_feed_mm_min: Some(1000.0),
             spindle_rpm: Some(5000.0),
             pass_pattern: RasterPattern::Unidirectional,
-            clearance_mm: default_clearance_mm(),
             approach_mm: default_approach_mm(),
             area_xy: None,
         }
@@ -125,12 +112,10 @@ impl ParallelTestParameters {
             return Err("Offset Z invalido".into());
         }
         if !self.approach_mm.is_finite()
-            || !self.clearance_mm.is_finite()
             || self.approach_mm <= 0.0
-            || self.clearance_mm <= self.approach_mm
-            || self.clearance_mm > 1_000_000.0
+            || self.approach_mm >= 1_000_000.0
         {
-            return Err("Alturas de movimiento invalidas: despeje > aproximacion > 0".into());
+            return Err("Altura de aproximacion invalida".into());
         }
         if let Some(area) = self.area_xy {
             area.validate()?;
@@ -138,6 +123,15 @@ impl ParallelTestParameters {
         self.cutting_conditions()
             .validate_optional()
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn validate_with_clearance(self, clearance_mm: f64) -> Result<(), String> {
+        self.validate()?;
+        super::validate_clearance_mm(clearance_mm)?;
+        if self.approach_mm >= clearance_mm {
+            return Err("La aproximacion debe ser inferior al despeje global".into());
+        }
         Ok(())
     }
 
@@ -554,7 +548,7 @@ mod motion_height_tests {
     #[test]
     fn legacy_json_uses_defaults_without_changing_old_json_shape() {
         let defaults = ParallelTestParameters::default();
-        assert_eq!((defaults.clearance_mm, defaults.approach_mm), (10.0, 2.0));
+        assert_eq!(defaults.approach_mm, 2.0);
         let json = serde_json::to_value(defaults).unwrap();
         assert!(json.get("clearance_mm").is_none());
         assert!(json.get("approach_mm").is_none());
@@ -563,14 +557,14 @@ mod motion_height_tests {
     }
 
     #[test]
-    fn serializes_independent_heights_and_rejects_invalid_levels() {
+    fn serializes_only_approach_and_validates_against_global_clearance() {
         let params = ParallelTestParameters {
-            clearance_mm: 17.0,
             approach_mm: 3.5,
             ..Default::default()
         };
         let json = serde_json::to_value(params).unwrap();
-        assert_eq!(json["clearance_mm"].as_f64(), Some(17.0));
+        assert!(json.get("clearance_mm").is_none());
+        assert!(params.validate_with_clearance(17.0).is_ok());
         assert_eq!(json["approach_mm"].as_f64(), Some(3.5));
         let restored: ParallelTestParameters = serde_json::from_value(json).unwrap();
         assert_eq!(restored, params);
@@ -585,10 +579,9 @@ mod motion_height_tests {
         ] {
             let candidate = ParallelTestParameters {
                 approach_mm: approach,
-                clearance_mm: clearance,
                 ..Default::default()
             };
-            assert!(candidate.validate().is_err());
+            assert!(candidate.validate_with_clearance(clearance).is_err());
         }
     }
 }

@@ -39,6 +39,7 @@ use std::{
 /// visibility are intentionally excluded: interpreted geometry is authoritative.
 fn material_cache_context(project: &Project) -> MaterialCacheContext {
     let mut setup = Sha256::new();
+    setup.update(project.clearance_mm.to_bits().to_le_bytes());
     setup.update(
         format!(
             "{:?}{:?}{:?}{:?}{:?}{:?}{:?}",

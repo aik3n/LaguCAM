@@ -56,6 +56,7 @@ type Parameters = ParallelTestParameters;
 #[derive(Clone, Debug)]
 struct SamplingPlan {
     params: Parameters,
+    clearance_mm: f64,
     geometry_step_mm: Option<f64>,
     memory_budget: usize,
     model_bounds: Bounds,
@@ -79,7 +80,12 @@ fn count_positions(span: f64, step: f64) -> Result<usize, String> {
 }
 
 impl SamplingPlan {
+    #[cfg(test)]
     fn new(bounds: Bounds, params: Parameters) -> Result<Self, String> {
+        Self::for_project(bounds, params, crate::project::DEFAULT_CLEARANCE_MM)
+    }
+
+    fn for_project(bounds: Bounds, params: Parameters, clearance_mm: f64) -> Result<Self, String> {
         if !bounds
             .min
             .iter()
@@ -91,7 +97,7 @@ impl SamplingPlan {
         {
             return Err("Geometria o diametro invalidos".into());
         }
-        params.validate()?;
+        params.validate_with_clearance(clearance_mm)?;
         let model_bounds = bounds;
         let mut bounds = bounds;
         if let Some(area) = params.area_xy {
@@ -128,6 +134,7 @@ impl SamplingPlan {
         }
         Ok(Self {
             params,
+            clearance_mm,
             geometry_step_mm: None,
             memory_budget: isize::MAX as usize,
             model_bounds,
@@ -1003,7 +1010,7 @@ fn finish_contact_path(
         &toolpath,
         plan.reference_z,
         plan.params.approach_mm,
-        plan.params.clearance_mm,
+        plan.clearance_mm,
     )
     .map_err(|e| format!("Error planificando movimientos propuestos: {e}"))?;
     // La validacion es inmutable y trabaja con la secuencia final de movimientos.
@@ -1594,7 +1601,7 @@ impl TestParallelPanel {
         }
         let mut effective = params;
         effective.diameter = tool.diameter_model();
-        let plan = SamplingPlan::new(model.bounds, effective)?
+        let plan = SamplingPlan::for_project(model.bounds, effective, project.clearance_mm)?
             .with_geometry(self.geometry_step_mm)?
             .with_stock(project.stock.as_ref())?
             .with_memory_budget(self.memory.budget_bytes()?, model.triangles)?;
@@ -2254,20 +2261,13 @@ impl TestParallelPanel {
                                 if let OperationKind::ParallelTest(ref mut p) = draft.kind {
                                     ui.add_enabled_ui(!running, |ui| {
                                         operation_editor_grid(ui, "editor_motion_heights", |ui| {
-                                            operation_editor_label(ui, "Despeje sobre bruto (+):");
-                                            units.drag_mm_sized(ui, &mut p.clearance_mm, 0.5, Some((0.1, 1_000_000.0)), 112.0);
-                                            ui.label(units.symbol());
-                                            ui.end_row();
                                             operation_editor_label(ui, "Aproximacion sobre bruto (+):");
                                             units.drag_mm_sized(ui, &mut p.approach_mm, 0.1, Some((0.01, 1_000_000.0)), 112.0);
                                             ui.label(units.symbol());
                                             ui.end_row();
                                         });
-                                        if !p.approach_mm.is_finite() || !p.clearance_mm.is_finite()
-                                            || p.approach_mm <= 0.0 || p.clearance_mm <= p.approach_mm
-                                            || p.clearance_mm > 1_000_000.0 {
-                                            ui.colored_label(egui::Color32::YELLOW,
-                                                "Requiere despeje > aproximacion > 0");
+                                        if let Err(error) = p.validate_with_clearance(project.clearance_mm) {
+                                            ui.colored_label(egui::Color32::YELLOW, error);
                                         }
                                     });
                                 } else {
@@ -2275,7 +2275,13 @@ impl TestParallelPanel {
                                 }
                             }
                         }
-                ui.separator();let validation = draft.validate();
+                ui.separator();
+                let validation = draft.validate().and_then(|()| {
+                    if let OperationKind::ParallelTest(p) = &draft.kind {
+                        p.validate_with_clearance(project.clearance_mm)?;
+                    }
+                    Ok(())
+                });
                 if let Err(error) = &validation {
                     ui.colored_label(egui::Color32::YELLOW, error.as_str());
                 }
@@ -2286,7 +2292,7 @@ impl TestParallelPanel {
                             let mut effective = *p;
                             // El diametro serializado es legado: no es fuente CAM.
                             effective.diameter = resolved.diameter_model();
-                            SamplingPlan::new(bounds, effective)
+                            SamplingPlan::for_project(bounds, effective, project.clearance_mm)
                                 .and_then(|plan| plan.with_geometry(self.geometry_step_mm))
                                 .and_then(|plan| plan.with_stock(project.stock.as_ref()))
                                 .and_then(|plan| plan.with_memory_budget(self.memory.budget_bytes()?, project.model.as_ref().ok_or("Falta STL")?.triangles))
@@ -2839,7 +2845,6 @@ mod tests {
                 allowance_mm: 0.0,
                 offset_z_mm: 0.0,
                 pass_pattern: RasterPattern::Unidirectional,
-                clearance_mm: 10.0,
                 approach_mm: 2.0,
                 cutting_feed_mm_min: None,
                 spindle_rpm: None,
@@ -2865,7 +2870,6 @@ mod tests {
                 allowance_mm: 0.0,
                 offset_z_mm: 0.0,
                 pass_pattern: RasterPattern::Unidirectional,
-                clearance_mm: 10.0,
                 approach_mm: 2.0,
                 cutting_feed_mm_min: None,
                 spindle_rpm: None,

@@ -2,7 +2,7 @@
 //! Las coordenadas originales se guardan como f64 en JSON; el STL sigue externo.
 use crate::{
     project::{
-        Project,
+        DEFAULT_CLEARANCE_MM, Project,
         display::{StockColor, StockDisplay, StockMode},
         model_transform::ModelTransform,
         operations::{
@@ -12,6 +12,7 @@ use crate::{
         origin::{OriginPoint, OriginReference, WorkOrigin},
         selection::Selection,
         stock::Stock,
+        validate_clearance_mm,
     },
     stl::{Bounds, StlInfo},
     tools::model::{ToolId, validate_tool_id},
@@ -24,7 +25,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 const MAX_PROJECT_FILE: u64 = 16 * 1024 * 1024;
 const SAMPLE_LENGTH: usize = 65_536;
 
@@ -56,6 +57,7 @@ pub struct StlReference {
 #[serde(deny_unknown_fields)]
 pub struct ProjectState {
     pub stock: Option<SavedStock>,
+    pub clearance_mm: f64,
     #[serde(default, skip_serializing_if = "ModelTransform::is_identity")]
     pub model_transform: ModelTransform,
     pub stock_display: SavedDisplay,
@@ -155,6 +157,7 @@ impl ProjectState {
         let origin = &project.origin;
         Self {
             stock,
+            clearance_mm: project.clearance_mm,
             model_transform: project.model_transform,
             stock_display: SavedDisplay {
                 mode: match display.mode {
@@ -224,6 +227,7 @@ impl ProjectState {
 
     pub fn validate(&self, model_bounds: Option<Bounds>) -> Result<(), String> {
         self.model_transform.validate()?;
+        validate_clearance_mm(self.clearance_mm)?;
         // P1-M2: el mismo contrato transforma geometria en visor y CAM.
         if self.stock_display.opacity_percent > 100 {
             return Err("Opacidad del bruto fuera del rango 0..100".into());
@@ -282,7 +286,7 @@ impl ProjectState {
                 "parallel_test" => {
                     op.parallel_test
                         .ok_or("Faltan parámetros de acabado paralelo")?
-                        .validate()?;
+                        .validate_with_clearance(self.clearance_mm)?;
                     if op.toolpath_id.is_some() {
                         return Err("La operación TEST no guarda trayectorias persistentes".into());
                     }
@@ -321,6 +325,7 @@ impl ProjectState {
             project.loaded(name, info);
         }
         project.model_transform = self.model_transform;
+        project.clearance_mm = self.clearance_mm;
         if let Some(model) = &mut project.model {
             model.bounds = self.model_transform.transformed_bounds(&model.raw_bounds)?;
         }
@@ -573,6 +578,52 @@ fn make_relative(source: &Path, project_file: &Path) -> PathBuf {
     }
 }
 
+/// Convert the previous on-disk schema in memory. Keep the highest explicitly
+/// configured (or old default) operation clearance; never lower a configured margin.
+/// The file stays untouched until the operator explicitly saves the project.
+fn migrate_v2_clearance(value: &mut serde_json::Value) -> Result<(), String> {
+    let state = value
+        .get_mut("state")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("Proyecto v2 sin estado valido")?;
+    if state.contains_key("clearance_mm") {
+        return Err("Proyecto v2 con despeje global inesperado".into());
+    }
+    let operations = state
+        .get_mut("operations")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("Proyecto v2 sin operaciones validas")?;
+    let mut global: Option<f64> = None;
+    for op in operations {
+        let Some(params) = op.get_mut("parallel_test") else {
+            continue;
+        };
+        if params.is_null() {
+            continue;
+        }
+        let params = params.as_object_mut().ok_or("Parametros v2 invalidos")?;
+        let old = match params.remove("clearance_mm") {
+            Some(v) => v.as_f64().ok_or("Despeje v2 invalido")?,
+            None => DEFAULT_CLEARANCE_MM,
+        };
+        validate_clearance_mm(old)?;
+        let approach = match params.get("approach_mm") {
+            Some(v) => v.as_f64().ok_or("Aproximacion v2 invalida")?,
+            None => ParallelTestParameters::default().approach_mm,
+        };
+        if !approach.is_finite() || approach <= 0.0 || approach >= old {
+            return Err("Alturas de movimiento v2 invalidas".into());
+        }
+        global = Some(global.map_or(old, |previous| previous.max(old)));
+    }
+    state.insert(
+        "clearance_mm".into(),
+        serde_json::json!(global.unwrap_or(DEFAULT_CLEARANCE_MM)),
+    );
+    value["version"] = serde_json::json!(FORMAT_VERSION);
+    Ok(())
+}
+
 pub fn read_project(path: &Path) -> Result<ProjectDocument, String> {
     let size = fs::metadata(path)
         .map_err(|e| format!("No se encuentra el proyecto: {e}"))?
@@ -581,13 +632,15 @@ pub fn read_project(path: &Path) -> Result<ProjectDocument, String> {
         return Err("Proyecto demasiado grande (máximo 16 MiB)".into());
     }
     let bytes = fs::read(path).map_err(|e| format!("No se puede leer el proyecto: {e}"))?;
-    let value: serde_json::Value =
+    let mut value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("JSON .lagucam inválido: {e}"))?;
     let version = value
         .get("version")
         .and_then(serde_json::Value::as_u64)
         .ok_or("Proyecto sin versión válida")?;
-    if version != u64::from(FORMAT_VERSION) {
+    if version == 2 {
+        migrate_v2_clearance(&mut value)?;
+    } else if version != u64::from(FORMAT_VERSION) {
         return Err(format!(
             "Versión .lagucam incompatible: {version} (soportada: {FORMAT_VERSION})"
         ));
@@ -926,11 +979,47 @@ mod tests {
     }
 
     #[test]
+    fn global_clearance_roundtrip_and_v2_migration() {
+        let dir = workspace();
+        let file = dir.join("p.lagucam");
+        let mut project = Project::default();
+        project.operations.add_parallel_test().unwrap();
+        project.operations.add_parallel_test().unwrap();
+        project.clearance_mm = 21.0;
+        let document = ProjectDocument::from_project(&project, None, &file).unwrap();
+        write_project(&file, &document).unwrap();
+        let loaded = read_project(&file).unwrap();
+        assert_eq!(
+            loaded
+                .state
+                .restore(String::new(), None)
+                .unwrap()
+                .clearance_mm,
+            21.0
+        );
+        let mut v2 = serde_json::to_value(document).unwrap();
+        v2["version"] = serde_json::json!(2);
+        v2["state"].as_object_mut().unwrap().remove("clearance_mm");
+        v2["state"]["operations"][0]["parallel_test"]["clearance_mm"] = serde_json::json!(14.0);
+        v2["state"]["operations"][1]["parallel_test"]["clearance_mm"] = serde_json::json!(19.0);
+        let bytes = serde_json::to_vec(&v2).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let migrated = read_project(&file).unwrap();
+        assert_eq!(migrated.version, FORMAT_VERSION);
+        assert_eq!(migrated.state.clearance_mm, 19.0);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        v2["state"]["operations"][0]["parallel_test"]["clearance_mm"] = serde_json::json!(1.0);
+        fs::write(&file, serde_json::to_vec(&v2).unwrap()).unwrap();
+        assert!(read_project(&file).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn old_numeric_project_schema_is_explicitly_rejected() {
         let dir = workspace();
         let file = dir.join("v1.lagucam");
         let mut document = ProjectDocument::from_project(&Project::default(), None, &file).unwrap();
-        document.version = FORMAT_VERSION - 1;
+        document.version = 1;
         fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
         assert!(read_project(&file).unwrap_err().contains("Versión"));
         fs::remove_dir_all(dir).unwrap();

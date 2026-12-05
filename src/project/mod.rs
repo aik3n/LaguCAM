@@ -14,6 +14,15 @@ use crate::stl::StlInfo;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_MODEL_SESSION: AtomicU64 = AtomicU64::new(1);
+
+pub const DEFAULT_CLEARANCE_MM: f64 = 10.0;
+
+pub fn validate_clearance_mm(value: f64) -> Result<(), String> {
+    if !value.is_finite() || value <= 0.0 || value > 1_000_000.0 {
+        return Err("Despeje global invalido: requiere un valor positivo y finito".into());
+    }
+    Ok(())
+}
 use display::StockDisplay;
 use model::ModelReference;
 use model_transform::ModelTransform;
@@ -31,6 +40,8 @@ pub struct Project {
     pub stock_display: StockDisplay,
     pub model_color: [u8; 3],
     pub origin: WorkOrigin,
+    /// Despeje comun sobre max(Z superior del STL, Z superior del bruto).
+    pub clearance_mm: f64,
     pub operations: Operations,
     pub selection: Selection,
 }
@@ -45,6 +56,7 @@ impl Default for Project {
             stock_display: StockDisplay::default(),
             model_color: [160, 180, 150],
             origin: WorkOrigin::default(),
+            clearance_mm: DEFAULT_CLEARANCE_MM,
             operations: Operations::default(),
             selection: Selection::default(),
         }
@@ -84,6 +96,7 @@ impl Project {
         self.model = Some(model);
         self.model_transform = ModelTransform::default();
         self.origin = WorkOrigin::default();
+        self.clearance_mm = DEFAULT_CLEARANCE_MM;
         self.selection = Selection::Model;
         self.operations.items.clear();
     }
