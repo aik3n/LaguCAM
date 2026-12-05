@@ -5,7 +5,7 @@
 //! No representa socavados, cavidades cerradas ni mecanizado de 5 ejes.
 //! Esta fase NO sustituye material_sim en la UI.
 use crate::cam_geometry::generic_contact::line_max;
-use crate::material_sim::{CutSegment, CutterShape, CutterSpec, MAX_SIM_MOVES, StockBox};
+use crate::material_sim::{CutSegment, CutterShape, CutterSpec, MaterialProgram, MAX_SIM_MOVES, StockBox};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc,
@@ -1346,6 +1346,62 @@ impl SparseMaterial {
         if bytes > self.budget_bytes() {
             return Err("La transaccion supera el presupuesto de alturas".into());
         }
+        Ok(())
+    }
+
+    /// Final-only NC calculation with resolved tool intervals. All intervals
+    /// run on a private candidate; the original field is never partially
+    /// published. This result cannot be rewound by the mono-tool playback API.
+    /// Progress counts completed intervals' moves (not fractional intervals).
+    pub fn calculate_final_program(
+        &mut self,
+        program: &MaterialProgram,
+        cancel: &AtomicBool,
+        progress: &AtomicUsize,
+    ) -> Result<(), String> {
+        if self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty()
+            || !self.snapshots.is_empty() {
+            return Err("El calculo final multiherramienta requiere un bruto nuevo".into());
+        }
+        progress.store(0, Ordering::Relaxed);
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Calculo final cancelado".into());
+        }
+        let segments = program.segments();
+        if segments.len() > MAX_SIM_MOVES {
+            return Err("El programa NC excede el limite de movimientos".into());
+        }
+        // Defensive validation before any sweep, even though MaterialProgram
+        // is constructed by the validated NC adapter.
+        let mut end = 0;
+        for interval in program.intervals() {
+            if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
+            if interval.range.start != end || interval.range.end <= end
+                || interval.range.end > segments.len() {
+                return Err("Intervalos de herramienta NC invalidos".into());
+            }
+            interval.cutter.validate()?;
+            end = interval.range.end;
+        }
+        if end != segments.len() {
+            return Err("Intervalos de herramienta NC incompletos".into());
+        }
+        let mut candidate = Self::new(self.config)?;
+        let local_progress = AtomicUsize::new(0);
+        for interval in program.intervals() {
+            if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
+            // Reuse the production incremental operation; its budget includes
+            // both previous accumulated tiles and the current operation.
+            candidate.apply_operation_with_cutter(interval.cutter,
+                &segments[interval.range.clone()], cancel, &local_progress)?;
+            progress.store(interval.range.end, Ordering::Relaxed);
+        }
+        if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
+        candidate.trim_snapshots()?;
+        candidate.operation_mode = true;
+        candidate.cursor = segments.len() as f64;
+        candidate.replayed_moves = segments.len();
+        *self = candidate;
         Ok(())
     }
 
@@ -2911,6 +2967,107 @@ mod tests {
             },
         ]
     }
+    fn multi_nc_program(text: &str, position: [f64;3],
+        bindings: &[crate::material_sim::NcCutterBinding],
+        initial: Option<CutterSpec>) -> MaterialProgram {
+        use crate::nc_contract::{NcInitialState, NcUnits, NcDistanceMode, NcSpindleMode};
+        let trace = crate::nc_interpreter::interpret_program(text, NcInitialState {
+            position_work_mm: position, units: NcUnits::Millimeters,
+            distance_mode: NcDistanceMode::Absolute, feed_mm_min: None,
+            spindle_rpm: None, spindle_mode: NcSpindleMode::Stopped, tool_number: None,
+        }).unwrap();
+        crate::material_sim::material_program_from_trace(&trace, initial, bindings, Ok).unwrap()
+    }
+
+    #[test]
+    fn final_program_multitool_matches_chronological_reference() {
+        use crate::material_sim::NcCutterBinding;
+        let cfg = config(CutterShape::Flat, 0.125);
+        let ball = CutterSpec { shape:CutterShape::Ball, diameter_mm:1.0, cutting_length_mm:5.0 };
+        let bindings = [NcCutterBinding { number:1, cutter:cfg.cutter },
+            NcCutterBinding { number:2, cutter:ball }];
+        let p = multi_nc_program("G21\nG90\nG94\nT1 M6\nG1 X18 F600\nT2\nG0 X17\nM6\nG1 X2 Z2 F600\nT1 M6\nG1 X18 Y8 Z3\nM30\n",
+            [2.0,5.0,4.0], &bindings, None);
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut actual = SparseMaterial::new(cfg).unwrap();
+        actual.calculate_final_program(&p,&cancel,&progress).unwrap();
+        let mut reference = SparseMaterial::new(cfg).unwrap();
+        assert_eq!(p.segments().len(),4);
+        for (m,cutter) in p.segments().iter().zip([cfg.cutter,cfg.cutter,ball,cfg.cutter]) {
+            reference.config.cutter = cutter;
+            reference.apply_profiled(m,0.0,1.0,None,false,false).unwrap();
+        }
+        assert_eq!(actual.height_fingerprint(),reference.height_fingerprint());
+        for y in 0..actual.cells[1] { for x in 0..actual.cells[0] {
+            assert_eq!(actual.height_at(x,y),reference.height_at(x,y));
+        }}
+        assert_eq!(progress.load(Ordering::Relaxed),4);
+        assert_eq!(actual.stats().cursor,4.0);
+        assert_eq!(actual.stats().replayed_moves,4);
+        assert!(actual.snapshots.is_empty());
+        assert!(actual.seek(p.segments(),0.0).is_err());
+        assert!(!actual.take_dirty_regions().is_empty());
+    }
+
+    #[test]
+    fn final_program_single_tool_matches_existing_final_solver() {
+        use std::fmt::Write;
+        let cfg = config(CutterShape::Ball,0.125);
+        let mut nc = String::from("G21\nG90\nG94\nF600\n");
+        for i in 1..=80 { writeln!(&mut nc,"G1 X{:.3}",2.0+i as f64*0.125).unwrap(); }
+        nc.push_str("M30\n");
+        let p = multi_nc_program(&nc,[2.0,5.0,3.0],&[],Some(cfg.cutter));
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut actual = SparseMaterial::new(cfg).unwrap();
+        let mut reference = SparseMaterial::new(cfg).unwrap();
+        actual.calculate_final_program(&p,&cancel,&progress).unwrap();
+        reference.calculate_final(p.segments(),&cancel,&progress).unwrap();
+        assert_eq!(actual.height_fingerprint(),reference.height_fingerprint());
+        assert_eq!(progress.load(Ordering::Relaxed),80);
+    }
+
+    #[test]
+    fn final_program_cancellation_and_nonfresh_state_are_rejected() {
+        let cfg = config(CutterShape::Flat,0.125);
+        let p = multi_nc_program("G21\nG90\nG1 X18 F600\nM30\n",[2.0,5.0,4.0],&[],Some(cfg.cutter));
+        let cancel = AtomicBool::new(true);
+        let progress = AtomicUsize::new(0);
+        let mut field = SparseMaterial::new(cfg).unwrap();
+        assert!(field.calculate_final_program(&p,&cancel,&progress).is_err());
+        assert!(field.tiles.is_empty() && field.dirty_tiles.is_empty());
+        assert_eq!(field.cursor,0.0);
+        cancel.store(false,Ordering::Relaxed);
+        field.apply_operation(&movements()[..2],&cancel,&progress).unwrap();
+        let before = field.height_fingerprint();
+        let dirty = field.dirty_tiles.clone();
+        assert!(field.calculate_final_program(&p,&cancel,&progress).is_err());
+        assert_eq!(field.height_fingerprint(),before);
+        assert_eq!(field.dirty_tiles,dirty);
+    }
+
+    #[test]
+    fn final_program_late_budget_failure_never_publishes_first_interval() {
+        use crate::material_sim::NcCutterBinding;
+        let mut cfg = config(CutterShape::Flat,0.1);
+        cfg.stock.size_mm = [200.0,200.0,8.0];
+        cfg.height_budget_mib = 1;
+        let ball = CutterSpec { shape:CutterShape::Ball, diameter_mm:1.0, cutting_length_mm:5.0 };
+        let bindings = [NcCutterBinding {number:1,cutter:cfg.cutter},NcCutterBinding {number:2,cutter:ball}];
+        let p = multi_nc_program("G21\nG90\nG94\nT1 M6\nG1 X199 F600\nT2 M6\nG1 X1 Z2\nM30\n",
+            [1.0,1.0,4.0],&bindings,None);
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut field = SparseMaterial::new(cfg).unwrap();
+        assert!(field.calculate_final_program(&p,&cancel,&progress).is_err());
+        assert_eq!(progress.load(Ordering::Relaxed),1);
+        assert!(field.tiles.is_empty() && field.dirty_tiles.is_empty());
+        assert_eq!(field.cursor,0.0);
+        assert!(!field.operation_mode);
+        assert_eq!(field.height_at(1000,10),Some(8.0));
+    }
+
     #[test]
     fn resolution_does_not_change_with_stock_size() {
         let mut small = config(CutterShape::Flat, 0.05);
