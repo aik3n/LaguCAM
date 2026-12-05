@@ -1208,6 +1208,20 @@ impl SparseMaterial {
         cancel: &AtomicBool,
         progress: &AtomicUsize,
     ) -> Result<(), String> {
+        self.apply_operation_with_cutter(self.config.cutter, segments, cancel, progress)
+    }
+
+    /// Apply one tool's moves to the existing material. The cutter is an input
+    /// of the operation, not a property of the accumulated heights. Retain the
+    /// configured cutter for the existing mono-tool playback/compatibility API.
+    /// A failed or cancelled operation leaves the previous field and dirty set intact.
+    pub fn apply_operation_with_cutter(
+        &mut self,
+        cutter: CutterSpec,
+        segments: &[CutSegment],
+        cancel: &AtomicBool,
+        progress: &AtomicUsize,
+    ) -> Result<(), String> {
         if self.cursor != 0.0 || !self.snapshots.is_empty()
             || (!self.operation_mode && !self.tiles.is_empty())
         {
@@ -1220,10 +1234,42 @@ impl SparseMaterial {
         if cancel.load(Ordering::Relaxed) {
             return Err("Operacion cancelada".into());
         }
-        // Clonar Arc y el indice, nunca los datos de las alturas. Las tiles
-        // solo se copian al escribir; el estado original sigue intacto.
+        cutter.validate()?;
+        validate_playback_coordinates(segments)?;
+
+        // Each height is min(previous height, current tool envelope). Thus the
+        // existing optimized final solver can compute this operation alone,
+        // without replaying previous NC or modifying its geometry. Reserve the
+        // live previous tiles before allocating the temporary envelope.
+        let mut operation_config = self.config;
+        operation_config.cutter = cutter;
+        let previous_bytes = self.tiles.len().saturating_mul(TILE_BYTES);
+        let scratch_mib = self.budget_bytes().saturating_sub(previous_bytes) / (1024 * 1024);
+        if segments.len() >= HF_MIN_AUTO_MOVES && scratch_mib > 0 {
+            let mut envelope_config = operation_config;
+            envelope_config.height_budget_mib = scratch_mib;
+            let mut envelope = Self::new(envelope_config)?;
+            match envelope.calculate_final(segments, cancel, progress) {
+                Ok(()) => return self.merge_operation_envelope(envelope, cancel),
+                // The direct COW sweep can fit when a full independent envelope
+                // cannot, especially if most of the material is already removed.
+                Err(error) if matches!(error.as_str(),
+                    "El estado activo supera el presupuesto de alturas" |
+                    "Presupuesto de alturas insuficiente para calculo por tiles") => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Operacion cancelada".into());
+                    }
+                    eprintln!("[HF OPERATION] direct_cow_fallback reason={error}");
+                    progress.store(0, Ordering::Relaxed);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        // Small operations and tight budgets: apply directly to a private COW
+        // candidate. No full independent envelope is required on this path.
         let mut candidate = Self {
-            config: self.config,
+            config: operation_config,
             cells: self.cells,
             spacing: self.spacing,
             tiles: self.tiles.clone(),
@@ -1249,6 +1295,44 @@ impl SparseMaterial {
         candidate.check_operation_budget(self)?;
         self.tiles = candidate.tiles;
         self.dirty_tiles.extend(candidate.dirty_tiles);
+        self.operation_mode = true;
+        Ok(())
+    }
+
+    /// Consume the independent envelope. Unchanged tiles keep their original
+    /// Arc; changed tiles reuse the envelope allocation rather than allocating
+    /// a third height block. Publish only after every merge succeeds.
+    fn merge_operation_envelope(&mut self, envelope: Self,
+        cancel: &AtomicBool) -> Result<(), String> {
+        if self.tiles.len().saturating_add(envelope.tiles.len())
+            .saturating_mul(TILE_BYTES) > self.budget_bytes() {
+            return Err("La transaccion supera el presupuesto de alturas".into());
+        }
+        let mut merged = self.tiles.clone();
+        let mut changed = HashSet::new();
+        for (key, mut tile) in envelope.tiles {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Operacion cancelada".into());
+            }
+            if let Some(previous) = self.tiles.get(&key) {
+                if !tile.iter().zip(previous.iter()).any(|(new, old)| new < old) {
+                    continue;
+                }
+                // Final-only calculation owns its tiles, without snapshots.
+                let values = Arc::get_mut(&mut tile)
+                    .ok_or("Envolvente de operacion compartida inesperadamente")?;
+                for (value, old) in values.iter_mut().zip(previous.iter()) {
+                    if *old <= *value { *value = *old; }
+                }
+            }
+            merged.insert(key, tile);
+            changed.insert(key);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Operacion cancelada".into());
+        }
+        self.tiles = merged;
+        self.dirty_tiles.extend(changed);
         self.operation_mode = true;
         Ok(())
     }
@@ -2455,6 +2539,117 @@ mod tests {
             assert!(field.seek(&moves, 1.0).is_err());
             assert!(field.calculate_final(&moves, &cancel, &progress).is_err());
         }
+    }
+
+    #[test]
+    fn operations_multiple_cutters_match_unpruned_reference() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let cfg = config(CutterShape::Flat, 0.125);
+        let cutters = [
+            CutterSpec { diameter_mm: 4.0, cutting_length_mm: 8.0, shape: CutterShape::Flat },
+            CutterSpec { diameter_mm: 3.0, cutting_length_mm: 8.0, shape: CutterShape::Ball },
+            CutterSpec { diameter_mm: 2.0, cutting_length_mm: 30.0,
+                shape: CutterShape::Profile(CutterGeometry::BullNose { diameter_model: 2.0, corner_radius_model: 0.3 }) },
+            CutterSpec { diameter_mm: 2.0, cutting_length_mm: 30.0,
+                shape: CutterShape::Profile(CutterGeometry::VBit { diameter_model: 2.0, included_angle_deg: 60.0 }) },
+            CutterSpec { diameter_mm: 2.0, cutting_length_mm: 30.0,
+                shape: CutterShape::Profile(CutterGeometry::ConicalFlat { diameter_model: 2.0, tip_diameter_model: 0.2, included_angle_deg: 9.0 }) },
+            CutterSpec { diameter_mm: 2.0, cutting_length_mm: 30.0,
+                shape: CutterShape::Profile(CutterGeometry::ConicalBall { diameter_model: 2.0, tip_sphere_radius_model: 0.1, included_angle_deg: 9.0 }) },
+        ];
+        let mut actual = SparseMaterial::new(cfg).unwrap();
+        let mut reference = SparseMaterial::new(cfg).unwrap();
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        // Return to the first tool after all six profiles; both short and dense
+        // operations, overlapping cuts and fresh material, multiple tiles.
+        for (op, cutter) in cutters.into_iter().chain([cutters[0]]).enumerate() {
+            let point = |i: usize| {
+                let x = 1.0 + i as f64 * 0.125;
+                [x, 5.0 + op as f64 * 1.5, 5.0 - op as f64 * 0.5 + 0.125 * (x * 0.5).sin()]
+            };
+            let count = if op == 6 { 32 } else { 144 };
+            let moves: Vec<_> = (0..count).map(|i| CutSegment {
+                from_model_mm: point(i), to_model_mm: point(i+1),
+                spindle_on: true, rapid: false, nc_line: i+1,
+            }).collect();
+            let before = actual.tiles.clone();
+            actual.take_dirty_regions();
+            actual.apply_operation_with_cutter(cutter, &moves, &cancel, &progress).unwrap();
+            reference.config.cutter = cutter;
+            for m in &moves { reference.apply_profiled(m,0.0,1.0,None,false,false).unwrap(); }
+            assert_eq!(actual.height_fingerprint(), reference.height_fingerprint(), "operation {op}");
+            for y in 0..actual.cells[1] { for x in 0..actual.cells[0] {
+                assert_eq!(actual.height_at(x,y), reference.height_at(x,y), "operation {op} at {x},{y}");
+            }}
+            for (key, old) in before {
+                let now = &actual.tiles[&key];
+                assert!(now.iter().zip(old.iter()).all(|(a,b)| a<=b));
+                if now.as_ref() == old.as_ref() {
+                    assert!(Arc::ptr_eq(now,&old));
+                    assert!(!actual.dirty_tiles.contains(&key));
+                } else { assert!(actual.dirty_tiles.contains(&key)); }
+            }
+            assert_eq!(actual.config.cutter, cfg.cutter);
+            assert_eq!(progress.load(Ordering::Relaxed), moves.len());
+            assert_eq!(actual.cursor,0.0);
+            assert!(actual.snapshots.is_empty());
+        }
+    }
+
+    #[test]
+    fn operation_new_cutter_failure_keeps_previous_state() {
+        let cfg = config(CutterShape::Flat, 0.125);
+        let mut field = SparseMaterial::new(cfg).unwrap();
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        field.apply_operation(&movements()[..2], &cancel, &progress).unwrap();
+        let hash = field.height_fingerprint();
+        let old = field.tiles.clone();
+        let dirty = field.dirty_tiles.clone();
+        let ball = CutterSpec { shape: CutterShape::Ball, diameter_mm: 1.0, cutting_length_mm: 5.0 };
+        let mut invalid_cutter = ball;
+        invalid_cutter.diameter_mm = 0.0;
+        assert!(field.apply_operation_with_cutter(invalid_cutter, &movements(), &cancel, &progress).is_err());
+        let mut moves = movements();
+        moves[3].to_model_mm[0] = f64::NAN;
+        assert!(field.apply_operation_with_cutter(ball, &moves, &cancel, &progress).is_err());
+        cancel.store(true,Ordering::Relaxed);
+        assert!(field.apply_operation_with_cutter(ball, &movements(), &cancel, &progress).is_err());
+        // Also exercise cancellation at the envelope merge boundary directly.
+        let envelope = SparseMaterial::new(cfg).unwrap();
+        assert!(field.merge_operation_envelope(envelope, &cancel).is_err());
+        assert_eq!(field.height_fingerprint(), hash);
+        assert_eq!(field.dirty_tiles, dirty);
+        assert_eq!(field.config.cutter, cfg.cutter);
+        for (key,tile) in old { assert!(Arc::ptr_eq(&field.tiles[&key],&tile)); }
+    }
+
+    #[test]
+    fn operation_new_cutter_tight_budget_retains_old_material() {
+        let mut cfg = config(CutterShape::Flat, 0.1);
+        cfg.height_budget_mib = 1;
+        cfg.stock.size_mm = [200.0,200.0,8.0];
+        let mut field = SparseMaterial::new(cfg).unwrap();
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let row = CutSegment { from_model_mm:[1.0,1.0,4.0], to_model_mm:[199.0,1.0,4.0],
+            spindle_on:true, rapid:false, nc_line:1 };
+        field.apply_operation(&[row], &cancel, &progress).unwrap();
+        assert_eq!(field.height_bytes(), 1024*1024);
+        field.take_dirty_regions();
+        let before = field.height_fingerprint();
+        let ball = CutterSpec { shape:CutterShape::Ball, diameter_mm:1.0, cutting_length_mm:5.0 };
+        // No effective removal: direct COW can reuse the full previous budget.
+        field.apply_operation_with_cutter(ball, &[row], &cancel, &progress).unwrap();
+        assert_eq!(field.height_fingerprint(),before);
+        assert!(field.dirty_tiles.is_empty());
+        let mut deep = row;
+        deep.from_model_mm[2] = 2.0;
+        deep.to_model_mm[2] = 2.0;
+        assert!(field.apply_operation_with_cutter(ball, &[deep], &cancel, &progress).is_err());
+        assert_eq!(field.height_fingerprint(),before);
+        assert!(field.dirty_tiles.is_empty());
     }
 
     #[test]
