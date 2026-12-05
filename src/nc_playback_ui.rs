@@ -355,19 +355,24 @@ struct Playback {
 
 type VerificationSnapshot = (VerificationReport, Tool, [f64; 3], [f64; 3]);
 
-/// Limita el avance nominal del NC a lo que ya se ha materializado.
-/// La sincronizacion puede detener el reloj, pero NUNCA hacerlo retroceder.
-fn material_limited_cursor(current: f64, proposed: f64, confirmed: f64) -> f64 {
-    if !current.is_finite() || !proposed.is_finite() || !confirmed.is_finite() {
+/// Acota la cola por tiempo NC, no por cantidad de segmentos.
+/// La fresa visible sigue el material confirmado; el trabajador procesa todos
+/// los movimientos intermedios. El reloj solicitado nunca retrocede.
+fn material_limited_cursor(current: f64, proposed: f64, confirmed: f64,
+    speed: f64, timeline: &MotionTimeline) -> f64 {
+    if !current.is_finite() || !proposed.is_finite() || !confirmed.is_finite()
+        || !speed.is_finite() || speed <= 0.0 {
         return current;
     }
-    let max_ahead = (confirmed + 0.25).max(current);
+    // Hasta 250 ms de reproduccion solicitada por delante del material.
+    let horizon = timeline.seconds_at(confirmed) + 0.25 * speed;
+    let max_ahead = timeline.playhead_at(horizon).max(current);
     proposed.max(current).min(max_ahead)
 }
 
 #[cfg(test)]
 mod compact_material_cursor_tests {
-    use super::{material_limited_cursor, ProgramStops};
+    use super::{material_limited_cursor, MotionTimeline, ProgramStops};
 
     #[test]
     fn stops_wait_for_material_and_resume_in_order() {
@@ -392,13 +397,31 @@ mod compact_material_cursor_tests {
 
     #[test]
     fn material_delay_never_rewinds_tool() {
-        assert_eq!(material_limited_cursor(10.0, 12.0, 0.0), 10.0);
+        let timeline = MotionTimeline { cumulative_secs: (0..=20).map(|i| i as f64).collect() };
+        assert_eq!(material_limited_cursor(10.0, 12.0, 0.0, 1.0, &timeline), 10.0);
     }
 
     #[test]
     fn progress_stays_close_to_confirmed_material() {
-        assert_eq!(material_limited_cursor(0.0, 4.0, 1.0), 1.25);
-        assert_eq!(material_limited_cursor(1.25, 1.4, 1.25), 1.4);
+        let timeline = MotionTimeline { cumulative_secs: (0..=20).map(|i| i as f64).collect() };
+        assert_eq!(material_limited_cursor(0.0, 4.0, 1.0, 1.0, &timeline), 1.25);
+        assert_eq!(material_limited_cursor(1.25, 1.4, 1.25, 1.0, &timeline), 1.4);
+    }
+
+    #[test]
+    fn dense_nc_horizon_respects_speed_and_program_stop() {
+        let timeline = MotionTimeline {
+            cumulative_secs: (0..=10000).map(|i| i as f64 * 0.001).collect(),
+        };
+        let slow = material_limited_cursor(0.0, 10000.0, 0.0, 1.0, &timeline);
+        let fast = material_limited_cursor(0.0, 10000.0, 0.0, 20.0, &timeline);
+        assert!((slow - 250.0).abs() < 1e-8);
+        assert!((fast - 5000.0).abs() < 1e-8);
+        let mut stops = ProgramStops::default();
+        assert_eq!(stops.limit(&[(1000, 7)], fast, 0.0), 1000.0);
+        assert_eq!(stops.paused_line, None);
+        assert_eq!(stops.limit(&[(1000, 7)], fast, 1000.0), 1000.0);
+        assert_eq!(stops.paused_line, Some(7));
     }
 }
 pub struct NcPlaybackUi {
@@ -677,10 +700,10 @@ impl NcPlaybackUi {
                 let pb = self.playback.as_ref().expect("Sesion compacta");
                 let proposed = next_tick(self.playhead, elapsed, self.speed, &pb.timeline);
                 let confirmed = self.material.visual_cursor(self.playhead);
-                let proposed = material_limited_cursor(self.playhead, proposed, confirmed);
+                let proposed = material_limited_cursor(self.playhead, proposed, confirmed, self.speed, &pb.timeline);
                 self.playhead = self.program_stops.limit(&pb.stops, proposed, confirmed);
                 if self.program_stops.paused_line.is_some()
-                    || (self.playhead >= total as f64 && !self.program_stops.pending(&pb.stops)) {
+                    || (self.playhead >= total as f64 && confirmed >= total as f64 && !self.program_stops.pending(&pb.stops)) {
                     self.playing = false;
                 } else {
                     ctx.request_repaint_after(Duration::from_millis(16));

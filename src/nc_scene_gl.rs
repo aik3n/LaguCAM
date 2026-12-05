@@ -5,7 +5,7 @@
 use crate::sparse_scene_gpu::{GpuSurface, Surface};
 use crate::{
     project::Project,
-    tools::model::{Tool, ToolGeometry},
+    tools::model::Tool,
 };
 use cam_libre_visor::material_sim::MaterialHeightfield;
 use eframe::glow;
@@ -16,7 +16,6 @@ use std::sync::Arc;
 // Limitar a 256 evita multiplicar memoria/CPU al seleccionar 512 o 1024.
 const MAX_RENDER_NODES: usize = 256;
 const CIRCLE_STEPS: usize = 32;
-const BALL_STEPS: usize = 12;
 const STRIDE: usize = 6; // posicion normalizada XYZ + color RGB
 
 /// No contiene punteros GPU: se prepara fuera del callback OpenGL.
@@ -296,55 +295,45 @@ impl Scene {
         else {
             return;
         };
-        let r = tool.geometry.diameter_mm() / 2.0;
+        let Ok(profile) = tool.geometry.profile(tool.cutting_length_mm) else {
+            return;
+        };
+        let Some(first) = profile.first() else { return; };
+        let Some(last) = profile.last() else { return; };
         let sr = tool.shank_diameter_mm / 2.0;
         let cut = tool.cutting_length_mm;
         let total = tool.total_length_mm;
-        match &tool.geometry {
-            ToolGeometry::Flat { .. } => {
-                self.band(project, center, (r, 0.0), (r, cut), [0.96, 0.72, 0.13]);
-                // Base plana, triangulos con centro en Z punta.
-                for i in 0..CIRCLE_STEPS {
-                    self.triangle(
-                        project,
-                        [
-                            center,
-                            Self::ring_point(center, r, 0.0, i + 1),
-                            Self::ring_point(center, r, 0.0, i),
-                        ],
-                        [0.90, 0.66, 0.10],
-                        true,
-                    );
-                }
-            }
-            ToolGeometry::BallNose { .. } => {
-                let mut lower = (0.0, 0.0);
-                for i in 1..=BALL_STEPS {
-                    let angle = std::f64::consts::FRAC_PI_2 * i as f64 / BALL_STEPS as f64;
-                    let upper = (r * angle.sin(), r * (1.0 - angle.cos()));
-                    self.band(project, center, lower, upper, [0.96, 0.72, 0.13]);
-                    lower = upper;
-                }
-                self.band(project, center, (r, r), (r, cut), [0.96, 0.72, 0.13]);
-            }
-            _ => return,
-        }
-        if total > cut {
-            self.band(project, center, (sr, cut), (sr, total), [0.67, 0.71, 0.76]);
-            // Tapa del mango.
-            let top = [center[0], center[1], center[2] + total];
+        let gold = [0.96, 0.72, 0.13];
+        let steel = [0.67, 0.71, 0.76];
+        // Use the same axial profile as the tool library for all six shapes.
+        if first.radius_mm > 0.0 {
+            let bottom = [center[0], center[1], center[2] + first.z_mm];
             for i in 0..CIRCLE_STEPS {
-                self.triangle(
-                    project,
-                    [
-                        top,
-                        Self::ring_point(center, sr, total, i),
-                        Self::ring_point(center, sr, total, i + 1),
-                    ],
-                    [0.67, 0.71, 0.76],
-                    true,
-                );
+                self.triangle(project, [bottom,
+                    Self::ring_point(center, first.radius_mm, first.z_mm, i + 1),
+                    Self::ring_point(center, first.radius_mm, first.z_mm, i)], gold, true);
             }
+        }
+        for pair in profile.windows(2) {
+            self.band(project, center,
+                (pair[0].radius_mm, pair[0].z_mm),
+                (pair[1].radius_mm, pair[1].z_mm), gold);
+        }
+        let (top_radius, top_color) = if total > cut {
+            // Close the shoulder between cutting diameter and shank.
+            if last.radius_mm != sr {
+                self.band(project, center, (last.radius_mm, cut), (sr, cut), steel);
+            }
+            self.band(project, center, (sr, cut), (sr, total), steel);
+            (sr, steel)
+        } else {
+            (last.radius_mm, gold)
+        };
+        let top = [center[0], center[1], center[2] + total];
+        for i in 0..CIRCLE_STEPS {
+            self.triangle(project, [top,
+                Self::ring_point(center, top_radius, total, i),
+                Self::ring_point(center, top_radius, total, i + 1)], top_color, true);
         }
     }
 
