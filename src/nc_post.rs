@@ -225,6 +225,28 @@ pub struct GeneratedNc {
     pub has_custom_blocks: bool,
 }
 
+/// Provenance of motions in the final batch NC. Physical line numbers, not N words.
+/// Inter-operation links belong to the outgoing operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NcOperationSpan {
+    pub operation_index: usize,
+    pub lines: std::ops::Range<usize>,
+    pub motion_count: usize,
+}
+
+/// The text and provenance are produced together by the same emitter.
+/// No changes to the exported NC text are necessary for simulation.
+#[derive(Debug)]
+pub struct GeneratedBatchNc {
+    nc: GeneratedNc,
+    spans: Vec<NcOperationSpan>,
+}
+
+impl GeneratedBatchNc {
+    pub fn nc(&self) -> &GeneratedNc { &self.nc }
+    pub fn spans(&self) -> &[NcOperationSpan] { &self.spans }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostError {
     UnsupportedProfileVersion,
@@ -344,6 +366,7 @@ fn formatted_position(
 }
 
 struct NcWriter {
+    physical_lines: usize,
     text: String,
     line_ending: &'static str,
     next_line: Option<(u64, u64)>,
@@ -353,6 +376,7 @@ impl NcWriter {
     fn new(profile: &PostProcessorProfile) -> Self {
         Self {
             text: String::new(),
+            physical_lines: 0,
             line_ending: profile.line_ending.as_str(),
             next_line: profile
                 .line_numbers
@@ -389,6 +413,7 @@ impl NcWriter {
         }
         self.text.push_str(&numbering);
         self.text.push_str(self.line_ending);
+        self.physical_lines += 1;
         Ok(())
     }
 
@@ -444,7 +469,7 @@ pub fn generate_program(
     }
     validate_moves(input.moves_work_mm)?;
     let plan = plan_single(input.moves_work_mm, input.conditions);
-    emit_plan(profile, &plan, NcGenerationMode::Individual)
+    emit_plan(profile, &plan, NcGenerationMode::Individual).map(|(nc, _)| nc)
 }
 
 fn emit_move(
@@ -505,6 +530,14 @@ pub fn generate_batch_program(
     profile: &PostProcessorProfile,
     operations: &[PostBatchOperation<'_>],
 ) -> Result<GeneratedNc, PostError> {
+    generate_batch_program_with_provenance(profile, operations).map(|batch| batch.nc)
+}
+
+/// Keep the same export rules; the additional provenance is independent of T/M6.
+pub fn generate_batch_program_with_provenance(
+    profile: &PostProcessorProfile,
+    operations: &[PostBatchOperation<'_>],
+) -> Result<GeneratedBatchNc, PostError> {
     profile.validate()?;
     if operations.is_empty() {
         return Err(PostError::EmptyToolpath);
@@ -553,7 +586,8 @@ pub fn generate_batch_program(
         return Err(PostError::TooManyMoves);
     }
     let plan = plan_batch(operations);
-    emit_plan(profile, &plan, NcGenerationMode::Batch)
+    let (nc, spans) = emit_plan(profile, &plan, NcGenerationMode::Batch)?;
+    Ok(GeneratedBatchNc { nc, spans })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -568,8 +602,12 @@ fn emit_plan(
     profile: &PostProcessorProfile,
     plan: &BatchPlan<'_>,
     mode: NcGenerationMode,
-) -> Result<GeneratedNc, PostError> {
+) -> Result<(GeneratedNc, Vec<NcOperationSpan>), PostError> {
     let mut output = NcWriter::new(profile);
+    let mut spans: Vec<NcOperationSpan> = Vec::new();
+    if mode == NcGenerationMode::Batch {
+        spans.try_reserve_exact(plan.operations.len()).map_err(|_| PostError::OutputTooLarge)?;
+    }
     if mode == NcGenerationMode::Individual {
         output.custom(&profile.start_commands)?;
     }
@@ -584,6 +622,11 @@ fn emit_plan(
         for movement in planned.transition.iter().flatten() {
             emit_move(&mut output, profile, movement, &mut last_written, None)?;
             count += 1;
+            if mode == NcGenerationMode::Batch {
+                let previous = spans.last_mut().ok_or(PostError::UnsafeBatchLink)?;
+                previous.lines.end = output.physical_lines + 1;
+                previous.motion_count += 1;
+            }
         }
         if mode == NcGenerationMode::Batch {
             // M6 depende exclusivamente del perfil, no de la identidad geometrica.
@@ -609,6 +652,7 @@ fn emit_plan(
         if feed.parse::<f64>().ok().is_none_or(|value| value <= 0.0) {
             return Err(PostError::InvalidCuttingConditions);
         }
+        let first_motion_line = output.physical_lines + 1;
         let mut feed_written = false;
         for movement in operation.moves_work_mm {
             let print_feed = if movement.kind != PlannedMoveKind::RapidTraverse && !feed_written {
@@ -625,6 +669,13 @@ fn emit_plan(
                 print_feed,
             )?;
             count += 1;
+        }
+        if mode == NcGenerationMode::Batch {
+            spans.push(NcOperationSpan {
+                operation_index: i,
+                lines: first_motion_line..output.physical_lines + 1,
+                motion_count: operation.moves_work_mm.len(),
+            });
         }
     }
     if mode == NcGenerationMode::Individual {
@@ -648,7 +699,7 @@ fn emit_plan(
         .and_then(|op| op.operation.moves_work_mm.last())
         .ok_or(PostError::EmptyToolpath)?
         .to_work_mm;
-    Ok(GeneratedNc {
+    Ok((GeneratedNc {
         text: output.text,
         profile_id: profile.id.clone(),
         units: profile.units.as_nc_units(),
@@ -658,7 +709,7 @@ fn emit_plan(
         requires_nc_interpretation: true,
         has_custom_blocks: mode == NcGenerationMode::Individual
             && (!profile.start_commands.is_empty() || !profile.end_commands.is_empty()),
-    })
+    }, spans))
 }
 
 #[cfg(test)]
@@ -732,6 +783,29 @@ mod batch_generation_tests {
         assert_eq!(segments.len(), count);
         assert_eq!(segments.first().unwrap().from_model_mm, [0.0, 0.0, 0.0]);
         assert_eq!(segments.last().unwrap().to_model_mm, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn batch_provenance_preserves_text_and_outgoing_links() {
+        let a = operation([0.0, 0.0, 12.0], [0.0, 0.0, 1.0]);
+        let b = operation([5.0, 0.0, 20.0], [5.0, 0.0, 2.0]);
+        let mut profile = PostProcessorProfile::grbl_3axis_mm();
+        profile.line_numbers = Some(PostLineNumbers { start: 10, step: 10 });
+        let paths = [op(&a, None, 100.0, 12.0), op(&b, None, 220.0, 20.0)];
+        let batch = generate_batch_program_with_provenance(&profile, &paths).unwrap();
+        assert_eq!(batch.nc(), &generate_batch_program(&profile, &paths).unwrap());
+        assert!(!batch.nc().text.contains("M6"));
+        assert_eq!(batch.spans().len(), 2);
+        assert_eq!(batch.spans()[0].motion_count, 4);
+        assert_eq!(batch.spans()[1].motion_count, 2);
+        let lines: Vec<_> = batch.nc().text.lines().collect();
+        for (i, span) in batch.spans().iter().enumerate() {
+            assert_eq!(span.operation_index, i);
+            let motion_lines = &lines[span.lines.start-1..span.lines.end-1];
+            assert_eq!(motion_lines.len(), span.motion_count);
+            assert!(motion_lines.iter().all(|line| line.contains(" G0 ") || line.contains(" G1 ")));
+        }
+        assert!(lines[batch.spans()[0].lines.end-2].contains("G0 X5.000"));
     }
 
     #[test]

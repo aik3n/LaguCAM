@@ -107,8 +107,8 @@ pub struct NcCutterBinding {
     pub cutter: CutterSpec,
 }
 
-/// Half-open range into a single movement array. None denotes the explicitly
-/// supplied initial mounted cutter, before any interpreted M6.
+/// Half-open range into a single movement array. None denotes an unnumbered cutter.
+/// For generated CAM this is independent of controller T/M6 requests.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CutterInterval {
     pub range: std::ops::Range<usize>,
@@ -136,7 +136,7 @@ pub fn segments_from_trace(
     trace: &NcTrace,
     to_model: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
 ) -> Result<Vec<CutSegment>, String> {
-    Ok(convert_material_trace(trace, to_model, None)?.segments)
+    Ok(convert_material_trace(trace, to_model, None, false)?.segments)
 }
 
 /// Resolve geometry only on M6. A T selection alone never replaces the mounted
@@ -162,13 +162,68 @@ pub fn material_program_from_trace(
             }
         }
     }
-    convert_material_trace(trace, to_model, Some((initial_cutter, &table)))
+    convert_material_trace(trace, to_model, Some((initial_cutter, &table)), false)
+}
+
+/// Generated CAM uses operation provenance, not controller tool-change events.
+/// Interpret the exact final text here, so a trace from another program cannot
+/// accidentally be paired with the recorded physical source-line spans.
+/// Cutters must be supplied in the same order as the batch operations.
+pub fn material_program_from_generated_batch(
+    batch: &crate::nc_post::GeneratedBatchNc,
+    cutters: &[CutterSpec],
+    to_model: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
+) -> Result<(NcTrace, MaterialProgram), String> {
+    use crate::nc_contract::{NcDistanceMode, NcInitialState, NcUnits};
+    let nc = batch.nc();
+    let spans = batch.spans();
+    if cutters.len() != spans.len() || spans.is_empty() {
+        return Err("Geometrias CAM e intervalos NC no coinciden".into());
+    }
+    for cutter in cutters { cutter.validate()?; }
+    let trace = crate::nc_interpreter::interpret_program(&nc.text, NcInitialState {
+        position_work_mm: nc.required_first_move_position_work_mm,
+        units: NcUnits::Millimeters,
+        distance_mode: NcDistanceMode::Absolute,
+        feed_mm_min: None,
+        spindle_rpm: None,
+        spindle_mode: NcSpindleMode::Stopped,
+        tool_number: None,
+    }).map_err(|error| error.to_string())?;
+    let mut program = convert_material_trace(&trace, to_model, None, true)?;
+    let mut cursor = 0usize;
+    let mut previous_end = 0usize;
+    program.intervals.try_reserve_exact(spans.len())
+        .map_err(|_| "Memoria insuficiente para intervalos CAM")?;
+    for (index, span) in spans.iter().enumerate() {
+        if span.operation_index != index || span.lines.start < previous_end
+            || span.lines.start == 0 || span.lines.is_empty() || span.motion_count == 0 {
+            return Err("Procedencia NC de operaciones invalida".into());
+        }
+        let end = cursor.checked_add(span.motion_count)
+            .ok_or("Intervalo NC fuera de rango")?;
+        let movements = program.segments.get(cursor..end)
+            .ok_or("Faltan movimientos NC de la operacion")?;
+        if movements.iter().any(|m| !span.lines.contains(&m.nc_line)) {
+            return Err("Movimientos NC fuera de su operacion de origen".into());
+        }
+        program.intervals.push(CutterInterval {
+            range: cursor..end, number: None, cutter: cutters[index],
+        });
+        cursor = end;
+        previous_end = span.lines.end;
+    }
+    if cursor != program.segments.len() || cursor != nc.cam_move_count {
+        return Err("Hay movimientos NC sin procedencia CAM".into());
+    }
+    Ok((trace, program))
 }
 
 fn convert_material_trace(
     trace: &NcTrace,
     mut to_model: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
     tools: Option<(Option<CutterSpec>, &std::collections::BTreeMap<u32, CutterSpec>)>,
+    use_cam_provenance: bool,
 ) -> Result<MaterialProgram, String> {
     trace.validate().map_err(|error| error.to_string())?;
     let mut spindle_on = trace.initial.spindle_mode != NcSpindleMode::Stopped;
@@ -187,6 +242,7 @@ fn convert_material_trace(
     for event in &trace.events {
         match event.kind {
             NcEventKind::Spindle(mode) => spindle_on = mode != NcSpindleMode::Stopped,
+            NcEventKind::SelectTool(_) | NcEventKind::ToolChange(_) if use_cam_provenance => {},
             NcEventKind::SelectTool(number) => {
                 if tools.is_none() {
                     return Err(format!("Linea {}: cambio de herramienta no soportado en simulacion mono-herramienta", event.source_line));
@@ -831,6 +887,70 @@ mod tests {
         assert!(segs[0].spindle_on);
         assert_eq!(segs[0].nc_line, 5);
     }
+    fn provenance_batch(with_m6: bool) -> crate::nc_post::GeneratedBatchNc {
+        use crate::cam_contract::ConfiguredCuttingConditions;
+        use crate::nc_post::{PostBatchOperation, PostMove, PostProcessorProfile, PostToolChange, generate_batch_program_with_provenance};
+        use crate::toolpath_links::PlannedMoveKind;
+        let make = |x: f64, z: f64| [
+            PostMove { kind: PlannedMoveKind::Approach, from_work_mm: [x,5.0,8.0], to_work_mm: [x,5.0,z], pass_index: 0 },
+            PostMove { kind: PlannedMoveKind::Retract, from_work_mm: [x,5.0,z], to_work_mm: [x,5.0,8.0], pass_index: 0 },
+        ];
+        let a = make(2.0, 3.0);
+        let b = make(8.0, 2.0);
+        let conditions = ConfiguredCuttingConditions { feed_mm_min: 100.0, spindle_rpm: 8000.0 };
+        let mut profile = PostProcessorProfile::grbl_3axis_mm();
+        if with_m6 { profile.tool_change = PostToolChange::M6; }
+        generate_batch_program_with_provenance(&profile, &[
+            PostBatchOperation { moves_work_mm: &a, conditions, tool_number: with_m6.then_some(1), clearance_z_work_mm: 8.0 },
+            PostBatchOperation { moves_work_mm: &b, conditions, tool_number: with_m6.then_some(2), clearance_z_work_mm: 8.0 },
+        ]).unwrap()
+    }
+
+    #[test]
+    fn generated_cam_tools_are_independent_of_m6() {
+        let cutters = [tool(CutterShape::Flat), tool(CutterShape::Ball)];
+        let without = provenance_batch(false);
+        let with = provenance_batch(true);
+        let (_, a) = material_program_from_generated_batch(&without, &cutters, Ok).unwrap();
+        let (_, b) = material_program_from_generated_batch(&with, &cutters, Ok).unwrap();
+        assert_eq!(a.intervals(), b.intervals());
+        assert_eq!(a.intervals()[0].range, 0..3);
+        assert_eq!(a.intervals()[1].range, 3..5);
+        assert_eq!(a.intervals()[0].cutter, cutters[0]);
+        assert_eq!(a.intervals()[1].cutter, cutters[1]);
+        for (x,y) in a.segments().iter().zip(b.segments()) {
+            assert_eq!(x.from_model_mm, y.from_model_mm);
+            assert_eq!(x.to_model_mm, y.to_model_mm);
+            assert_eq!(x.rapid, y.rapid);
+        }
+        use crate::sparse_material::{SparseConfig, SparseMaterial};
+        let cfg = SparseConfig { stock: stock(), cutter: cutters[0], spacing_mm: 0.1,
+            checkpoint_every: 2, max_checkpoints: 3, height_budget_mib: 16 };
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut x = SparseMaterial::new(cfg).unwrap();
+        let mut y = SparseMaterial::new(cfg).unwrap();
+        x.calculate_final_program(&a, &cancel, &progress).unwrap();
+        y.calculate_final_program(&b, &cancel, &progress).unwrap();
+        for iy in 0..x.cells()[1] { for ix in 0..x.cells()[0] {
+            assert_eq!(x.height_at(ix,iy), y.height_at(ix,iy));
+        }}
+        assert_eq!(x.height_at(20,50), Some(3.0));
+        assert_eq!(x.height_at(80,50), Some(2.0));
+    }
+
+    #[test]
+    fn generated_cam_requires_all_valid_operation_cutters() {
+        let batch = provenance_batch(false);
+        let flat = tool(CutterShape::Flat);
+        assert!(material_program_from_generated_batch(&batch, &[flat], Ok).is_err());
+        let invalid = CutterSpec { diameter_mm: 0.0, ..flat };
+        assert!(material_program_from_generated_batch(&batch, &[flat, invalid], Ok).is_err());
+        let (_, program) = material_program_from_generated_batch(&batch, &[flat, flat], Ok).unwrap();
+        // Operation boundaries remain distinct even if both use the same cutter.
+        assert_eq!(program.intervals().len(), 2);
+    }
+
     #[test]
     fn invalid_resolution_and_cancelled_job_are_rejected() {
         let cancelled = AtomicBool::new(true);
