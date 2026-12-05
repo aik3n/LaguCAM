@@ -44,12 +44,7 @@ enum MaterialResult {
     Dense(MaterialHeightfield),
     Sparse(SparseMaterial, Vec<CutSegment>),
     BatchProgressive(SparseMaterial, Arc<MaterialProgram>),
-    LocalProgressive(
-        SparseMaterial,
-        Arc<MaterialProgram>,
-        usize,
-        crate::sparse_runtime::CompletedPlayback,
-    ),
+    LocalProgressive(SparseMaterial, Arc<MaterialProgram>, usize),
 }
 
 struct MaterialJob {
@@ -325,42 +320,31 @@ impl MaterialUi {
                         }
                     }
                     let current = guard.as_mut().ok_or("Cache NC ausente")?;
-                    let boundary = if final_only { operation + 1 } else { operation };
-                    let field = current.cache.resolve_nc_prefix(
-                        &program,
-                        boundary,
-                        &worker_cancel,
-                        &worker_progress,
-                    )?;
+                    let field = if final_only {
+                        current.cache.resolve_nc_prefix(
+                            &program,
+                            operation + 1,
+                            &worker_cancel,
+                            &worker_progress,
+                        )?
+                    } else {
+                        current.cache.resolve_nc_playback_input(
+                            &program,
+                            operation,
+                            &worker_cancel,
+                            &worker_progress,
+                        )?
+                    };
                     if worker_cancel.load(Ordering::Relaxed) {
                         return Err("Calculo cancelado".into());
                     }
                     if final_only {
                         Ok(MaterialResult::Sparse(field, Vec::new()))
                     } else {
-                        let expected_stamp = Arc::clone(&current.stamp);
-                        let publication_cache = Arc::clone(&cache);
-                        let key = keys[operation];
-                        let length = range.len();
-                        let publish: crate::sparse_runtime::CompletedPlayback =
-                            Box::new(move |field| {
-                                if let Ok(mut guard) = publication_cache.lock()
-                                    && let Some(state) = guard.as_mut()
-                                    && Arc::ptr_eq(&state.stamp, &expected_stamp)
-                                {
-                                    state.cache.publish_completed_playback(
-                                        operation + 1,
-                                        key,
-                                        length,
-                                        field,
-                                    );
-                                }
-                            });
                         Ok(MaterialResult::LocalProgressive(
                             field.into_playback_base(cutter)?,
                             program,
                             operation,
-                            publish,
                         ))
                     }
                 })();
@@ -457,12 +441,12 @@ impl MaterialUi {
     pub fn processing_progress(&self) -> Option<(&'static str, Option<f32>)> {
         let job = self.job.as_ref()?;
         if self.use_sparse && !self.final_only {
-            Some(("Preparando simulacion", None))
+            Some(("Preparando simulación…", None))
         } else {
             let fraction = (job.total > 0).then(|| {
                 (job.progress.load(Ordering::Relaxed) as f32 / job.total as f32).clamp(0.0, 1.0)
             });
-            Some(("Calculando material", fraction))
+            Some(("Calculando simulación…", fraction))
         }
     }
 
@@ -547,6 +531,42 @@ impl MaterialUi {
     }
 
     /// Solo estado final publicado, no la base provisional de reproduccion.
+    /// Restituir un resultado final cuya procedencia ya comprobo el reproductor.
+    /// Solo reconstruye el envio al visor; no interpreta ni barre el NC.
+    pub(crate) fn restore_compact_final(
+        &mut self,
+        project: &Project,
+        library: &ToolLibrary,
+        field: Arc<SparseMaterial>,
+    ) -> Result<(), String> {
+        let stock = project.stock.as_ref().ok_or("Define un bruto")?;
+        if field.stock()
+            != (StockBox {
+                min_mm: stock.min,
+                size_mm: stock.size,
+            })
+        {
+            return Err("Bruto del resultado final incompatible".into());
+        }
+        let snapshot = if self.selected_tool_id.is_some() {
+            Some(
+                self.current_snapshot(project, library)
+                    .ok_or("Fresa del resultado final no disponible")?,
+            )
+        } else {
+            None
+        };
+        self.clear(); // cancela exclusivamente el trabajo/estado temporal
+        self.use_sparse = true;
+        self.visible = true;
+        self.final_only = true;
+        self.snapshot = snapshot;
+        *self.sparse_pending.borrow_mut() = field.all_regions();
+        self.sparse_field = Some(field);
+        self.message = "Resultado final recuperado de cache".into();
+        Ok(())
+    }
+
     /// Arc evita duplicar tiles al analizar en otro hilo.
     pub(crate) fn final_sparse_field(&self) -> Option<Arc<SparseMaterial>> {
         if !self.final_only || self.job.is_some() || self.sparse_runtime.is_some() {
@@ -727,10 +747,10 @@ impl MaterialUi {
                 self.message = "Simulacion 2.5D preparada (motor anterior).".into();
                 ctx.request_repaint();
             }
-            Some(Ok(Ok(MaterialResult::LocalProgressive(field, program, operation, publish)))) => {
+            Some(Ok(Ok(MaterialResult::LocalProgressive(field, program, operation)))) => {
                 self.job = None;
                 match field.fresh_playback_base().and_then(|initial| {
-                    SparseRuntime::new_batch_operation(field, program, operation, publish)
+                    SparseRuntime::new_batch_operation(field, program, operation)
                         .map(|runtime| (initial, runtime))
                 }) {
                     Ok((mut initial, runtime)) => {

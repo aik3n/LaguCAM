@@ -1052,8 +1052,12 @@ impl App {
                     None
                 };
                 if let Some(input) = input {
-                    self.nc_playback_ui
-                        .load_generated_operation(input, &self.project, index)?;
+                    self.nc_playback_ui.load_generated_operation(
+                        input,
+                        &self.project,
+                        &self.tool_library,
+                        index,
+                    )?;
                 } else {
                     let (text, xyz, tool) = self.nc_export_ui.playback_for_operation(
                         index,
@@ -1061,12 +1065,19 @@ impl App {
                         &self.test_parallel,
                         &self.post_ui,
                     )?;
+                    let stamp = nc_playback_ui::IndependentSimulationStamp::capture(
+                        &self.project,
+                        &self.test_parallel,
+                        &self.post_ui,
+                        index,
+                    )?;
                     self.nc_playback_ui.load_generated_compact(
                         text,
                         xyz,
                         tool,
                         &self.project,
                         &self.tool_library,
+                        stamp,
                     )?;
                 }
                 Ok(())
@@ -1223,7 +1234,7 @@ impl App {
             &self.post_ui,
         )?;
         self.nc_playback_ui
-            .load_generated_batch(input, &self.project)
+            .load_generated_batch(input, &self.project, &self.tool_library)
     }
 
     fn start_batch_calculation(&mut self, ctx: &egui::Context, simulate_after: bool) {
@@ -1375,22 +1386,9 @@ impl App {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.set_height(28.0);
         ui.horizontal(|ui| {
-            let task = self.nc_playback_ui.processing_progress().or_else(|| {
-                self.sample_profile_job
-                    .is_some()
-                    .then_some(("Calculando perfiles", None))
-            });
-            if let Some((label, fraction)) = task {
-                ui.label(label);
-                if let Some(fraction) = fraction {
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .desired_width(180.0)
-                            .show_percentage(),
-                    );
-                } else {
-                    ui.spinner();
-                }
+            if self.sample_profile_job.is_some() {
+                ui.label("Calculando perfiles");
+                ui.spinner();
                 ui.ctx().request_repaint_after(Duration::from_millis(80));
             } else if self.message.starts_with("ERROR") {
                 ui.colored_label(egui::Color32::RED, &self.message);
@@ -2015,7 +2013,7 @@ impl eframe::App for App {
             &self.tool_library,
             &self.post_ui,
         ) {
-            self.message = "ERROR: Simulacion conjunta invalidada; han cambiado las operaciones, herramientas o el postprocesador".into();
+            self.message = "ERROR: Simulacion invalidada; han cambiado las operaciones, herramientas o el postprocesador".into();
         }
         self.nc_playback_ui.sync_session(
             &self.project,

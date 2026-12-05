@@ -945,6 +945,29 @@ impl MaterialPrefixCache {
         cancel: &AtomicBool,
         progress: &AtomicUsize,
     ) -> Result<SparseMaterial, String> {
+        self.resolve_nc_boundary(program, completed, cancel, progress, true)
+    }
+
+    /// Prepare a temporary playback baseline without publishing or evicting
+    /// any completed material result, even if its input boundary was evicted.
+    pub fn resolve_nc_playback_input(
+        &mut self,
+        program: &MaterialProgram,
+        completed: usize,
+        cancel: &AtomicBool,
+        progress: &AtomicUsize,
+    ) -> Result<SparseMaterial, String> {
+        self.resolve_nc_boundary(program, completed, cancel, progress, false)
+    }
+
+    fn resolve_nc_boundary(
+        &mut self,
+        program: &MaterialProgram,
+        completed: usize,
+        cancel: &AtomicBool,
+        progress: &AtomicUsize,
+        retain_completed: bool,
+    ) -> Result<SparseMaterial, String> {
         let spans = program.intervals();
         let segments = program.segments();
         if self.context.domain != MaterialCacheDomain::Nc
@@ -1005,7 +1028,9 @@ impl MaterialPrefixCache {
             if cursor != range.end || cancel.load(Ordering::Relaxed) {
                 return Err("Operacion NC incompleta o cancelada".into());
             }
-            self.retain_boundary(index + 1, &field);
+            if retain_completed {
+                self.retain_boundary(index + 1, &field);
+            }
         }
         progress.store(total, Ordering::Relaxed);
         Ok(field)
@@ -2814,7 +2839,18 @@ impl SparseMaterial {
     /// Al retroceder tambien incluye bloques que deben restaurarse a bruto intacto.
     /// No lee la rejilla completa y no altera la resolucion de calculo.
     pub fn take_dirty_regions(&mut self) -> Vec<MaterialRegion> {
-        let mut keys: Vec<_> = std::mem::take(&mut self.dirty_tiles).into_iter().collect();
+        let keys = std::mem::take(&mut self.dirty_tiles).into_iter().collect();
+        self.regions_for_keys(keys)
+    }
+
+    /// Volver a publicar un estado inmutable en una textura nueva. Los tiles
+    /// ausentes siguen siendo el bruto inicial. No consume marcas de suciedad,
+    /// no modifica alturas ni repite el barrido.
+    pub fn all_regions(&self) -> Vec<MaterialRegion> {
+        self.regions_for_keys(self.tiles.keys().copied().collect())
+    }
+
+    fn regions_for_keys(&self, mut keys: Vec<Key>) -> Vec<MaterialRegion> {
         keys.sort_unstable();
         let top = self.config.stock.size_mm[2] as f32;
         let mut output = Vec::with_capacity(keys.len());
@@ -4607,6 +4643,30 @@ mod tests {
     }
 
     #[test]
+    fn final_regions_can_be_republished_after_dirty_regions_are_consumed() {
+        let mut final_field = SparseMaterial::new(config(CutterShape::Ball, 0.1)).unwrap();
+        let segments = movements();
+        final_field
+            .calculate_final(&segments, &AtomicBool::new(false), &AtomicUsize::new(0))
+            .unwrap();
+        let original = final_field.take_dirty_regions();
+        assert!(!original.is_empty());
+        assert!(final_field.take_dirty_regions().is_empty());
+        let mut playback = final_field.fresh().unwrap();
+        playback.seek(&segments, 0.5).unwrap();
+        for _ in 0..2 {
+            let restored = final_field.all_regions();
+            assert_eq!(restored.len(), original.len());
+            for (a, b) in restored.iter().zip(&original) {
+                assert_eq!((a.x, a.y, a.width, a.height), (b.x, b.y, b.width, b.height));
+                assert_eq!(a.values, b.values);
+            }
+        }
+        assert_eq!(final_field.stats().cursor, segments.len() as f64);
+        assert!(final_field.take_dirty_regions().is_empty());
+    }
+
+    #[test]
     fn final_cancel_does_not_publish_a_result() {
         let mut field = SparseMaterial::new(config(CutterShape::Ball, 0.1)).unwrap();
         let cancelled = AtomicBool::new(true);
@@ -5591,6 +5651,41 @@ mod tests {
             }
         }
         assert!(final_field.seek_program(&va, 0.).is_err());
+    }
+
+    #[test]
+    fn temporary_playback_input_does_not_evict_final_boundary() {
+        let cfg = config(CutterShape::Flat, 0.125);
+        let program = playback_cam_program(false, &[cfg.cutter, cfg.cutter]);
+        let context = MaterialCacheContext {
+            domain: MaterialCacheDomain::Nc,
+            setup: [7; 32],
+        };
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut cache = MaterialPrefixCache::new(cfg, context, 16, 1).unwrap();
+        cache
+            .synchronize(cfg, context, &[[1; 32], [2; 32]])
+            .unwrap();
+        let final_field = cache
+            .resolve_nc_prefix(&program, 2, &cancel, &progress)
+            .unwrap();
+        let fingerprint = final_field.height_fingerprint();
+        assert!(cache.restore(1).unwrap().is_none());
+        assert_eq!(cache.retained_prefixes(), 1);
+        let entry = cache
+            .resolve_nc_playback_input(&program, 1, &cancel, &progress)
+            .unwrap();
+        let mut local = entry.into_playback_base(cfg.cutter).unwrap();
+        let validated = ValidatedPlaybackProgram::new(Arc::clone(&program)).unwrap();
+        local.seek_program_operation(&validated, 1, 0.5).unwrap();
+        drop(local);
+        assert!(cache.restore(1).unwrap().is_none());
+        assert_eq!(cache.retained_prefixes(), 1);
+        assert_eq!(
+            cache.restore(2).unwrap().unwrap().height_fingerprint(),
+            fingerprint
+        );
     }
 
     #[test]
