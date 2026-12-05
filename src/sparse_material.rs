@@ -12,6 +12,42 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+// Shared by the serial and parallel final solvers. The public mono-tool API
+// retains the original AtomicUsize contract.
+trait SweepProgress: Sync {
+    fn store(&self, value: usize, order: Ordering);
+    fn fetch_max(&self, value: usize, order: Ordering);
+}
+impl SweepProgress for AtomicUsize {
+    fn store(&self, value: usize, order: Ordering) { AtomicUsize::store(self, value, order); }
+    fn fetch_max(&self, value: usize, order: Ordering) { let _ = AtomicUsize::fetch_max(self, value, order); }
+}
+struct IntervalProgress<'a> {
+    target: &'a AtomicUsize,
+    start: usize,
+    len: usize,
+}
+impl SweepProgress for IntervalProgress<'_> {
+    fn store(&self, value: usize, order: Ordering) {
+        // Never announce completion before the transactional merge succeeds.
+        self.target.fetch_max(self.start + value.min(self.len.saturating_sub(1)), order);
+    }
+    fn fetch_max(&self, value: usize, order: Ordering) { self.store(value, order); }
+}
+
+#[cfg(test)]
+#[test]
+fn interval_progress_never_regresses_or_completes_before_merge() {
+    let target = AtomicUsize::new(12);
+    let progress = IntervalProgress { target: &target, start: 12, len: 8 };
+    progress.store(3, Ordering::Relaxed);
+    assert_eq!(target.load(Ordering::Relaxed), 15);
+    progress.store(0, Ordering::Relaxed); // resource fallback
+    assert_eq!(target.load(Ordering::Relaxed), 15);
+    progress.fetch_max(8, Ordering::Relaxed);
+    assert_eq!(target.load(Ordering::Relaxed), 19);
+}
+
 #[derive(Default)]
 struct FinalDiagnostics {
     candidates: u64,
@@ -483,6 +519,15 @@ impl SparseMaterial {
         cancel: &AtomicBool,
         progress: &AtomicUsize,
     ) -> Result<(), String> {
+        self.calculate_final_progress(segments, cancel, progress)
+    }
+
+    fn calculate_final_progress(
+        &mut self,
+        segments: &[CutSegment],
+        cancel: &AtomicBool,
+        progress: &dyn SweepProgress,
+    ) -> Result<(), String> {
         if self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty() {
             return Err("El calculo final requiere un bruto nuevo".into());
         }
@@ -527,7 +572,7 @@ impl SparseMaterial {
     }
 
     fn calculate_final_sequential(&mut self, segments: &[CutSegment],
-        cancel: &AtomicBool, progress: &AtomicUsize) -> Result<(), String> {
+        cancel: &AtomicBool, progress: &dyn SweepProgress) -> Result<(), String> {
         let enabled = std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1");
         let mut diag = enabled.then(FinalDiagnostics::default);
         let prune = !std::env::var_os("LAGUCAM_HEIGHTFIELD_NO_PRUNE").is_some_and(|v| v == "1");
@@ -577,7 +622,7 @@ impl SparseMaterial {
     /// by the general and monotone paths.
     fn calculate_final_tiled(
         &mut self, segments: &[CutSegment], cancel: &AtomicBool,
-        progress: &AtomicUsize,
+        progress: &dyn SweepProgress,
     ) -> Result<(), String> {
         let hierarchical = !std::env::var_os("LAGUCAM_HEIGHTFIELD_HIERARCHY").is_some_and(|v| v == "0");
         self.calculate_final_tiled_impl(segments,cancel,progress,hierarchical)
@@ -585,7 +630,7 @@ impl SparseMaterial {
 
     fn calculate_final_tiled_impl(
         &mut self, segments: &[CutSegment], cancel: &AtomicBool,
-        progress: &AtomicUsize, hierarchical: bool,
+        progress: &dyn SweepProgress, hierarchical: bool,
     ) -> Result<(), String> {
         let workers = std::env::var("LAGUCAM_HEIGHTFIELD_THREADS").ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -604,21 +649,21 @@ impl SparseMaterial {
 
     fn calculate_final_tiled_workers(
         &mut self, segments: &[CutSegment], cancel: &AtomicBool,
-        progress: &AtomicUsize, hierarchical: bool, requested_workers: usize,
+        progress: &dyn SweepProgress, hierarchical: bool, requested_workers: usize,
     ) -> Result<(), String> {
         self.calculate_final_tiled_mode(segments,cancel,progress,hierarchical,requested_workers,false)
     }
 
     fn calculate_final_tiled_mode(
         &mut self, segments: &[CutSegment], cancel: &AtomicBool,
-        progress: &AtomicUsize, hierarchical: bool, requested_workers: usize, hybrid: bool,
+        progress: &dyn SweepProgress, hierarchical: bool, requested_workers: usize, hybrid: bool,
     ) -> Result<(), String> {
         self.calculate_final_tiled_experiment(segments,cancel,progress,hierarchical,requested_workers,hybrid,true)
     }
 
     fn calculate_final_tiled_experiment(
         &mut self, segments: &[CutSegment], cancel: &AtomicBool,
-        progress: &AtomicUsize, hierarchical: bool, requested_workers: usize, hybrid: bool, verify: bool,
+        progress: &dyn SweepProgress, hierarchical: bool, requested_workers: usize, hybrid: bool, verify: bool,
     ) -> Result<(), String> {
         if self.operation_mode || self.cursor != 0.0 || !self.tiles.is_empty()
             || segments.len() > MAX_SIM_MOVES {
@@ -816,7 +861,7 @@ impl SparseMaterial {
     #[allow(clippy::too_many_arguments)]
     fn hf_dispatch_tile(&mut self,key:Key,ids:&[u32],segments:&[CutSegment],cancel:&AtomicBool,
         diag:&mut Option<FinalDiagnostics>,hierarchical:bool,prune:bool,spatial:bool,
-        tree_stats:&mut HfTreeStats,done:&AtomicUsize,refs:usize,progress:&AtomicUsize,
+        tree_stats:&mut HfTreeStats,done:&AtomicUsize,refs:usize,progress:&dyn SweepProgress,
         hybrid:bool,verify:bool,mono:&mut HfMonotoneStats)->Result<(),String> {
         if hybrid && self.tiles.len().saturating_add(if verify {2} else {1}).saturating_mul(TILE_BYTES)<=self.budget_bytes() {
             let tick=std::time::Instant::now();
@@ -851,7 +896,7 @@ impl SparseMaterial {
     #[allow(clippy::too_many_arguments)]
     fn hf_calculate_tile(&mut self,key:Key,ids:&[u32],segments:&[CutSegment],cancel:&AtomicBool,
         diag:&mut Option<FinalDiagnostics>,hierarchical:bool,prune:bool,spatial:bool,
-        stats:&mut HfTreeStats,done:&AtomicUsize,refs:usize,progress:&AtomicUsize)->Result<(),String> {
+        stats:&mut HfTreeStats,done:&AtomicUsize,refs:usize,progress:&dyn SweepProgress)->Result<(),String> {
         if cancel.load(Ordering::Relaxed) {return Err("Calculo final cancelado".into());}
         let advance=|n:usize| {
             let completed=done.fetch_add(n,Ordering::Relaxed)+n;
@@ -1222,6 +1267,16 @@ impl SparseMaterial {
         cancel: &AtomicBool,
         progress: &AtomicUsize,
     ) -> Result<(), String> {
+        self.apply_operation_with_cutter_progress(cutter, segments, cancel, progress)
+    }
+
+    fn apply_operation_with_cutter_progress(
+        &mut self,
+        cutter: CutterSpec,
+        segments: &[CutSegment],
+        cancel: &AtomicBool,
+        progress: &dyn SweepProgress,
+    ) -> Result<(), String> {
         if self.cursor != 0.0 || !self.snapshots.is_empty()
             || (!self.operation_mode && !self.tiles.is_empty())
         {
@@ -1249,7 +1304,7 @@ impl SparseMaterial {
             let mut envelope_config = operation_config;
             envelope_config.height_budget_mib = scratch_mib;
             let mut envelope = Self::new(envelope_config)?;
-            match envelope.calculate_final(segments, cancel, progress) {
+            match envelope.calculate_final_progress(segments, cancel, progress) {
                 Ok(()) => return self.merge_operation_envelope(envelope, cancel),
                 // The direct COW sweep can fit when a full independent envelope
                 // cannot, especially if most of the material is already removed.
@@ -1352,7 +1407,7 @@ impl SparseMaterial {
     /// Final-only NC calculation with resolved tool intervals. All intervals
     /// run on a private candidate; the original field is never partially
     /// published. This result cannot be rewound by the mono-tool playback API.
-    /// Progress counts completed intervals' moves (not fractional intervals).
+    /// Progress estimates completed movement work across all tool intervals.
     pub fn calculate_final_program(
         &mut self,
         program: &MaterialProgram,
@@ -1387,14 +1442,18 @@ impl SparseMaterial {
             return Err("Intervalos de herramienta NC incompletos".into());
         }
         let mut candidate = Self::new(self.config)?;
-        let local_progress = AtomicUsize::new(0);
         for interval in program.intervals() {
             if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
             // Reuse the production incremental operation; its budget includes
             // both previous accumulated tiles and the current operation.
-            candidate.apply_operation_with_cutter(interval.cutter,
-                &segments[interval.range.clone()], cancel, &local_progress)?;
-            progress.store(interval.range.end, Ordering::Relaxed);
+            let interval_progress = IntervalProgress {
+                target: progress,
+                start: interval.range.start,
+                len: interval.range.len(),
+            };
+            candidate.apply_operation_with_cutter_progress(interval.cutter,
+                &segments[interval.range.clone()], cancel, &interval_progress)?;
+            progress.store(interval.range.end.min(segments.len().saturating_sub(1)), Ordering::Relaxed);
         }
         if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
         candidate.trim_snapshots()?;
@@ -1402,6 +1461,7 @@ impl SparseMaterial {
         candidate.cursor = segments.len() as f64;
         candidate.replayed_moves = segments.len();
         *self = candidate;
+        progress.store(segments.len(), Ordering::Relaxed);
         Ok(())
     }
 

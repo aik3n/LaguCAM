@@ -1,20 +1,75 @@
-//! UX-01E.2b: NC conjunto para operaciones con la misma herramienta fisica.
-//! No hay cambio automatico de herramienta ni simulacion multiherramienta.
+//! NC conjunto de operaciones activas. La simulacion usa procedencia CAM;
+//! las solicitudes T/M6 pertenecen exclusivamente al postprocesador.
 use crate::{
     post_ui::PostUi,
     project::{Project, cam_coordinates::WorkFrame, operations::OperationStatus},
     test_parallel::TestParallelPanel,
-    tools::cam_adapter::ToolSignature,
+    tools::{cam_adapter::{ToolSignature, signature_current}, model::ToolLibrary},
 };
 use cam_libre_visor::{
+    material_sim::CutterSpec,
     nc_contract::{NcDistanceMode, NcInitialState, NcSpindleMode, NcUnits},
     nc_interpreter::interpret_program,
     nc_post::{
-        GeneratedNc, PostBatchOperation, PostMove, PostProcessorProfile, generate_batch_program,
+        GeneratedNc, GeneratedBatchNc, PostBatchOperation, PostMove, PostProcessorProfile,
+        generate_batch_program_with_provenance,
     },
     toolpath_links::PlannedMoveKind,
 };
 use eframe::egui;
+
+#[derive(Clone, Debug, PartialEq)]
+struct BatchOperationStamp {
+    index: usize,
+    kind: crate::project::operations::OperationKind,
+    toolpath_id: Option<u64>,
+    signature: ToolSignature,
+    tool_number: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BatchSimulationStamp {
+    profile: PostProcessorProfile,
+    operations: Vec<BatchOperationStamp>,
+}
+
+impl BatchSimulationStamp {
+    fn capture(project: &Project, panel: &TestParallelPanel, library: &ToolLibrary,
+        profile: &PostProcessorProfile) -> Result<Self, String> {
+        let mut operations = Vec::new();
+        for (index, operation) in project.operations.items.iter().enumerate() {
+            if !operation.active { continue; }
+            if operation.status != OperationStatus::Ready {
+                return Err(format!("'{}': trayectoria CAM pendiente", operation.name));
+            }
+            let signature = panel.nc_tool_signature(index)
+                .ok_or_else(|| format!("'{}': resultado CAM no vigente", operation.name))?;
+            if !signature_current(library, operation.tool_id.as_deref(), &signature) {
+                return Err(format!("'{}': geometria de herramienta modificada", operation.name));
+            }
+            operations.push(BatchOperationStamp {
+                index, kind: operation.kind.clone(), toolpath_id: operation.toolpath_id,
+                signature, tool_number: operation.tool_number,
+            });
+        }
+        if operations.is_empty() { return Err("No hay operaciones activas".into()); }
+        Ok(Self { profile: profile.clone(), operations })
+    }
+
+    pub(crate) fn is_current(&self, project: &Project, panel: &TestParallelPanel,
+        library: &ToolLibrary, post: &PostUi) -> bool {
+        post.profiles_for_export().first().is_some_and(|profile| {
+            profile == &self.profile && Self::capture(project, panel, library, profile)
+                .is_ok_and(|current| &current == self)
+        })
+    }
+}
+
+pub(crate) struct BatchSimulationInput {
+    pub batch: GeneratedBatchNc,
+    pub cutters: Vec<CutterSpec>,
+    pub stamp: BatchSimulationStamp,
+}
 
 #[derive(Clone)]
 struct CombinedPreview {
@@ -44,11 +99,11 @@ impl NcBatchExportUi {
         self.message = "Vista previa invalidada: vuelve a generar el NC conjunto".into();
     }
 
-    fn generate_current(
+    fn build_batch(
         project: &Project,
         panel: &TestParallelPanel,
         profile: &PostProcessorProfile,
-    ) -> Result<CombinedPreview, String> {
+    ) -> Result<(GeneratedBatchNc, Vec<(usize, ToolSignature, Option<u32>)>), String> {
         let model = project.model.as_ref().ok_or("No hay modelo STL")?;
         let stock = project.stock.as_ref().ok_or("Define primero el bruto")?;
         let frame = WorkFrame::new(&project.origin, stock, &model.bounds)
@@ -139,8 +194,30 @@ impl NcBatchExportUi {
                 clearance_z_work_mm: clearances[i],
             })
             .collect();
-        let generated = generate_batch_program(profile, &specs)
+        let generated = generate_batch_program_with_provenance(profile, &specs)
             .map_err(|error| format!("Postprocesado conjunto: {error}"))?;
+        Ok((generated, identities))
+    }
+
+    pub(crate) fn simulation_input(project: &Project, panel: &TestParallelPanel,
+        library: &ToolLibrary, post: &PostUi) -> Result<BatchSimulationInput, String> {
+        let profiles = post.profiles_for_export();
+        let profile = profiles.first().ok_or("No hay postprocesador global disponible")?;
+        let stamp = BatchSimulationStamp::capture(project, panel, library, profile)?;
+        let mut cutters = Vec::with_capacity(stamp.operations.len());
+        for op in &stamp.operations {
+            let tool = library.get(&op.signature.tool_id).ok_or("Fresa CAM no disponible")?;
+            cutters.push(crate::material_ui::supported_spec(tool)
+                .ok_or("Geometria de fresa no valida para simulacion 2.5D")?);
+        }
+        let (batch, _) = Self::build_batch(project, panel, profile)?;
+        Ok(BatchSimulationInput { batch, cutters, stamp })
+    }
+
+    fn generate_current(project: &Project, panel: &TestParallelPanel,
+        profile: &PostProcessorProfile) -> Result<CombinedPreview, String> {
+        let (batch, identities) = Self::build_batch(project, panel, profile)?;
+        let generated = batch.into_nc();
         // Los eventos T y M6 solo representan solicitudes del programa;
         // interpretar el texto no equivale a simular el cambio fisico.
         let initial = NcInitialState {

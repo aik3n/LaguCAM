@@ -4,6 +4,7 @@
 //! El cursor se interpola entre endpoints del NC interpretado; no cambia el STL.
 
 use crate::{
+    cam_combined_nc::{BatchSimulationInput, BatchSimulationStamp},
     material_ui::MaterialUi,
     navigation::Projection,
     nc_tool_link::{evaluate_tool_link, trace_changes_tool},
@@ -23,6 +24,7 @@ use cam_libre_visor::{
         NcTrace, NcUnits,
     },
     nc_interpreter::interpret_program,
+    material_sim::{MaterialProgram, material_program_from_generated_batch},
 };
 use eframe::egui;
 use std::{
@@ -428,6 +430,8 @@ pub struct NcPlaybackUi {
     pub open: bool,
     compact_generated: bool,
     compact_progressive: bool,
+    batch_program: Option<std::sync::Arc<MaterialProgram>>,
+    batch_stamp: Option<BatchSimulationStamp>,
     /// Se incrementa en cada carga de texto NC; el texto no es editable directamente.
     nc_text_version: u64,
     source_path: Option<PathBuf>,
@@ -462,6 +466,8 @@ impl Default for NcPlaybackUi {
             open: false,
             compact_generated: false,
             compact_progressive: false,
+            batch_program: None,
+            batch_stamp: None,
             nc_text_version: 0,
             source_path: None,
             last_source_check: None,
@@ -499,7 +505,7 @@ impl NcPlaybackUi {
 
     /// Solo invalida el NC derivado de una trayectoria CAM; conserva archivos externos.
     pub fn invalidate_generated(&mut self) {
-        if self.source_tool.is_some() {
+        if self.source_tool.is_some() || self.batch_stamp.is_some() {
             self.clear();
             self.open = false;
         }
@@ -509,6 +515,8 @@ impl NcPlaybackUi {
         self.material_pending_since = None;
         self.compact_generated = false;
         self.compact_progressive = false;
+        self.batch_program = None;
+        self.batch_stamp = None;
         self.nc_text_version = self.nc_text_version.wrapping_add(1);
         self.last_source_check = None;
         self.verification = None;
@@ -577,7 +585,23 @@ impl NcPlaybackUi {
         }
     }
 
+    pub(crate) fn sync_batch_session(&mut self, project: &Project,
+        panel: &crate::test_parallel::TestParallelPanel, library: &ToolLibrary,
+        post: &crate::post_ui::PostUi) -> bool {
+        if self.batch_stamp.as_ref().is_some_and(|stamp|
+            !stamp.is_current(project, panel, library, post)) {
+            self.close_compact();
+            return true;
+        }
+        false
+    }
+
     fn invalidate_derived(&mut self, message: &str) {
+        if self.batch_stamp.is_some() {
+            self.close_compact();
+            self.message = message.into();
+            return;
+        }
         self.material_pending_since = None;
         self.material.clear(); // Cancela los calculos en segundo plano.
         self.verification = None;
@@ -647,6 +671,50 @@ impl NcPlaybackUi {
         {
             self.message = format!("No se pudo cambiar la simulacion: {error}");
         }
+        Ok(())
+    }
+
+    /// Interpret final combined NC once, resolving its cutters from CAM provenance.
+    /// Only the final material mode is available for this multi-tool session.
+    pub(crate) fn load_generated_batch(&mut self, input: BatchSimulationInput,
+        project: &Project) -> Result<(), String> {
+        let BatchSimulationInput { batch, cutters, stamp } = input;
+        let frame = Self::frame(project)?;
+        let model = project.model.as_ref().ok_or("No hay modelo STL")?;
+        let stock = project.stock.as_ref().ok_or("Define un bruto")?;
+        let (trace, program) = material_program_from_generated_batch(&batch, &cutters, |work_xyz| {
+            project.origin.work_to_model(stock, &model.bounds, work_xyz)
+                .map_err(|error| format!("Transformacion NC -> modelo: {error}"))
+        })?;
+        let moves = motion_list(&trace);
+        let timeline = MotionTimeline::from_motions(&moves)?;
+        let identity = PlaybackSession::capture(project, self.source_path.as_deref(),
+            self.nc_text_version.wrapping_add(1))?;
+        let nc = batch.into_nc();
+        let total = moves.len();
+        let program = std::sync::Arc::new(program);
+        self.clear();
+        self.open = false;
+        if let Err(error) = self.material.prepare_batch_final(project, std::sync::Arc::clone(&program)) {
+            self.clear();
+            return Err(error);
+        }
+        self.initial_xyz = nc.required_first_move_position_work_mm;
+        self.initial_confirmed = true;
+        self.nc_text = nc.text;
+        self.source_name = "NC conjunto de LaguCAM".into();
+        self.playback = Some(Playback {
+            stops: program_stops(&trace), trace, moves, timeline, frame, identity,
+        });
+        self.batch_program = Some(program);
+        self.batch_stamp = Some(stamp);
+        self.compact_generated = true;
+        self.compact_progressive = false;
+        self.visible = false; // final material without the trajectory overlay
+        self.show_cutter = false;
+        self.playhead = total as f64;
+        self.last_source_check = Some(Instant::now());
+        self.open = true;
         Ok(())
     }
 
@@ -736,7 +804,9 @@ impl NcPlaybackUi {
                     .show(ui, |ui| {
                         ui.set_width(panel_width);
                         ui.horizontal(|ui| {
-                            ui.strong("Simulacion orientativa");
+                            ui.strong(if self.batch_program.is_some() {
+                                "Simulacion final conjunta"
+                            } else { "Simulacion orientativa" });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if crate::icons::button(ui, crate::icons::CLOSE, true, "Cerrar simulacion").clicked() {
                                     close = true;
@@ -747,6 +817,7 @@ impl NcPlaybackUi {
                             ui.label("Paso XY");
                             spacing_changed = self.material.spacing_selector(ui);
                         });
+                        if self.batch_program.is_none() {
                         let ready = self.material.progressive_ready();
                         ui.horizontal(|ui| {
                             if crate::icons::button(ui, crate::icons::START, true, "Volver al bruto inicial y pausar").clicked() {
@@ -793,6 +864,9 @@ impl NcPlaybackUi {
                                 ui.small(format!("Pausa programada (M0) · linea {line}"));
                             }
                         }
+                        } else {
+                            ui.small("Resultado acumulado 2.5D; no verifica la maquina.");
+                        }
                         let status = self.material.compact_status();
                         if status.contains("ERROR") || status.contains("Fresa o bruto modificado") {
                             ui.colored_label(egui::Color32::RED, status);
@@ -824,12 +898,16 @@ impl NcPlaybackUi {
             self.playing = false;
             self.last_update = None;
             self.show_cutter = selected_progressive;
-            let result = match self.playback.as_ref() {
-                Some(pb) if selected_progressive => {
-                    self.material.prepare_progressive_compact(project, library, &pb.trace)
+            let result = if let Some(program) = &self.batch_program {
+                self.material.prepare_batch_final(project, std::sync::Arc::clone(program))
+            } else {
+                match self.playback.as_ref() {
+                    Some(pb) if selected_progressive => {
+                        self.material.prepare_progressive_compact(project, library, &pb.trace)
+                    }
+                    Some(pb) => self.material.prepare_compact(project, library, &pb.trace),
+                    None => Err("No hay programa NC interpretado".into()),
                 }
-                Some(pb) => self.material.prepare_compact(project, library, &pb.trace),
-                None => Err("No hay programa NC interpretado".into()),
             };
             self.compact_progressive = selected_progressive;
             if let Err(error) = result {

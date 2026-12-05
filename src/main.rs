@@ -973,7 +973,7 @@ impl App {
             });
         });
     }
-    /// Una sola operacion; el conjunto se integrara sin simular concatenaciones.
+    /// Comandos sobre una sola operacion; el conjunto tiene su propia cola.
     fn execute_ready_cam_command(
         &mut self,
         command: project_ui::OperationCommand,
@@ -998,7 +998,7 @@ impl App {
             OperationCommand::CalculateAll => {
                 Err("El calculo conjunto requiere su propia cola".into())
             }
-            OperationCommand::GenerateAllNc => {
+            OperationCommand::GenerateAllNc | OperationCommand::SimulateAll => {
                 Err("La generacion conjunta no corresponde a una operacion individual".into())
             }
             OperationCommand::GenerateNc(_) => {
@@ -1041,11 +1041,14 @@ impl App {
             }
             return;
         }
-        if command == OperationCommand::CalculateAll {
+        if matches!(command, OperationCommand::CalculateAll | OperationCommand::SimulateAll) {
+            let simulate = command == OperationCommand::SimulateAll;
             if self.project.selection != project::selection::Selection::Operations {
                 self.message = "ERROR: Selecciona el nodo Operaciones".into();
+            } else if simulate && self.nc_playback_ui.simulation_open() {
+                self.message = "ERROR: Cierra la simulacion anterior".into();
             } else {
-                self.start_batch_calculation(ctx);
+                self.start_batch_calculation(ctx, simulate);
             }
             return;
         }
@@ -1132,7 +1135,17 @@ impl App {
         }
     }
 
-    fn start_batch_calculation(&mut self, ctx: &egui::Context) {
+    fn start_batch_simulation(&mut self) -> Result<(), String> {
+        if self.nc_playback_ui.simulation_open() {
+            return Err("Cierra la simulacion anterior".into());
+        }
+        let input = cam_combined_nc::NcBatchExportUi::simulation_input(
+            &self.project, &self.test_parallel, &self.tool_library, &self.post_ui,
+        )?;
+        self.nc_playback_ui.load_generated_batch(input, &self.project)
+    }
+
+    fn start_batch_calculation(&mut self, ctx: &egui::Context, simulate_after: bool) {
         if self.busy()
             || self.batch_calculation.is_some()
             || self.test_parallel.calculation_running()
@@ -1145,10 +1158,11 @@ impl App {
             self.message = "ERROR: Abre primero un modelo STL para calcular las operaciones".into();
             return;
         }
-        let Some(batch) = cam_batch::BatchCalculation::from_project(&self.project) else {
+        let Some(mut batch) = cam_batch::BatchCalculation::from_project(&self.project) else {
             self.message = "Calculo conjunto: no hay operaciones activas".into();
             return;
         };
+        batch.simulate_after = simulate_after;
         self.batch_calculation = Some(batch);
         self.continue_batch_calculation(ctx);
     }
@@ -1239,6 +1253,12 @@ impl App {
                 "Calculo conjunto terminado: {ready}/{} listas ({} nuevas, {} reutilizadas, {} desactivadas)",
                 batch.total, batch.calculated, batch.reused, batch.skipped
             );
+        }
+        if batch.simulate_after && batch.errors.is_empty() {
+            match self.start_batch_simulation() {
+                Ok(()) => self.message = "Calculando simulacion final conjunta".into(),
+                Err(error) => self.message = format!("ERROR: {error}"),
+            }
         }
         ctx.request_repaint();
     }
@@ -1795,6 +1815,11 @@ impl eframe::App for App {
         self.test_parallel.poll(ui.ctx(), &mut self.project);
         self.resume_pending_cam_command();
         self.continue_batch_calculation(ui.ctx());
+        if self.nc_playback_ui.sync_batch_session(
+            &self.project, &self.test_parallel, &self.tool_library, &self.post_ui,
+        ) {
+            self.message = "ERROR: Simulacion conjunta invalidada; han cambiado las operaciones, herramientas o el postprocesador".into();
+        }
         self.nc_playback_ui.sync_session(
             &self.project,
             &self.tool_library,

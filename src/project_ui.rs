@@ -79,6 +79,7 @@ pub enum OperationCommand {
     Calculate(usize),
     CalculateAll,
     GenerateAllNc,
+    SimulateAll,
     GenerateNc(usize),
     Simulate(usize),
 }
@@ -87,7 +88,7 @@ impl OperationCommand {
     pub fn index(self) -> Option<usize> {
         match self {
             Self::Calculate(index) | Self::GenerateNc(index) | Self::Simulate(index) => Some(index),
-            Self::CalculateAll | Self::GenerateAllNc => None,
+            Self::CalculateAll | Self::GenerateAllNc | Self::SimulateAll => None,
         }
     }
 
@@ -96,6 +97,7 @@ impl OperationCommand {
             Self::Calculate(_) => Self::Calculate(index),
             Self::CalculateAll => Self::CalculateAll,
             Self::GenerateAllNc => Self::GenerateAllNc,
+            Self::SimulateAll => Self::SimulateAll,
             Self::GenerateNc(_) => Self::GenerateNc(index),
             Self::Simulate(_) => Self::Simulate(index),
         }
@@ -127,13 +129,16 @@ pub fn operation_commands(
             }
             if ui
                 .add_enabled(active > 0, egui::Button::new("Generar NC"))
-                .on_hover_text("Generar un programa NC con las operaciones activas; se requiere una sola herramienta fisica")
+                .on_hover_text("Generar un programa NC con las operaciones activas")
                 .clicked()
             {
                 command = Some(OperationCommand::GenerateAllNc);
             }
-            ui.add_enabled(false, egui::Button::new("Simular"))
-                .on_hover_text("Disponible tras generar el NC conjunto");
+            if ui.add_enabled(active > 0 && !simulation_open, egui::Button::new("Simular"))
+                .on_hover_text("Simular el material final acumulado de las operaciones activas")
+                .clicked() {
+                command = Some(OperationCommand::SimulateAll);
+            }
         });
         if active == 0 {
             ui.small("No hay operaciones activas.");

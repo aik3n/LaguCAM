@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 
 pub struct BatchCalculation {
     pub queued: VecDeque<usize>,
+    pub simulate_after: bool,
     pub current: Option<usize>,
     pub total: usize,
     pub calculated: usize,
@@ -27,6 +28,7 @@ impl BatchCalculation {
         }
         Some(Self {
             total: queued.len(),
+            simulate_after: false,
             queued,
             current: None,
             calculated: 0,

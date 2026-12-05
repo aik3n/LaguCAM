@@ -244,6 +244,7 @@ pub struct GeneratedBatchNc {
 
 impl GeneratedBatchNc {
     pub fn nc(&self) -> &GeneratedNc { &self.nc }
+    pub fn into_nc(self) -> GeneratedNc { self.nc }
     pub fn spans(&self) -> &[NcOperationSpan] { &self.spans }
 }
 

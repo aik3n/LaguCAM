@@ -12,7 +12,7 @@ use cam_libre_visor::sparse_material::MaterialRegion;
 use cam_libre_visor::cam_geometry::tool_profile::CutterGeometry;
 use cam_libre_visor::{
     material_sim::{
-        CutSegment, CutterShape, CutterSpec, MaterialHeightfield, StockBox, segments_from_trace,
+        CutSegment, CutterShape, CutterSpec, MaterialHeightfield, MaterialProgram, StockBox, segments_from_trace,
     },
     nc_contract::NcTrace,
     sparse_material::{SparseConfig, SparseMaterial},
@@ -92,7 +92,7 @@ impl Default for MaterialUi {
     }
 }
 
-fn supported_spec(tool: &Tool) -> Option<CutterSpec> {
+pub(crate) fn supported_spec(tool: &Tool) -> Option<CutterSpec> {
     let shape = match &tool.geometry {
         ToolGeometry::Flat { .. } => CutterShape::Flat,
         ToolGeometry::BallNose { .. } => CutterShape::Ball,
@@ -126,6 +126,50 @@ impl MaterialUi {
         self.use_sparse = true;
         self.visible = true;
         self.start_impl(project, library, trace, true)
+    }
+
+    /// Final accumulated NC: the program already owns resolved cutter intervals.
+    /// No single-tool snapshot is used; the parent session owns all dependencies.
+    pub(crate) fn prepare_batch_final(&mut self, project: &Project,
+        program: Arc<MaterialProgram>) -> Result<(), String> {
+        let stock = project.stock.as_ref().ok_or("Define un bruto")?;
+        let stock_spec = StockBox { min_mm: stock.min, size_mm: stock.size };
+        stock_spec.validate()?;
+        let cutter = program.intervals().first().ok_or("NC conjunto sin herramientas")?.cutter;
+        let total = program.segments().len();
+        if total == 0 { return Err("NC conjunto sin movimientos".into()); }
+        self.clear();
+        self.selected_tool_id = None;
+        self.use_sparse = true;
+        self.visible = true;
+        self.final_only = true;
+        let spacing_mm = self.spacing_mm;
+        let budget_mib = self.history_budget_mib;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicUsize::new(0));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_progress = Arc::clone(&progress);
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new().name("lagucam-heightfield-batch".into())
+            .spawn(move || {
+                let result = (|| -> Result<MaterialResult, String> {
+                    let mut field = SparseMaterial::new(SparseConfig {
+                        stock: stock_spec, cutter, spacing_mm, checkpoint_every: 25,
+                        max_checkpoints: 4, height_budget_mib: budget_mib,
+                    })?;
+                    let nodes = field.cells()[0].checked_mul(field.cells()[1])
+                        .ok_or("Rejilla XY demasiado grande")?;
+                    if nodes > 32_000_000 {
+                        return Err(format!("El bruto requiere {nodes} alturas; el visor admite 32 millones. Aumenta el paso XY."));
+                    }
+                    field.calculate_final_program(&program, &worker_cancel, &worker_progress)?;
+                    Ok(MaterialResult::Sparse(field, Vec::new()))
+                })();
+                let _ = tx.send(result);
+            }).map_err(|error| format!("No se pudo iniciar simulacion: {error}"))?;
+        self.job = Some(MaterialJob { rx, cancel, progress, total });
+        self.message = "Calculando material acumulado desde el NC definitivo".into();
+        Ok(())
     }
 
     /// Cambia al motor G3 de reproduccion, partiendo de un bruto intacto.
