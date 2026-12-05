@@ -177,6 +177,7 @@ struct Settings {
     geometry: GeometrySettings,
     memory: MemorySettings,
     dynamic_lod: bool,
+    show_planner_links: bool,
 }
 
 impl Default for Settings {
@@ -188,6 +189,7 @@ impl Default for Settings {
             geometry: GeometrySettings::default(),
             memory: MemorySettings::default(),
             dynamic_lod: true,
+            show_planner_links: true,
         }
     }
 }
@@ -245,6 +247,17 @@ impl Options {
 
     pub fn dynamic_lod(&self) -> bool {
         self.settings.dynamic_lod
+    }
+
+    pub fn show_planner_links(&self) -> bool {
+        self.settings.show_planner_links
+    }
+
+    pub fn set_show_planner_links(&mut self, value: bool) {
+        if self.settings.show_planner_links != value {
+            self.settings.show_planner_links = value;
+            self.save();
+        }
     }
 
     pub fn geometry_step_mm(&self) -> Option<f64> {
@@ -482,6 +495,18 @@ mod tests {
     }
 
     #[test]
+    fn planner_links_default_visible_and_persist_hidden() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(settings.show_planner_links);
+        assert!(Settings::default().show_planner_links);
+        settings.show_planner_links = false;
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(!restored.show_planner_links);
+    }
+
+    #[test]
     fn default_theme_is_dark() {
         assert_eq!(Settings::default().theme, Theme::Dark);
     }
@@ -496,6 +521,7 @@ mod tests {
                 geometry: GeometrySettings::default(),
                 memory: MemorySettings::default(),
                 dynamic_lod: true,
+                show_planner_links: true,
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();
@@ -547,6 +573,7 @@ mod tests {
                 geometry: GeometrySettings::default(),
                 memory: MemorySettings::default(),
                 dynamic_lod: true,
+                show_planner_links: true,
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();

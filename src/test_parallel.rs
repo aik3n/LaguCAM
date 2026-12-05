@@ -2557,6 +2557,7 @@ impl TestParallelPanel {
         rect: egui::Rect,
         model: &ModelReference,
         project: &Project,
+        show_planner_links: bool,
         yaw: f32,
         pitch: f32,
         zoom: f32,
@@ -2631,16 +2632,179 @@ impl TestParallelPanel {
                 }
             }
         }
+        if show_planner_links {
+            let links = planner_preview_links(project, |index| {
+                let (path, _) = self.nc_result(index)?;
+                let (first, last) = operation_marker_positions(path)?;
+                if first[2] != path.clearance_z || last[2] != path.clearance_z {
+                    return None;
+                }
+                Some((first, last))
+            });
+            let green = egui::Color32::from_rgb(40, 220, 95);
+            for (from, to) in links {
+                if let (Some(a), Some(b)) = (project_point(from), project_point(to)) {
+                    painter.line_segment([a, b], egui::Stroke::new(2.2, green));
+                }
+            }
+        }
         painter.text(
             rect.left_top() + egui::vec2(12.0, 64.0),
             egui::Align2::LEFT_TOP,
             format!(
-                "PARALELO TEST · {} operaciones · G0 propuesto AZUL · aproximacion/corte/retirada ROJO · NO ejecutar",
-                self.results.len()
+                "PARALELO TEST · {} operaciones · G0 AZUL · aproximacion/corte/retirada ROJO{} · NO ejecutar",
+                self.results.len(),
+                if show_planner_links { " · enlaces VERDES" } else { "" }
             ),
             egui::FontId::monospace(12.0),
             egui::Color32::WHITE,
         );
+    }
+}
+
+/// Proyecta los enlaces neutrales del planificador sin copiar trayectorias CAM.
+/// Solo consume extremos de operaciones activas y listas, en orden de proyecto.
+/// Una activa pendiente interrumpe la cadena: no se inventan saltos sobre ella.
+/// La visibilidad individual no cambia el plan; la capa tiene su propio control.
+fn planner_preview_links(
+    project: &Project,
+    mut endpoints: impl FnMut(usize) -> Option<([f64; 3], [f64; 3])>,
+) -> Vec<([f64; 3], [f64; 3])> {
+    let (Some(model), Some(stock)) = (&project.model, &project.stock) else {
+        return Vec::new();
+    };
+    let Ok(frame) = WorkFrame::new(&project.origin, stock, &model.bounds) else {
+        return Vec::new();
+    };
+    let mut links = Vec::new();
+    let mut previous: Option<[f64; 3]> = None;
+    for (index, operation) in project.operations.items.iter().enumerate() {
+        if !operation.active {
+            continue;
+        }
+        if operation.status != OperationStatus::Ready {
+            previous = None;
+            continue;
+        }
+        let current = endpoints(index).and_then(|(first, last)| {
+            // Mismo contrato que el NC conjunto: inicio y fin en despeje.
+            if first[2] != last[2] {
+                return None;
+            }
+            Some((
+                frame.model_to_work(first).ok()?,
+                frame.model_to_work(last).ok()?,
+            ))
+        });
+        let Some((first, last)) = current else {
+            previous = None;
+            continue;
+        };
+        if let Some(from) = previous {
+            let planned = cam_libre_visor::cam_plan::transition(from, first, from[2], first[2]);
+            for movement in planned.into_iter().flatten() {
+                let Ok(a) =
+                    project
+                        .origin
+                        .work_to_model(stock, &model.bounds, movement.from_work_mm)
+                else {
+                    continue;
+                };
+                let Ok(b) = project
+                    .origin
+                    .work_to_model(stock, &model.bounds, movement.to_work_mm)
+                else {
+                    continue;
+                };
+                links.push((a, b));
+            }
+        }
+        previous = Some(last);
+    }
+    links
+}
+
+#[cfg(test)]
+mod planner_preview_tests {
+    use super::*;
+
+    fn fixture() -> (Project, [([f64; 3], [f64; 3]); 3]) {
+        let mut project = Project::default();
+        let bounds = Bounds {
+            min: [0.0; 3],
+            max: [10.0; 3],
+        };
+        project.model = Some(ModelReference {
+            name: "links.stl".into(),
+            bounds,
+            raw_bounds: bounds,
+            triangles: 1,
+            size_bytes: 134,
+        });
+        project.stock = Some(crate::project::stock::Stock::from_bounds(&bounds));
+        for _ in 0..3 {
+            let i = project.operations.add_new().unwrap();
+            project.operations.items[i].status = OperationStatus::Ready;
+            project.operations.items[i].active = true;
+        }
+        (
+            project,
+            [
+                ([0.0, 1.0, 20.0], [1.0, 1.0, 20.0]),
+                ([3.0, 3.0, 20.0], [4.0, 3.0, 20.0]),
+                ([6.0, 6.0, 20.0], [7.0, 6.0, 20.0]),
+            ],
+        )
+    }
+
+    #[test]
+    fn links_follow_active_order_not_individual_visibility() {
+        let (mut project, mut ends) = fixture();
+        let expected = vec![(ends[0].1, ends[1].0), (ends[1].1, ends[2].0)];
+        assert_eq!(planner_preview_links(&project, |i| Some(ends[i])), expected);
+        project.operations.items[1].visible = false;
+        assert_eq!(planner_preview_links(&project, |i| Some(ends[i])), expected);
+        project.operations.items[1].active = false;
+        assert_eq!(
+            planner_preview_links(&project, |i| Some(ends[i])),
+            vec![(ends[0].1, ends[2].0)]
+        );
+        project.operations.items[1].active = true;
+        assert!(project.operations.move_item(1, 2));
+        ends.swap(1, 2);
+        assert_eq!(
+            planner_preview_links(&project, |i| Some(ends[i])),
+            vec![(ends[0].1, ends[1].0), (ends[1].1, ends[2].0)]
+        );
+    }
+
+    #[test]
+    fn pending_missing_and_coincident_endpoints_do_not_invent_links() {
+        let (mut project, mut ends) = fixture();
+        project.operations.items[1].status = OperationStatus::NotCalculated;
+        assert!(planner_preview_links(&project, |i| Some(ends[i])).is_empty());
+        project.operations.items[1].status = OperationStatus::Ready;
+        assert!(planner_preview_links(&project, |i| (i != 1).then_some(ends[i])).is_empty());
+        ends[1].0 = ends[0].1;
+        ends[2].0 = ends[1].1;
+        assert!(planner_preview_links(&project, |i| Some(ends[i])).is_empty());
+    }
+
+    #[test]
+    fn preview_links_survive_yaw_but_not_unsupported_tilt() {
+        let (mut project, ends) = fixture();
+        project.origin.rotation_degrees[2] = 37.0;
+        let links = planner_preview_links(&project, |i| Some(ends[i]));
+        let expected = [(ends[0].1, ends[1].0), (ends[1].1, ends[2].0)];
+        assert_eq!(links.len(), expected.len());
+        for ((a, b), (x, y)) in links.into_iter().zip(expected) {
+            for i in 0..3 {
+                assert!((a[i] - x[i]).abs() < 1e-10);
+                assert!((b[i] - y[i]).abs() < 1e-10);
+            }
+        }
+        project.origin.rotation_degrees[0] = 15.0;
+        assert!(planner_preview_links(&project, |i| Some(ends[i])).is_empty());
     }
 }
 

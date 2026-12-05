@@ -959,6 +959,16 @@ impl App {
                 }
             });
             ui.menu_button("Vista", |ui| {
+                let mut show_links = self.options.show_planner_links();
+                if ui
+                    .checkbox(&mut show_links, "Mostrar enlaces")
+                    .on_hover_text("Enlaces del planificador entre operaciones activas calculadas")
+                    .changed()
+                {
+                    self.options.set_show_planner_links(show_links);
+                    ui.ctx().request_repaint();
+                }
+                ui.separator();
                 if ui
                     .add_enabled(
                         self.test_parallel.has_calculation_report()
@@ -1796,6 +1806,7 @@ impl App {
                 rect,
                 model,
                 &self.project,
+                self.options.show_planner_links(),
                 yaw,
                 pitch,
                 distance,
@@ -2048,6 +2059,7 @@ impl eframe::App for App {
             }
             self.nc_export_ui.operation_reordered();
             self.nc_batch_export.invalidate();
+            ui.ctx().request_repaint();
             if let Some(command) = self.pending_cam_command {
                 self.pending_cam_command = command
                     .index()

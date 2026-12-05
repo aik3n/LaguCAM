@@ -53,7 +53,9 @@ fn rapid(from: [f64; 3], to: [f64; 3]) -> Option<CamMove> {
 /// El postprocesador comprueba previamente que los extremos de las trayectorias
 /// del lote coinciden con sus alturas de despeje. El enlace sigue siendo
 /// geometrico: NO certifica ausencia de colisiones con bruto o fijaciones.
-fn transition(
+/// Los extremos y despejes deben estar validados, en coordenadas de trabajo.
+/// Compartido por el plan de NC y la previsualizacion neutral del visor.
+pub fn transition(
     previous: [f64; 3],
     target: [f64; 3],
     previous_clearance_z: f64,

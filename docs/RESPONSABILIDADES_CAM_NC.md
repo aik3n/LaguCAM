@@ -56,7 +56,7 @@ Este documento especifica **responsabilidades**, no certifica su cumplimiento fu
 - Presenta incidencias **en contexto**, con severidad clara y sin duplicaciones innecesarias.
 - Un **error real** bloquea solo la acción afectada; las advertencias informan sin requerir aceptación genérica de riesgos.
 - No exige casillas de reconocimiento para generar/exportar NC; las casillas **funcionales** (activar/ocultar operación) sí son válidas.
-- La **visibilidad** de una operación es independiente de su **activación** y de la inclusión en NC.
+- La **visibilidad** de una operación es independiente de su **activación** y de la inclusión en NC. Los enlaces neutrales se muestran en verde mediante el mismo planificador, con control global independiente; una activa pendiente interrumpe la cadena visible. El dibujo no representa desplazamientos iniciales desconocidos, movimientos nulos ni redondeo del NC definitivo.
 
 ## C9. Operador
 
