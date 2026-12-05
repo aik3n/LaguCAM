@@ -1,7 +1,9 @@
 //! Ejecucion asicrona del barrido NC; la interfaz nunca llama a SparseMaterial::seek.
 use cam_libre_visor::{
     material_sim::{CutSegment, MaterialProgram},
-    sparse_material::{MaterialRegion, SparseMaterial, ValidatedPlaybackSegments, ValidatedPlaybackProgram},
+    sparse_material::{
+        MaterialRegion, SparseMaterial, ValidatedPlaybackProgram, ValidatedPlaybackSegments,
+    },
 };
 use std::{
     sync::{
@@ -19,14 +21,20 @@ const BATCH_BUDGET: Duration = Duration::from_millis(25);
 const MAX_BATCH_MOVES: usize = 256;
 
 fn batch_target(previous: f64, target: f64, batch: usize) -> f64 {
-    if target <= previous { return target; } // explicit rewind keeps existing semantics
+    if target <= previous {
+        return target;
+    } // explicit rewind keeps existing semantics
     target.min(previous.floor() + batch.max(1) as f64)
 }
 
 fn next_batch(batch: usize, elapsed: Duration) -> usize {
-    if elapsed > BATCH_BUDGET { (batch / 2).max(1) }
-    else if elapsed < BATCH_BUDGET / 2 { (batch * 2).min(MAX_BATCH_MOVES) }
-    else { batch }
+    if elapsed > BATCH_BUDGET {
+        (batch / 2).max(1)
+    } else if elapsed < BATCH_BUDGET / 2 {
+        (batch * 2).min(MAX_BATCH_MOVES)
+    } else {
+        batch
+    }
 }
 
 pub struct MaterialFrame {
@@ -43,11 +51,13 @@ pub struct SparseRuntime {
 enum PlaybackInput {
     Single(Vec<CutSegment>),
     Batch(Arc<MaterialProgram>),
+    BatchInterval(Arc<MaterialProgram>, usize),
 }
 
 enum ValidatedInput {
     Single(ValidatedPlaybackSegments),
     Batch(ValidatedPlaybackProgram),
+    BatchInterval(ValidatedPlaybackProgram, usize),
 }
 
 impl ValidatedInput {
@@ -55,18 +65,29 @@ impl ValidatedInput {
         match input {
             PlaybackInput::Single(s) => ValidatedPlaybackSegments::new(s).map(Self::Single),
             PlaybackInput::Batch(p) => ValidatedPlaybackProgram::new(p).map(Self::Batch),
+            PlaybackInput::BatchInterval(p, operation) => {
+                let validated = ValidatedPlaybackProgram::new(p)?;
+                if validated.interval_len(operation).is_none() {
+                    return Err("Operacion NC fuera de rango".into());
+                }
+                Ok(Self::BatchInterval(validated, operation))
+            }
         }
     }
     fn contains_cursor(&self, cursor: f64) -> bool {
         match self {
             Self::Single(s) => s.contains_cursor(cursor),
             Self::Batch(p) => p.contains_cursor(cursor),
+            Self::BatchInterval(p, i) => p
+                .interval_len(*i)
+                .is_some_and(|len| cursor.is_finite() && (0.0..=len as f64).contains(&cursor)),
         }
     }
     fn seek(&self, field: &mut SparseMaterial, cursor: f64) -> Result<(), String> {
         match self {
             Self::Single(s) => field.seek_validated(s, cursor),
             Self::Batch(p) => field.seek_program(p, cursor),
+            Self::BatchInterval(p, i) => field.seek_program_interval(p, *i, cursor),
         }
     }
 }
@@ -78,6 +99,14 @@ impl SparseRuntime {
 
     pub fn new_batch(field: SparseMaterial, program: Arc<MaterialProgram>) -> Result<Self, String> {
         Self::spawn(field, PlaybackInput::Batch(program))
+    }
+
+    pub fn new_batch_interval(
+        field: SparseMaterial,
+        program: Arc<MaterialProgram>,
+        operation: usize,
+    ) -> Result<Self, String> {
+        Self::spawn(field, PlaybackInput::BatchInterval(program, operation))
     }
 
     fn spawn(mut field: SparseMaterial, input: PlaybackInput) -> Result<Self, String> {
@@ -202,6 +231,9 @@ mod tests {
         assert_eq!(next_batch(8, Duration::from_millis(50)), 4);
         assert_eq!(next_batch(1, Duration::from_millis(50)), 1);
         assert_eq!(next_batch(8, Duration::from_millis(5)), 16);
-        assert_eq!(next_batch(MAX_BATCH_MOVES, Duration::from_millis(5)), MAX_BATCH_MOVES);
+        assert_eq!(
+            next_batch(MAX_BATCH_MOVES, Duration::from_millis(5)),
+            MAX_BATCH_MOVES
+        );
     }
 }

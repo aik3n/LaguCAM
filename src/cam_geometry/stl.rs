@@ -552,8 +552,11 @@ impl FileBvh {
         self.g16_budget = None;
     }
 
-    pub(crate) fn prepare_reuse(&mut self, cache_bytes: usize, budget: usize)
-        -> Result<G16MemoryEstimate, StlBvhError> {
+    pub(crate) fn prepare_reuse(
+        &mut self,
+        cache_bytes: usize,
+        budget: usize,
+    ) -> Result<G16MemoryEstimate, StlBvhError> {
         self.check_source()?;
         self.release_read_cache();
         self.configure_g16_auto_cache(cache_bytes, budget)
@@ -568,30 +571,46 @@ impl FileBvh {
         total_budget: usize,
     ) -> Result<(Vec<Self>, G16MemoryEstimate), StlBvhError> {
         if count == 0 || count > 8 || self.g16_budget != Some(total_budget) {
-            return Err(StlBvhError::InvalidStl("Presupuesto o numero de trabajadores P04 invalido"));
+            return Err(StlBvhError::InvalidStl(
+                "Presupuesto o numero de trabajadores P04 invalido",
+            ));
         }
         if count == 1 {
-            let memory = self.g16_memory_estimate().ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
+            let memory = self
+                .g16_memory_estimate()
+                .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
             return Ok((vec![self], memory));
         }
         #[cfg(not(windows))]
         {
             let _ = cache_bytes;
-            return Err(StlBvhError::InvalidStl("P04 requiere reapertura protegida Windows"));
+            return Err(StlBvhError::InvalidStl(
+                "P04 requiere reapertura protegida Windows",
+            ));
         }
         #[cfg(windows)]
         {
-            use std::os::windows::io::{AsRawHandle, FromRawHandle};
             use std::ffi::c_void;
+            use std::os::windows::io::{AsRawHandle, FromRawHandle};
             #[link(name = "kernel32")]
             unsafe extern "system" {
-                fn ReOpenFile(handle: *mut c_void, access: u32, share: u32, flags: u32) -> *mut c_void;
+                fn ReOpenFile(
+                    handle: *mut c_void,
+                    access: u32,
+                    share: u32,
+                    flags: u32,
+                ) -> *mut c_void;
             }
             self.check_source()?;
             let index_bytes = self.allocated_bytes();
-            let per_worker_budget = index_bytes.checked_add(
-                total_budget.checked_sub(index_bytes).ok_or(StlBvhError::ArithmeticRange)? / count,
-            ).ok_or(StlBvhError::ArithmeticRange)?;
+            let per_worker_budget = index_bytes
+                .checked_add(
+                    total_budget
+                        .checked_sub(index_bytes)
+                        .ok_or(StlBvhError::ArithmeticRange)?
+                        / count,
+                )
+                .ok_or(StlBvhError::ArithmeticRange)?;
             let cache_share = cache_bytes / count;
             self.configure_g16_auto_cache(cache_share, per_worker_budget)?;
             let mut workers = Vec::with_capacity(count);
@@ -625,13 +644,20 @@ impl FileBvh {
                 configured_budget_bytes: total_budget,
             };
             for worker in &workers {
-                let m = worker.g16_memory_estimate().ok_or(StlBvhError::ArithmeticRange)?;
+                let m = worker
+                    .g16_memory_estimate()
+                    .ok_or(StlBvhError::ArithmeticRange)?;
                 memory.cache_payload_limit_bytes += m.cache_payload_limit_bytes;
                 memory.cache_table_allowance_bytes += m.cache_table_allowance_bytes;
                 memory.temporary_allowance_bytes += m.temporary_allowance_bytes;
-                memory.accounted_bytes = memory.accounted_bytes.checked_add(
-                    m.accounted_bytes.checked_sub(index_bytes).ok_or(StlBvhError::ArithmeticRange)?
-                ).ok_or(StlBvhError::ArithmeticRange)?;
+                memory.accounted_bytes = memory
+                    .accounted_bytes
+                    .checked_add(
+                        m.accounted_bytes
+                            .checked_sub(index_bytes)
+                            .ok_or(StlBvhError::ArithmeticRange)?,
+                    )
+                    .ok_or(StlBvhError::ArithmeticRange)?;
             }
             if memory.accounted_bytes > total_budget {
                 return Err(StlBvhError::InvalidStl("Presupuesto global P04 excedido"));
@@ -777,9 +803,10 @@ impl FileBvh {
                 if sample.count != 0 {
                     // P02: conservar los bloques entre consultas pequenas.
                     // El lote sigue ordenado por ID y se reduce en orden BVH.
-                    let cache = self.block_cache.as_mut().ok_or(
-                        StlBvhError::InvalidStl("Configure antes G16"),
-                    )?;
+                    let cache = self
+                        .block_cache
+                        .as_mut()
+                        .ok_or(StlBvhError::InvalidStl("Configure antes G16"))?;
                     g15_process_batch(
                         &mut self.source,
                         self.index.records.len(),
@@ -1083,19 +1110,27 @@ impl FileBvh {
     /// Las cotas superiores de Z del indice se comparan con una cota inferior
     /// de un contacto ya encontrado; nunca se descarta por una estimacion optimista.
     pub(super) fn query_profile_cancelable(
-        &mut self, x: f64, y: f64, profile: &CutterProfile, cancel: &AtomicBool,
+        &mut self,
+        x: f64,
+        y: f64,
+        profile: &CutterProfile,
+        cancel: &AtomicBool,
     ) -> Result<(Option<f64>, FileQueryStats, G15IoStats), StlBvhError> {
         g17_check_cancel(Some(cancel))?;
         let radius = profile.radius();
         if !x.is_finite() || !y.is_finite() || !radius.is_finite() || radius <= 0.0 {
             return Err(ContactError::InvalidInput.into());
         }
-        if !(radius * radius).is_finite() { return Err(StlBvhError::ArithmeticRange); }
+        if !(radius * radius).is_finite() {
+            return Err(StlBvhError::ArithmeticRange);
+        }
         self.check_source()?;
         if self.g16_budget.is_none() {
             return Err(StlBvhError::InvalidStl("Configure antes la cache BVH"));
         }
-        let mut cache = self.block_cache.take()
+        let mut cache = self
+            .block_cache
+            .take()
             .ok_or(StlBvhError::InvalidStl("Configure antes la cache BVH"))?;
         let result = self.query_profile_with_cache(x, y, profile, &mut cache, cancel);
         self.block_cache = Some(cache);
@@ -1103,35 +1138,54 @@ impl FileBvh {
     }
 
     fn query_profile_with_cache(
-        &mut self, x: f64, y: f64, profile: &CutterProfile,
-        cache: &mut G15BlockCache, cancel: &AtomicBool,
+        &mut self,
+        x: f64,
+        y: f64,
+        profile: &CutterProfile,
+        cache: &mut G15BlockCache,
+        cancel: &AtomicBool,
     ) -> Result<(Option<f64>, FileQueryStats, G15IoStats), StlBvhError> {
         const TOLERANCE: f64 = 1e-6;
         let radius = profile.radius();
         let allowance = profile.allowance();
         let z_upper = |zmax: f32| -> f64 {
             let z = f64::from(zmax);
-            if allowance == 0.0 { z } else { (z+allowance).next_up() }
+            if allowance == 0.0 {
+                z
+            } else {
+                (z + allowance).next_up()
+            }
         };
         // Lower distance to an outward-rounded XY box. Round each positive
         // subtraction down, then allow for error in the Euclidean norm.
         // The profile is nondecreasing. Its height uncertainty includes the
         // square-root endpoint sensitivity of circular components.
-        let scale = radius.max(profile.nominal_max_height().abs()).max(allowance).max(1.0);
+        let scale = radius
+            .max(profile.nominal_max_height().abs())
+            .max(allowance)
+            .max(1.0);
         let height_guard = 16.0 * f64::EPSILON.sqrt() * scale;
-        let upper_at = |bounds: [f32;4], zmax: f32| -> f64 {
-            let dx = (f64::from(bounds[0])-x).max(x-f64::from(bounds[1])).max(0.0);
-            let dy = (f64::from(bounds[2])-y).max(y-f64::from(bounds[3])).max(0.0);
+        let upper_at = |bounds: [f32; 4], zmax: f32| -> f64 {
+            let dx = (f64::from(bounds[0]) - x)
+                .max(x - f64::from(bounds[1]))
+                .max(0.0);
+            let dy = (f64::from(bounds[2]) - y)
+                .max(y - f64::from(bounds[3]))
+                .max(0.0);
             let dx = dx.next_down().max(0.0);
             let dy = dy.next_down().max(0.0);
             let distance = dx.hypot(dy);
-            let r = (distance * (1.0-8.0*f64::EPSILON)).max(0.0);
-            if r > radius.next_up() { return f64::NEG_INFINITY; }
+            let r = (distance * (1.0 - 8.0 * f64::EPSILON)).max(0.0);
+            if r > radius.next_up() {
+                return f64::NEG_INFINITY;
+            }
             let coarse = z_upper(zmax);
             if let Some(h) = profile.height_at(r.min(radius)) {
-                let fine = ((f64::from(zmax)-h).next_up()+height_guard).next_up();
+                let fine = ((f64::from(zmax) - h).next_up() + height_guard).next_up();
                 coarse.min(fine)
-            } else { coarse }
+            } else {
+                coarse
+            }
         };
         let mut stats = FileQueryStats::default();
         let mut io = G15IoStats::default();
@@ -1141,35 +1195,56 @@ impl FileBvh {
         while let Some(id) = stack.pop() {
             let node = self.index.nodes[id as usize];
             stats.nodes_visited += 1;
-            if stats.nodes_visited.is_multiple_of(1024) { g17_check_cancel(Some(cancel))?; }
-            if upper_at(node.bounds,node.zmax) <= best_lower {
+            if stats.nodes_visited.is_multiple_of(1024) {
+                g17_check_cancel(Some(cancel))?;
+            }
+            if upper_at(node.bounds, node.zmax) <= best_lower {
                 continue;
             }
             if node.left != NO_CHILD {
                 let l = self.index.nodes[node.left as usize];
                 let r = self.index.nodes[node.right as usize];
-                let left = upper_at(l.bounds,l.zmax);
-                let right = upper_at(r.bounds,r.zmax);
+                let left = upper_at(l.bounds, l.zmax);
+                let right = upper_at(r.bounds, r.zmax);
                 if left >= right {
-                    if right > best_lower { stack.push(node.right); }
-                    if left > best_lower { stack.push(node.left); }
+                    if right > best_lower {
+                        stack.push(node.right);
+                    }
+                    if left > best_lower {
+                        stack.push(node.left);
+                    }
                 } else {
-                    if left > best_lower { stack.push(node.left); }
-                    if right > best_lower { stack.push(node.right); }
+                    if left > best_lower {
+                        stack.push(node.left);
+                    }
+                    if right > best_lower {
+                        stack.push(node.right);
+                    }
                 }
             } else {
                 for p in &self.index.records[node.start as usize..node.end as usize] {
                     let upper = z_upper(p.zmax);
-                    if upper <= best_lower || upper_at(p.bounds(),p.zmax) <= best_lower { continue; }
+                    if upper <= best_lower || upper_at(p.bounds(), p.zmax) <= best_lower {
+                        continue;
+                    }
                     stats.candidates += 1;
-                    if stats.candidates.is_multiple_of(256) { g17_check_cancel(Some(cancel))?; }
-                    let record = cache.record(&mut self.source,self.index.records.len(),p.id,&mut io)?;
+                    if stats.candidates.is_multiple_of(256) {
+                        g17_check_cancel(Some(cancel))?;
+                    }
+                    let record =
+                        cache.record(&mut self.source, self.index.records.len(), p.id, &mut io)?;
                     stats.stl_records_read += 1;
                     if let Some(b) = continuous_tip_bounds_triangle(
-                        stl_triangle_affine(record,self.index.geometry_affine)?,x,y,profile,TOLERANCE,
+                        stl_triangle_affine(record, self.index.geometry_affine)?,
+                        x,
+                        y,
+                        profile,
+                        TOLERANCE,
                     )? {
                         let bound = b.upper.min(upper);
-                        if bound < b.lower { return Err(StlBvhError::ArithmeticRange); }
+                        if bound < b.lower {
+                            return Err(StlBvhError::ArithmeticRange);
+                        }
                         best_lower = best_lower.max(b.lower);
                         best_upper = Some(best_upper.map_or(bound, |z| z.max(bound)));
                     }
@@ -1178,10 +1253,10 @@ impl FileBvh {
         }
         g17_check_cancel(Some(cancel))?;
         self.check_source()?;
-        if best_upper.is_some_and(|z| z-best_lower > TOLERANCE) {
+        if best_upper.is_some_and(|z| z - best_lower > TOLERANCE) {
             return Err(StlBvhError::ArithmeticRange);
         }
-        Ok((best_upper,stats,io))
+        Ok((best_upper, stats, io))
     }
 }
 
@@ -1545,19 +1620,43 @@ mod integration_tests {
         let file = write_stl(&triangles);
         let cancel = AtomicBool::new(false);
         let (mut bvh, _) = FileBvh::build_g17_cancelable(&file.0, &control(), &cancel).unwrap();
-        bvh.configure_g16_auto_cache(G15_BLOCK_BYTES, 2_000_000).unwrap();
-        let mesh: Vec<[Vec3; 3]> = triangles.iter().map(|tri| {
-            tri.map(|v| Vec3 { x: v[0] as f64, y: v[1] as f64, z: v[2] as f64 })
-        }).collect();
-        let profile=CutterProfile::new(crate::cam_geometry::tool_profile::CutterGeometry::Flat{diameter_model:2.0},0.0).unwrap();
-        let (z,stats,_) = bvh.query_profile_cancelable(0.0,0.0,&profile,&cancel).unwrap();
-        let reference=flat_tip_height_mesh(&mesh,0.0,0.0,1.0).unwrap().unwrap();
-        assert!((z.unwrap()-reference).abs()<=1e-6);
-        assert!((z.unwrap()-23.0).abs()<=1e-6);
+        bvh.configure_g16_auto_cache(G15_BLOCK_BYTES, 2_000_000)
+            .unwrap();
+        let mesh: Vec<[Vec3; 3]> = triangles
+            .iter()
+            .map(|tri| {
+                tri.map(|v| Vec3 {
+                    x: v[0] as f64,
+                    y: v[1] as f64,
+                    z: v[2] as f64,
+                })
+            })
+            .collect();
+        let profile = CutterProfile::new(
+            crate::cam_geometry::tool_profile::CutterGeometry::Flat {
+                diameter_model: 2.0,
+            },
+            0.0,
+        )
+        .unwrap();
+        let (z, stats, _) = bvh
+            .query_profile_cancelable(0.0, 0.0, &profile, &cancel)
+            .unwrap();
+        let reference = flat_tip_height_mesh(&mesh, 0.0, 0.0, 1.0).unwrap().unwrap();
+        assert!((z.unwrap() - reference).abs() <= 1e-6);
+        assert!((z.unwrap() - 23.0).abs() <= 1e-6);
         assert!(stats.candidates < triangles.len() / 2, "{stats:?}");
-        assert_eq!(bvh.query_profile_cancelable(20.0,20.0,&profile,&cancel).unwrap().0, None);
+        assert_eq!(
+            bvh.query_profile_cancelable(20.0, 20.0, &profile, &cancel)
+                .unwrap()
+                .0,
+            None
+        );
         cancel.store(true, Ordering::Relaxed);
-        assert!(matches!(bvh.query_profile_cancelable(0.0,0.0,&profile,&cancel), Err(StlBvhError::Cancelled)));
+        assert!(matches!(
+            bvh.query_profile_cancelable(0.0, 0.0, &profile, &cancel),
+            Err(StlBvhError::Cancelled)
+        ));
     }
 
     #[test]
@@ -1568,31 +1667,53 @@ mod integration_tests {
                 let x = (i % 8) as f32 - 4.0;
                 let z = (i / 8) as f32 - 3.0;
                 [[x, -2.0, z], [x + 1.5, -2.0, z + 0.75], [x, 2.0, z - 1.25]]
-            }).collect();
+            })
+            .collect();
         let affine = GeometryAffine {
             columns: [[1.0, 0.0, 0.125], [0.0, 1.0, -0.25], [0.0, 0.0, -1.0]],
             offset: [0.125, -0.5, -0.1],
         };
         let file = write_stl(&triangles);
         let cancel = AtomicBool::new(false);
-        let (mut bvh, _) = FileBvh::build_g17_cancelable_transformed(&file.0, &control(), &cancel, affine).unwrap();
-        bvh.configure_g16_auto_cache(G15_BLOCK_BYTES, 2_000_000).unwrap();
-        let mesh: Vec<[Vec3; 3]> = triangles.iter().map(|tri| {
-            tri.map(|v| {
-                let p = affine.transform_point(v.map(f64::from)).unwrap();
-                Vec3 { x: p[0], y: p[1], z: p[2] }
+        let (mut bvh, _) =
+            FileBvh::build_g17_cancelable_transformed(&file.0, &control(), &cancel, affine)
+                .unwrap();
+        bvh.configure_g16_auto_cache(G15_BLOCK_BYTES, 2_000_000)
+            .unwrap();
+        let mesh: Vec<[Vec3; 3]> = triangles
+            .iter()
+            .map(|tri| {
+                tri.map(|v| {
+                    let p = affine.transform_point(v.map(f64::from)).unwrap();
+                    Vec3 {
+                        x: p[0],
+                        y: p[1],
+                        z: p[2],
+                    }
+                })
             })
-        }).collect();
+            .collect();
         for x in [-5.0, -3.0, -0.125, 0.0, 2.75, 4.0, 8.0] {
             for y in [-3.0, -0.5, 1.0, 3.0] {
                 for radius in [0.125, 0.5, 2.0] {
                     let expected = flat_tip_height_mesh(&mesh, x, y, radius).unwrap();
-                    let profile=CutterProfile::new(crate::cam_geometry::tool_profile::CutterGeometry::Flat{diameter_model:2.0*radius},0.0).unwrap();
-                    let actual=bvh.query_profile_cancelable(x,y,&profile,&cancel).unwrap().0;
-                    match (actual,expected) {
-                        (Some(a),Some(b))=>assert!((a-b).abs()<=1e-6,"x={x} y={y} r={radius}: {a} != {b}"),
-                        (None,None)=>{},
-                        other=>panic!("contact presence mismatch {other:?}"),
+                    let profile = CutterProfile::new(
+                        crate::cam_geometry::tool_profile::CutterGeometry::Flat {
+                            diameter_model: 2.0 * radius,
+                        },
+                        0.0,
+                    )
+                    .unwrap();
+                    let actual = bvh
+                        .query_profile_cancelable(x, y, &profile, &cancel)
+                        .unwrap()
+                        .0;
+                    match (actual, expected) {
+                        (Some(a), Some(b)) => {
+                            assert!((a - b).abs() <= 1e-6, "x={x} y={y} r={radius}: {a} != {b}")
+                        }
+                        (None, None) => {}
+                        other => panic!("contact presence mismatch {other:?}"),
                     }
                 }
             }
@@ -1672,7 +1793,10 @@ mod integration_tests {
                 assert_eq!(actual.0.map(f64::to_bits), expected.0.map(f64::to_bits));
                 assert_eq!(actual.1, expected.1);
                 assert!(actual.2.block_reads <= expected.2.block_reads);
-                assert_eq!(actual.2.cache_hits + actual.2.cache_misses, expected.1.stl_records_read);
+                assert_eq!(
+                    actual.2.cache_hits + actual.2.cache_misses,
+                    expected.1.stl_records_read
+                );
                 assert_eq!(actual.3.mode, G16AccessMode::Blocks);
                 assert_eq!(actual.3.sampled_candidates, expected.1.candidates);
                 assert!(actual.3.sampled_cached_records <= actual.3.sampled_candidates);
@@ -1687,7 +1811,9 @@ mod integration_tests {
         bvh.configure_g16_auto_cache(G15_BLOCK_BYTES, 2 * 1024 * 1024)
             .unwrap();
         let cancel = AtomicBool::new(false);
-        let cold = bvh.query_g17_auto_cancelable(0.2, 0.2, 0.05, &cancel).unwrap();
+        let cold = bvh
+            .query_g17_auto_cancelable(0.2, 0.2, 0.05, &cancel)
+            .unwrap();
         assert_eq!(cold.2.block_reads, 1);
         assert_eq!(cold.3.sampled_cached_records, 0);
         for (x, y) in [(0.2, 0.2), (0.3, 0.2), (0.4, 0.2)] {
@@ -1705,29 +1831,42 @@ mod integration_tests {
     #[cfg(windows)]
     #[test]
     fn p04_workers_share_index_but_have_independent_handles_and_cache() {
-        let triangles: Vec<[[f32; 3]; 3]> = (0..2050).map(|i| {
-            let x = i as f32;
-            [[x, 0., x], [x, 0., x], [x, 0., x]]
-        }).collect();
+        let triangles: Vec<[[f32; 3]; 3]> = (0..2050)
+            .map(|i| {
+                let x = i as f32;
+                [[x, 0., x], [x, 0., x], [x, 0., x]]
+            })
+            .collect();
         let file = write_stl(&triangles);
         let mut settings = control();
         settings.max_triangles = 3000;
         let (mut original, _) = FileBvh::build(&file.0, &settings).unwrap();
         let budget = 8 * 1024 * 1024;
         let cache_bytes = 4 * G15_BLOCK_BYTES;
-        original.configure_g16_auto_cache(cache_bytes, budget).unwrap();
+        original
+            .configure_g16_auto_cache(cache_bytes, budget)
+            .unwrap();
         let xs = [0., 1023., 1024., 2048., 2049.];
-        let expected: Vec<_> = xs.iter().map(|&x| {
-            original.query_g15_blocks(x, 0., 0.25).unwrap().0.map(f64::to_bits)
-        }).collect();
+        let expected: Vec<_> = xs
+            .iter()
+            .map(|&x| {
+                original
+                    .query_g15_blocks(x, 0., 0.25)
+                    .unwrap()
+                    .0
+                    .map(f64::to_bits)
+            })
+            .collect();
         let (mut workers, report) = original.split_workers(2, cache_bytes, budget).unwrap();
         assert!(Arc::ptr_eq(&workers[0].index, &workers[1].index));
         assert_eq!(workers[0].g15_cache_capacity_bytes(), 2 * G15_BLOCK_BYTES);
         assert_eq!(workers[1].g15_cache_capacity_bytes(), 2 * G15_BLOCK_BYTES);
         let index = workers[0].allocated_bytes();
-        let accounted = index + workers.iter().map(|w| {
-            w.g16_memory_estimate().unwrap().accounted_bytes - index
-        }).sum::<usize>();
+        let accounted = index
+            + workers
+                .iter()
+                .map(|w| w.g16_memory_estimate().unwrap().accounted_bytes - index)
+                .sum::<usize>();
         assert!(accounted <= budget);
         assert_eq!(report.accounted_bytes, accounted);
         assert_eq!(report.cache_payload_limit_bytes, cache_bytes);
@@ -1737,20 +1876,28 @@ mod integration_tests {
         assert_eq!(workers[0].source.stream_position().unwrap(), 84);
         assert_eq!(workers[1].source.stream_position().unwrap(), 134);
         std::thread::scope(|scope| {
-            let handles: Vec<_> = workers.iter_mut().enumerate().map(|(i, worker)| {
-                let expected = &expected;
-                scope.spawn(move || {
-                    let cancel = AtomicBool::new(false);
-                    for repeat in 0..20 {
-                        for k in 0..xs.len() {
-                            let j = (k + i + repeat) % xs.len();
-                            let actual = worker.query_g17_auto_cancelable(xs[j], 0., 0.25, &cancel).unwrap();
-                            assert_eq!(actual.0.map(f64::to_bits), expected[j]);
+            let handles: Vec<_> = workers
+                .iter_mut()
+                .enumerate()
+                .map(|(i, worker)| {
+                    let expected = &expected;
+                    scope.spawn(move || {
+                        let cancel = AtomicBool::new(false);
+                        for repeat in 0..20 {
+                            for k in 0..xs.len() {
+                                let j = (k + i + repeat) % xs.len();
+                                let actual = worker
+                                    .query_g17_auto_cancelable(xs[j], 0., 0.25, &cancel)
+                                    .unwrap();
+                                assert_eq!(actual.0.map(f64::to_bits), expected[j]);
+                            }
                         }
-                    }
+                    })
                 })
-            }).collect();
-            for handle in handles { handle.join().unwrap(); }
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
         });
     }
 
@@ -1768,7 +1915,9 @@ mod integration_tests {
         assert_eq!(shared.records.as_ptr(), bvh.index.records.as_ptr());
         assert_eq!(shared.nodes.as_ptr(), bvh.index.nodes.as_ptr());
         let cancel = AtomicBool::new(false);
-        let actual = bvh.query_g17_auto_cancelable(0.2, 0.2, 0.05, &cancel).unwrap();
+        let actual = bvh
+            .query_g17_auto_cancelable(0.2, 0.2, 0.05, &cancel)
+            .unwrap();
         assert_eq!(actual.0.map(f64::to_bits), reference.0.map(f64::to_bits));
         assert_eq!(actual.1, reference.1);
         assert_eq!(bvh.allocated_bytes(), bytes);
@@ -1783,7 +1932,10 @@ mod integration_tests {
         bvh.configure_g16_auto_cache(G15_BLOCK_BYTES, 2 * 1024 * 1024)
             .unwrap();
         let cancel = AtomicBool::new(true);
-        assert!(bvh.query_g17_auto_cancelable(0.2, 0.2, 0.05, &cancel).is_err());
+        assert!(
+            bvh.query_g17_auto_cancelable(0.2, 0.2, 0.05, &cancel)
+                .is_err()
+        );
     }
 
     #[test]

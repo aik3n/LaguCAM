@@ -4,12 +4,12 @@
 //! La proteccion de archivo de esta fachada esta disponible en Windows.
 
 use super::ContactError;
-use super::tool_profile::CutterProfile;
 #[cfg(windows)]
 use super::stl::BuildControl;
 use super::stl::{
     BuildStats, FileBvh, G16AccessMode, G16MemoryEstimate, GeometryAffine, StlBvhError,
 };
+use super::tool_profile::CutterProfile;
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -178,9 +178,13 @@ impl BallContactEngine {
         self.index.release_read_cache();
     }
 
-    pub(super) fn prepare_reuse(&mut self, limits: ContactEngineLimits)
-        -> Result<G16MemoryEstimate, ContactEngineError> {
-        Ok(self.index.prepare_reuse(limits.cache_bytes, limits.max_accounted_bytes)?)
+    pub(super) fn prepare_reuse(
+        &mut self,
+        limits: ContactEngineLimits,
+    ) -> Result<G16MemoryEstimate, ContactEngineError> {
+        Ok(self
+            .index
+            .prepare_reuse(limits.cache_bytes, limits.max_accounted_bytes)?)
     }
 
     pub(super) fn split_workers(
@@ -188,14 +192,25 @@ impl BallContactEngine {
         count: usize,
         limits: ContactEngineLimits,
     ) -> Result<(Vec<Self>, G16MemoryEstimate), ContactEngineError> {
-        let (workers, memory) = self.index.split_workers(count, limits.cache_bytes, limits.max_accounted_bytes)?;
-        Ok((workers.into_iter().map(|index| Self { index }).collect(), memory))
+        let (workers, memory) =
+            self.index
+                .split_workers(count, limits.cache_bytes, limits.max_accounted_bytes)?;
+        Ok((
+            workers.into_iter().map(|index| Self { index }).collect(),
+            memory,
+        ))
     }
 
     pub(super) fn query_profile(
-        &mut self, x: f64, y: f64, profile: &CutterProfile, cancelled: &AtomicBool,
+        &mut self,
+        x: f64,
+        y: f64,
+        profile: &CutterProfile,
+        cancelled: &AtomicBool,
     ) -> Result<BallContactResult, ContactEngineError> {
-        let (tip_z_model, stats, io) = self.index.query_profile_cancelable(x,y,profile,cancelled)?;
+        let (tip_z_model, stats, io) = self
+            .index
+            .query_profile_cancelable(x, y, profile, cancelled)?;
         Ok(BallContactResult {
             tip_z_model,
             triangles_considered: stats.candidates,

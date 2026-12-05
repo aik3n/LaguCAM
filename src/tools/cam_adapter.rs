@@ -37,7 +37,7 @@ impl ResolvedCutter {
 
     /// Comprueba el perfil matematico comun de ambos motores.
     pub fn ensure_supported(&self) -> Result<(), String> {
-        CutterProfile::new(self.cutter,0.0).map(|_| ())
+        CutterProfile::new(self.cutter, 0.0).map(|_| ())
     }
 }
 

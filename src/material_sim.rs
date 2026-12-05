@@ -47,8 +47,12 @@ impl CutterSpec {
 
     pub fn nominal_profile(self) -> Result<CutterProfile, String> {
         let geometry = match self.shape {
-            CutterShape::Flat => CutterGeometry::Flat { diameter_model: self.diameter_mm },
-            CutterShape::Ball => CutterGeometry::BallNose { diameter_model: self.diameter_mm },
+            CutterShape::Flat => CutterGeometry::Flat {
+                diameter_model: self.diameter_mm,
+            },
+            CutterShape::Ball => CutterGeometry::BallNose {
+                diameter_model: self.diameter_mm,
+            },
             CutterShape::Profile(geometry) => geometry,
         };
         let profile = CutterProfile::new(geometry, 0.0)?;
@@ -67,7 +71,10 @@ impl CutterSpec {
         match self.shape {
             CutterShape::Flat => Some(0.0),
             CutterShape::Ball => Some(radius - (radius * radius - radius_sq).max(0.0).sqrt()),
-            CutterShape::Profile(_) => self.nominal_profile().ok()?.height_at(radius_sq.sqrt().min(radius)),
+            CutterShape::Profile(_) => self
+                .nominal_profile()
+                .ok()?
+                .height_at(radius_sq.sqrt().min(radius)),
         }
     }
 }
@@ -123,8 +130,12 @@ pub struct MaterialProgram {
 }
 
 impl MaterialProgram {
-    pub fn segments(&self) -> &[CutSegment] { &self.segments }
-    pub fn intervals(&self) -> &[CutterInterval] { &self.intervals }
+    pub fn segments(&self) -> &[CutSegment] {
+        &self.segments
+    }
+    pub fn intervals(&self) -> &[CutterInterval] {
+        &self.intervals
+    }
     pub fn into_parts(self) -> (Vec<CutSegment>, Vec<CutterInterval>) {
         (self.segments, self.intervals)
     }
@@ -150,7 +161,9 @@ pub fn material_program_from_trace(
     to_model: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
 ) -> Result<MaterialProgram, String> {
     let mut table = std::collections::BTreeMap::new();
-    if let Some(cutter) = initial_cutter { cutter.validate()?; }
+    if let Some(cutter) = initial_cutter {
+        cutter.validate()?;
+    }
     for binding in bindings {
         if !(1..=9999).contains(&binding.number) {
             return Err(format!("Numero T{} fuera de rango", binding.number));
@@ -158,7 +171,10 @@ pub fn material_program_from_trace(
         binding.cutter.validate()?;
         if let Some(old) = table.insert(binding.number, binding.cutter) {
             if old != binding.cutter {
-                return Err(format!("T{} tiene geometrias incompatibles", binding.number));
+                return Err(format!(
+                    "T{} tiene geometrias incompatibles",
+                    binding.number
+                ));
             }
         }
     }
@@ -180,35 +196,52 @@ pub fn material_program_from_generated_batch(
     if cutters.len() != spans.len() || spans.is_empty() {
         return Err("Geometrias CAM e intervalos NC no coinciden".into());
     }
-    for cutter in cutters { cutter.validate()?; }
-    let trace = crate::nc_interpreter::interpret_program(&nc.text, NcInitialState {
-        position_work_mm: nc.required_first_move_position_work_mm,
-        units: NcUnits::Millimeters,
-        distance_mode: NcDistanceMode::Absolute,
-        feed_mm_min: None,
-        spindle_rpm: None,
-        spindle_mode: NcSpindleMode::Stopped,
-        tool_number: None,
-    }).map_err(|error| error.to_string())?;
+    for cutter in cutters {
+        cutter.validate()?;
+    }
+    let trace = crate::nc_interpreter::interpret_program(
+        &nc.text,
+        NcInitialState {
+            position_work_mm: nc.required_first_move_position_work_mm,
+            units: NcUnits::Millimeters,
+            distance_mode: NcDistanceMode::Absolute,
+            feed_mm_min: None,
+            spindle_rpm: None,
+            spindle_mode: NcSpindleMode::Stopped,
+            tool_number: None,
+        },
+    )
+    .map_err(|error| error.to_string())?;
     let mut program = convert_material_trace(&trace, to_model, None, true)?;
     let mut cursor = 0usize;
     let mut previous_end = 0usize;
-    program.intervals.try_reserve_exact(spans.len())
+    program
+        .intervals
+        .try_reserve_exact(spans.len())
         .map_err(|_| "Memoria insuficiente para intervalos CAM")?;
     for (index, span) in spans.iter().enumerate() {
-        if span.operation_index != index || span.lines.start < previous_end
-            || span.lines.start == 0 || span.lines.is_empty() || span.motion_count == 0 {
+        if span.operation_index != index
+            || span.lines.start < previous_end
+            || span.lines.start == 0
+            || span.lines.is_empty()
+            || span.motion_count == 0
+        {
             return Err("Procedencia NC de operaciones invalida".into());
         }
-        let end = cursor.checked_add(span.motion_count)
+        let end = cursor
+            .checked_add(span.motion_count)
             .ok_or("Intervalo NC fuera de rango")?;
-        let movements = program.segments.get(cursor..end)
+        let movements = program
+            .segments
+            .get(cursor..end)
             .ok_or("Faltan movimientos NC de la operacion")?;
         if movements.iter().any(|m| !span.lines.contains(&m.nc_line)) {
             return Err("Movimientos NC fuera de su operacion de origen".into());
         }
         program.intervals.push(CutterInterval {
-            range: cursor..end, number: None, cutter: cutters[index],
+            range: cursor..end,
+            number: None,
+            cutter: cutters[index],
         });
         cursor = end;
         previous_end = span.lines.end;
@@ -222,19 +255,25 @@ pub fn material_program_from_generated_batch(
 fn convert_material_trace(
     trace: &NcTrace,
     mut to_model: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
-    tools: Option<(Option<CutterSpec>, &std::collections::BTreeMap<u32, CutterSpec>)>,
+    tools: Option<(
+        Option<CutterSpec>,
+        &std::collections::BTreeMap<u32, CutterSpec>,
+    )>,
     use_cam_provenance: bool,
 ) -> Result<MaterialProgram, String> {
     trace.validate().map_err(|error| error.to_string())?;
     let mut spindle_on = trace.initial.spindle_mode != NcSpindleMode::Stopped;
-    let motion_count = trace.events.iter()
+    let motion_count = trace
+        .events
+        .iter()
         .filter(|event| matches!(event.kind, NcEventKind::Motion(_)))
         .count();
     if motion_count > MAX_SIM_MOVES {
         return Err("Los segmentos NC superan el presupuesto de 1 GiB de simulacion".into());
     }
     let mut segments = Vec::new();
-    segments.try_reserve_exact(motion_count)
+    segments
+        .try_reserve_exact(motion_count)
         .map_err(|_| "Memoria insuficiente para preparar los segmentos NC".to_owned())?;
     let mut intervals: Vec<CutterInterval> = Vec::new();
     let mut selected = trace.initial.tool_number;
@@ -242,43 +281,77 @@ fn convert_material_trace(
     for event in &trace.events {
         match event.kind {
             NcEventKind::Spindle(mode) => spindle_on = mode != NcSpindleMode::Stopped,
-            NcEventKind::SelectTool(_) | NcEventKind::ToolChange(_) if use_cam_provenance => {},
+            NcEventKind::SelectTool(_) | NcEventKind::ToolChange(_) if use_cam_provenance => {}
             NcEventKind::SelectTool(number) => {
                 if tools.is_none() {
-                    return Err(format!("Linea {}: cambio de herramienta no soportado en simulacion mono-herramienta", event.source_line));
+                    return Err(format!(
+                        "Linea {}: cambio de herramienta no soportado en simulacion mono-herramienta",
+                        event.source_line
+                    ));
                 }
                 selected = Some(number);
             }
             NcEventKind::ToolChange(number) => {
                 let Some((_, table)) = tools else {
-                    return Err(format!("Linea {}: cambio de herramienta no soportado en simulacion mono-herramienta", event.source_line));
+                    return Err(format!(
+                        "Linea {}: cambio de herramienta no soportado en simulacion mono-herramienta",
+                        event.source_line
+                    ));
                 };
                 if selected != Some(number) {
-                    return Err(format!("Linea {}: M6 no coincide con T seleccionado", event.source_line));
+                    return Err(format!(
+                        "Linea {}: M6 no coincide con T seleccionado",
+                        event.source_line
+                    ));
                 }
-                let cutter = *table.get(&number).ok_or_else(||
-                    format!("Linea {}: herramienta T{} sin geometria", event.source_line, number))?;
+                let cutter = *table.get(&number).ok_or_else(|| {
+                    format!(
+                        "Linea {}: herramienta T{} sin geometria",
+                        event.source_line, number
+                    )
+                })?;
                 active = Some((Some(number), cutter));
             }
             NcEventKind::Motion(motion) => {
                 if segments.len() >= MAX_SIM_MOVES {
-                    return Err("Los segmentos NC superan el presupuesto de 1 GiB de simulacion".into());
+                    return Err(
+                        "Los segmentos NC superan el presupuesto de 1 GiB de simulacion".into(),
+                    );
                 }
                 let from_model_mm = to_model(motion.from_work_mm)?;
                 let to_model_mm = to_model(motion.to_work_mm)?;
-                if !from_model_mm.iter().chain(to_model_mm.iter()).all(|v| v.is_finite()) {
-                    return Err(format!("Linea {}: coordenadas no finitas", event.source_line));
+                if !from_model_mm
+                    .iter()
+                    .chain(to_model_mm.iter())
+                    .all(|v| v.is_finite())
+                {
+                    return Err(format!(
+                        "Linea {}: coordenadas no finitas",
+                        event.source_line
+                    ));
                 }
                 if tools.is_some() {
-                    let (number, cutter) = active.ok_or_else(||
-                        format!("Linea {}: movimiento sin herramienta activa conocida", event.source_line))?;
+                    let (number, cutter) = active.ok_or_else(|| {
+                        format!(
+                            "Linea {}: movimiento sin herramienta activa conocida",
+                            event.source_line
+                        )
+                    })?;
                     let index = segments.len();
-                    if let Some(last) = intervals.last_mut().filter(|last|
-                        last.number == number && last.cutter == cutter) {
+                    if let Some(last) = intervals
+                        .last_mut()
+                        .filter(|last| last.number == number && last.cutter == cutter)
+                    {
                         last.range.end = index + 1;
                     } else {
-                        intervals.try_reserve(1).map_err(|_| "Memoria insuficiente para intervalos de herramienta")?;
-                        intervals.push(CutterInterval { range: index..index+1, number, cutter });
+                        intervals
+                            .try_reserve(1)
+                            .map_err(|_| "Memoria insuficiente para intervalos de herramienta")?;
+                        intervals.push(CutterInterval {
+                            range: index..index + 1,
+                            number,
+                            cutter,
+                        });
                     }
                 }
                 segments.push(CutSegment {
@@ -292,7 +365,10 @@ fn convert_material_trace(
             _ => {}
         }
     }
-    Ok(MaterialProgram { segments, intervals })
+    Ok(MaterialProgram {
+        segments,
+        intervals,
+    })
 }
 
 /// Cambio cronologico de una muestra. El historial guarda valores anteriores
@@ -676,38 +752,71 @@ mod tests {
         .unwrap()
     }
     fn interval_trace(text: &str, selected: Option<u32>) -> NcTrace {
-        interpret_program(text, NcInitialState {
-            position_work_mm: [0.0, 0.0, 10.0],
-            units: NcUnits::Millimeters,
-            distance_mode: NcDistanceMode::Absolute,
-            feed_mm_min: None,
-            spindle_rpm: None,
-            spindle_mode: NcSpindleMode::Stopped,
-            tool_number: selected,
-        }).unwrap()
+        interpret_program(
+            text,
+            NcInitialState {
+                position_work_mm: [0.0, 0.0, 10.0],
+                units: NcUnits::Millimeters,
+                distance_mode: NcDistanceMode::Absolute,
+                feed_mm_min: None,
+                spindle_rpm: None,
+                spindle_mode: NcSpindleMode::Stopped,
+                tool_number: selected,
+            },
+        )
+        .unwrap()
     }
 
     fn interval_bindings() -> [NcCutterBinding; 2] {
-        [NcCutterBinding { number: 1, cutter: tool(CutterShape::Flat) },
-         NcCutterBinding { number: 2, cutter: tool(CutterShape::Ball) }]
+        [
+            NcCutterBinding {
+                number: 1,
+                cutter: tool(CutterShape::Flat),
+            },
+            NcCutterBinding {
+                number: 2,
+                cutter: tool(CutterShape::Ball),
+            },
+        ]
     }
 
     #[test]
     fn material_intervals_preserve_preselection_links_and_return_to_tool() {
-        let trace = interval_trace("G21\nG90\nG94\nT1 M6\nS8000 M3\nG1 X1 F600\nT2\nM5\nG0 X2\nM6\nG0 X3\nT1 M6\nG1 X4 F600\nM30\n", None);
+        let trace = interval_trace(
+            "G21\nG90\nG94\nT1 M6\nS8000 M3\nG1 X1 F600\nT2\nM5\nG0 X2\nM6\nG0 X3\nT1 M6\nG1 X4 F600\nM30\n",
+            None,
+        );
         let bindings = interval_bindings();
-        let p = material_program_from_trace(&trace, None, &bindings, |xyz| Ok([xyz[0]+10.0,xyz[1],xyz[2]])).unwrap();
-        assert_eq!(p.segments().len(),4);
-        assert_eq!(p.intervals(), &[
-            CutterInterval { range: 0..2, number: Some(1), cutter: bindings[0].cutter },
-            CutterInterval { range: 2..3, number: Some(2), cutter: bindings[1].cutter },
-            CutterInterval { range: 3..4, number: Some(1), cutter: bindings[0].cutter },
-        ]);
+        let p = material_program_from_trace(&trace, None, &bindings, |xyz| {
+            Ok([xyz[0] + 10.0, xyz[1], xyz[2]])
+        })
+        .unwrap();
+        assert_eq!(p.segments().len(), 4);
+        assert_eq!(
+            p.intervals(),
+            &[
+                CutterInterval {
+                    range: 0..2,
+                    number: Some(1),
+                    cutter: bindings[0].cutter
+                },
+                CutterInterval {
+                    range: 2..3,
+                    number: Some(2),
+                    cutter: bindings[1].cutter
+                },
+                CutterInterval {
+                    range: 3..4,
+                    number: Some(1),
+                    cutter: bindings[0].cutter
+                },
+            ]
+        );
         assert!(p.segments()[0].spindle_on);
         assert!(p.segments()[1].rapid && !p.segments()[1].spindle_on);
-        assert_eq!(p.segments()[1].nc_line,9);
-        assert_eq!(p.segments()[0].from_model_mm,[10.0,0.0,10.0]);
-        assert_eq!(p.segments()[3].to_model_mm,[14.0,0.0,10.0]);
+        assert_eq!(p.segments()[1].nc_line, 9);
+        assert_eq!(p.segments()[0].from_model_mm, [10.0, 0.0, 10.0]);
+        assert_eq!(p.segments()[3].to_model_mm, [14.0, 0.0, 10.0]);
         assert!(segments_from_trace(&trace, Ok).is_err());
     }
 
@@ -715,48 +824,109 @@ mod tests {
     fn material_intervals_require_explicit_initial_mounted_geometry() {
         let trace = interval_trace("G21\nG90\nG0 X1\nM6\nG0 X2\nM30\n", Some(2));
         let bindings = interval_bindings();
-        assert!(material_program_from_trace(&trace,None,&bindings,Ok).is_err());
-        let p = material_program_from_trace(&trace,Some(bindings[0].cutter),&bindings,Ok).unwrap();
-        assert_eq!(p.intervals()[0],CutterInterval {range:0..1,number:None,cutter:bindings[0].cutter});
-        assert_eq!(p.intervals()[1],CutterInterval {range:1..2,number:Some(2),cutter:bindings[1].cutter});
+        assert!(material_program_from_trace(&trace, None, &bindings, Ok).is_err());
+        let p =
+            material_program_from_trace(&trace, Some(bindings[0].cutter), &bindings, Ok).unwrap();
+        assert_eq!(
+            p.intervals()[0],
+            CutterInterval {
+                range: 0..1,
+                number: None,
+                cutter: bindings[0].cutter
+            }
+        );
+        assert_eq!(
+            p.intervals()[1],
+            CutterInterval {
+                range: 1..2,
+                number: Some(2),
+                cutter: bindings[1].cutter
+            }
+        );
     }
 
     #[test]
     fn material_intervals_merge_repeated_changes_and_skip_empty_ranges() {
-        let trace = interval_trace("G21\nG90\nT1 M6\nG0 X1\nT2 M6\nT1 M6\nG0 X2\nT1 M6\nG0 X3\nT2 M6\nM30\n",None);
-        let bindings=interval_bindings();
-        let p=material_program_from_trace(&trace,None,&bindings,Ok).unwrap();
-        assert_eq!(p.intervals(), &[CutterInterval {range:0..3,number:Some(1),cutter:bindings[0].cutter}]);
-        let empty=interval_trace("T1 M6\nM30\n",None);
-        let p=material_program_from_trace(&empty,None,&bindings,Ok).unwrap();
+        let trace = interval_trace(
+            "G21\nG90\nT1 M6\nG0 X1\nT2 M6\nT1 M6\nG0 X2\nT1 M6\nG0 X3\nT2 M6\nM30\n",
+            None,
+        );
+        let bindings = interval_bindings();
+        let p = material_program_from_trace(&trace, None, &bindings, Ok).unwrap();
+        assert_eq!(
+            p.intervals(),
+            &[CutterInterval {
+                range: 0..3,
+                number: Some(1),
+                cutter: bindings[0].cutter
+            }]
+        );
+        let empty = interval_trace("T1 M6\nM30\n", None);
+        let p = material_program_from_trace(&empty, None, &bindings, Ok).unwrap();
         assert!(p.segments().is_empty() && p.intervals().is_empty());
     }
 
     #[test]
     fn material_intervals_reject_missing_conflicting_and_invalid_geometry() {
-        let trace=interval_trace("G21\nG90\nT2 M6\nG0 X1\nM30\n",None);
-        let bindings=interval_bindings();
-        assert!(material_program_from_trace(&trace,None,&bindings[..1],Ok).is_err());
-        let conflict=[bindings[0],NcCutterBinding {number:1,cutter:bindings[1].cutter},bindings[1]];
-        assert!(material_program_from_trace(&trace,None,&conflict,Ok).is_err());
-        let invalid=[NcCutterBinding {number:2,cutter:CutterSpec {diameter_mm:0.0,..bindings[1].cutter}}];
-        assert!(material_program_from_trace(&trace,None,&invalid,Ok).is_err());
-        let mut malformed=trace.clone();
+        let trace = interval_trace("G21\nG90\nT2 M6\nG0 X1\nM30\n", None);
+        let bindings = interval_bindings();
+        assert!(material_program_from_trace(&trace, None, &bindings[..1], Ok).is_err());
+        let conflict = [
+            bindings[0],
+            NcCutterBinding {
+                number: 1,
+                cutter: bindings[1].cutter,
+            },
+            bindings[1],
+        ];
+        assert!(material_program_from_trace(&trace, None, &conflict, Ok).is_err());
+        let invalid = [NcCutterBinding {
+            number: 2,
+            cutter: CutterSpec {
+                diameter_mm: 0.0,
+                ..bindings[1].cutter
+            },
+        }];
+        assert!(material_program_from_trace(&trace, None, &invalid, Ok).is_err());
+        let mut malformed = trace.clone();
         for event in &mut malformed.events {
-            if matches!(event.kind,NcEventKind::ToolChange(_)) {event.kind=NcEventKind::ToolChange(1);}
+            if matches!(event.kind, NcEventKind::ToolChange(_)) {
+                event.kind = NcEventKind::ToolChange(1);
+            }
         }
-        assert!(material_program_from_trace(&malformed,None,&bindings,Ok).is_err());
+        assert!(material_program_from_trace(&malformed, None, &bindings, Ok).is_err());
     }
 
     #[test]
     fn material_intervals_single_tool_matches_legacy_conversion() {
-        let trace=interval_trace("G21\nG90\nG0 X1\nG1 X2 F600\nM30\n",None);
-        let cutter=tool(CutterShape::Flat);
-        let p=material_program_from_trace(&trace,Some(cutter),&[],Ok).unwrap();
-        assert_eq!(p.segments(),segments_from_trace(&trace,Ok).unwrap().as_slice());
-        assert_eq!(p.intervals(),&[CutterInterval {range:0..2,number:None,cutter}]);
-        assert!(material_program_from_trace(&trace,Some(cutter),&[],|_| Ok([f64::NAN,0.0,0.0])).is_err());
-        assert!(material_program_from_trace(&trace,Some(cutter),&[],|_| Err("transformacion".into())).is_err());
+        let trace = interval_trace("G21\nG90\nG0 X1\nG1 X2 F600\nM30\n", None);
+        let cutter = tool(CutterShape::Flat);
+        let p = material_program_from_trace(&trace, Some(cutter), &[], Ok).unwrap();
+        assert_eq!(
+            p.segments(),
+            segments_from_trace(&trace, Ok).unwrap().as_slice()
+        );
+        assert_eq!(
+            p.intervals(),
+            &[CutterInterval {
+                range: 0..2,
+                number: None,
+                cutter
+            }]
+        );
+        assert!(
+            material_program_from_trace(&trace, Some(cutter), &[], |_| Ok([f64::NAN, 0.0, 0.0]))
+                .is_err()
+        );
+        assert!(
+            material_program_from_trace(
+                &trace,
+                Some(cutter),
+                &[],
+                |_| Err("transformacion".into())
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -889,21 +1059,55 @@ mod tests {
     }
     fn provenance_batch(with_m6: bool) -> crate::nc_post::GeneratedBatchNc {
         use crate::cam_contract::ConfiguredCuttingConditions;
-        use crate::nc_post::{PostBatchOperation, PostMove, PostProcessorProfile, PostToolChange, generate_batch_program_with_provenance};
+        use crate::nc_post::{
+            PostBatchOperation, PostMove, PostProcessorProfile, PostToolChange,
+            generate_batch_program_with_provenance,
+        };
         use crate::toolpath_links::PlannedMoveKind;
-        let make = |x: f64, z: f64| [
-            PostMove { kind: PlannedMoveKind::Approach, from_work_mm: [x,5.0,8.0], to_work_mm: [x,5.0,z], pass_index: 0 },
-            PostMove { kind: PlannedMoveKind::Retract, from_work_mm: [x,5.0,z], to_work_mm: [x,5.0,8.0], pass_index: 0 },
-        ];
+        let make = |x: f64, z: f64| {
+            [
+                PostMove {
+                    kind: PlannedMoveKind::Approach,
+                    from_work_mm: [x, 5.0, 8.0],
+                    to_work_mm: [x, 5.0, z],
+                    pass_index: 0,
+                },
+                PostMove {
+                    kind: PlannedMoveKind::Retract,
+                    from_work_mm: [x, 5.0, z],
+                    to_work_mm: [x, 5.0, 8.0],
+                    pass_index: 0,
+                },
+            ]
+        };
         let a = make(2.0, 3.0);
         let b = make(8.0, 2.0);
-        let conditions = ConfiguredCuttingConditions { feed_mm_min: 100.0, spindle_rpm: 8000.0 };
+        let conditions = ConfiguredCuttingConditions {
+            feed_mm_min: 100.0,
+            spindle_rpm: 8000.0,
+        };
         let mut profile = PostProcessorProfile::grbl_3axis_mm();
-        if with_m6 { profile.tool_change = PostToolChange::M6; }
-        generate_batch_program_with_provenance(&profile, &[
-            PostBatchOperation { moves_work_mm: &a, conditions, tool_number: with_m6.then_some(1), clearance_z_work_mm: 8.0 },
-            PostBatchOperation { moves_work_mm: &b, conditions, tool_number: with_m6.then_some(2), clearance_z_work_mm: 8.0 },
-        ]).unwrap()
+        if with_m6 {
+            profile.tool_change = PostToolChange::M6;
+        }
+        generate_batch_program_with_provenance(
+            &profile,
+            &[
+                PostBatchOperation {
+                    moves_work_mm: &a,
+                    conditions,
+                    tool_number: with_m6.then_some(1),
+                    clearance_z_work_mm: 8.0,
+                },
+                PostBatchOperation {
+                    moves_work_mm: &b,
+                    conditions,
+                    tool_number: with_m6.then_some(2),
+                    clearance_z_work_mm: 8.0,
+                },
+            ],
+        )
+        .unwrap()
     }
 
     #[test]
@@ -918,25 +1122,33 @@ mod tests {
         assert_eq!(a.intervals()[1].range, 3..5);
         assert_eq!(a.intervals()[0].cutter, cutters[0]);
         assert_eq!(a.intervals()[1].cutter, cutters[1]);
-        for (x,y) in a.segments().iter().zip(b.segments()) {
+        for (x, y) in a.segments().iter().zip(b.segments()) {
             assert_eq!(x.from_model_mm, y.from_model_mm);
             assert_eq!(x.to_model_mm, y.to_model_mm);
             assert_eq!(x.rapid, y.rapid);
         }
         use crate::sparse_material::{SparseConfig, SparseMaterial};
-        let cfg = SparseConfig { stock: stock(), cutter: cutters[0], spacing_mm: 0.1,
-            checkpoint_every: 2, max_checkpoints: 3, height_budget_mib: 16 };
+        let cfg = SparseConfig {
+            stock: stock(),
+            cutter: cutters[0],
+            spacing_mm: 0.1,
+            checkpoint_every: 2,
+            max_checkpoints: 3,
+            height_budget_mib: 16,
+        };
         let cancel = AtomicBool::new(false);
         let progress = AtomicUsize::new(0);
         let mut x = SparseMaterial::new(cfg).unwrap();
         let mut y = SparseMaterial::new(cfg).unwrap();
         x.calculate_final_program(&a, &cancel, &progress).unwrap();
         y.calculate_final_program(&b, &cancel, &progress).unwrap();
-        for iy in 0..x.cells()[1] { for ix in 0..x.cells()[0] {
-            assert_eq!(x.height_at(ix,iy), y.height_at(ix,iy));
-        }}
-        assert_eq!(x.height_at(20,50), Some(3.0));
-        assert_eq!(x.height_at(80,50), Some(2.0));
+        for iy in 0..x.cells()[1] {
+            for ix in 0..x.cells()[0] {
+                assert_eq!(x.height_at(ix, iy), y.height_at(ix, iy));
+            }
+        }
+        assert_eq!(x.height_at(20, 50), Some(3.0));
+        assert_eq!(x.height_at(80, 50), Some(2.0));
     }
 
     #[test]
@@ -944,9 +1156,13 @@ mod tests {
         let batch = provenance_batch(false);
         let flat = tool(CutterShape::Flat);
         assert!(material_program_from_generated_batch(&batch, &[flat], Ok).is_err());
-        let invalid = CutterSpec { diameter_mm: 0.0, ..flat };
+        let invalid = CutterSpec {
+            diameter_mm: 0.0,
+            ..flat
+        };
         assert!(material_program_from_generated_batch(&batch, &[flat, invalid], Ok).is_err());
-        let (_, program) = material_program_from_generated_batch(&batch, &[flat, flat], Ok).unwrap();
+        let (_, program) =
+            material_program_from_generated_batch(&batch, &[flat, flat], Ok).unwrap();
         // Operation boundaries remain distinct even if both use the same cutter.
         assert_eq!(program.intervals().len(), 2);
     }

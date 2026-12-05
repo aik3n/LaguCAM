@@ -243,9 +243,15 @@ pub struct GeneratedBatchNc {
 }
 
 impl GeneratedBatchNc {
-    pub fn nc(&self) -> &GeneratedNc { &self.nc }
-    pub fn into_nc(self) -> GeneratedNc { self.nc }
-    pub fn spans(&self) -> &[NcOperationSpan] { &self.spans }
+    pub fn nc(&self) -> &GeneratedNc {
+        &self.nc
+    }
+    pub fn into_nc(self) -> GeneratedNc {
+        self.nc
+    }
+    pub fn spans(&self) -> &[NcOperationSpan] {
+        &self.spans
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,7 +286,9 @@ impl fmt::Display for PostError {
             Self::InvalidCustomCommands => "Start/End contienen caracteres o lineas invalidos",
             Self::InvalidCuttingConditions => "Avance F o velocidad S no validos",
             Self::EmptyToolpath => "No hay movimientos CAM para postprocesar",
-            Self::TooManyMoves => "Los movimientos CAM superan el presupuesto de 1 GiB del postprocesador",
+            Self::TooManyMoves => {
+                "Los movimientos CAM superan el presupuesto de 1 GiB del postprocesador"
+            }
             Self::InvalidToolNumber => "Numero de herramienta CNC invalido (T1..T9999)",
             Self::UnsupportedToolChange => {
                 "El postprocesador global no tiene M6 habilitado: configuralo solo si el controlador admite Tn M6"
@@ -296,7 +304,9 @@ impl fmt::Display for PostError {
             Self::ZeroLengthMotion => "Movimiento CAM de longitud nula",
             Self::RoundedMotionLost => "La precision NC hace desaparecer un movimiento CAM",
             Self::NumericRange => "Valor NC fuera de rango representable",
-            Self::OutputTooLarge => "El programa NC supera el presupuesto de 512 MiB o no hay memoria para reservarlo",
+            Self::OutputTooLarge => {
+                "El programa NC supera el presupuesto de 512 MiB o no hay memoria para reservarlo"
+            }
         };
         f.write_str(label)
     }
@@ -407,9 +417,14 @@ impl NcWriter {
         }
         let required = self.text.len() + bytes; // comprobado arriba
         if required > self.text.capacity() {
-            let target = self.text.capacity().saturating_mul(2)
-                .max(required).min(MAX_NC_TEXT_BYTES);
-            self.text.try_reserve_exact(target - self.text.len())
+            let target = self
+                .text
+                .capacity()
+                .saturating_mul(2)
+                .max(required)
+                .min(MAX_NC_TEXT_BYTES);
+            self.text
+                .try_reserve_exact(target - self.text.len())
                 .map_err(|_| PostError::OutputTooLarge)?;
         }
         self.text.push_str(&numbering);
@@ -607,7 +622,9 @@ fn emit_plan(
     let mut output = NcWriter::new(profile);
     let mut spans: Vec<NcOperationSpan> = Vec::new();
     if mode == NcGenerationMode::Batch {
-        spans.try_reserve_exact(plan.operations.len()).map_err(|_| PostError::OutputTooLarge)?;
+        spans
+            .try_reserve_exact(plan.operations.len())
+            .map_err(|_| PostError::OutputTooLarge)?;
     }
     if mode == NcGenerationMode::Individual {
         output.custom(&profile.start_commands)?;
@@ -700,17 +717,20 @@ fn emit_plan(
         .and_then(|op| op.operation.moves_work_mm.last())
         .ok_or(PostError::EmptyToolpath)?
         .to_work_mm;
-    Ok((GeneratedNc {
-        text: output.text,
-        profile_id: profile.id.clone(),
-        units: profile.units.as_nc_units(),
-        required_first_move_position_work_mm: first,
-        last_cam_position_work_mm: last,
-        cam_move_count: count,
-        requires_nc_interpretation: true,
-        has_custom_blocks: mode == NcGenerationMode::Individual
-            && (!profile.start_commands.is_empty() || !profile.end_commands.is_empty()),
-    }, spans))
+    Ok((
+        GeneratedNc {
+            text: output.text,
+            profile_id: profile.id.clone(),
+            units: profile.units.as_nc_units(),
+            required_first_move_position_work_mm: first,
+            last_cam_position_work_mm: last,
+            cam_move_count: count,
+            requires_nc_interpretation: true,
+            has_custom_blocks: mode == NcGenerationMode::Individual
+                && (!profile.start_commands.is_empty() || !profile.end_commands.is_empty()),
+        },
+        spans,
+    ))
 }
 
 #[cfg(test)]
@@ -766,20 +786,35 @@ mod batch_generation_tests {
             .collect();
         let nc = generate_program(
             &PostProcessorProfile::grbl_3axis_mm(),
-            PostInput { moves_work_mm: &moves, conditions: conditions(100.0, 8000.0) },
-        ).unwrap();
+            PostInput {
+                moves_work_mm: &moves,
+                conditions: conditions(100.0, 8000.0),
+            },
+        )
+        .unwrap();
         assert_eq!(nc.cam_move_count, count);
         drop(moves);
-        let trace = interpret_program(&nc.text, NcInitialState {
-            position_work_mm: nc.required_first_move_position_work_mm,
-            units: NcUnits::Millimeters,
-            distance_mode: NcDistanceMode::Absolute,
-            feed_mm_min: None,
-            spindle_rpm: None,
-            spindle_mode: NcSpindleMode::Stopped,
-            tool_number: None,
-        }).unwrap();
-        assert_eq!(trace.events.iter().filter(|e| matches!(e.kind, NcEventKind::Motion(_))).count(), count);
+        let trace = interpret_program(
+            &nc.text,
+            NcInitialState {
+                position_work_mm: nc.required_first_move_position_work_mm,
+                units: NcUnits::Millimeters,
+                distance_mode: NcDistanceMode::Absolute,
+                feed_mm_min: None,
+                spindle_rpm: None,
+                spindle_mode: NcSpindleMode::Stopped,
+                tool_number: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            trace
+                .events
+                .iter()
+                .filter(|e| matches!(e.kind, NcEventKind::Motion(_)))
+                .count(),
+            count
+        );
         let segments = crate::material_sim::segments_from_trace(&trace, Ok).unwrap();
         assert_eq!(segments.len(), count);
         assert_eq!(segments.first().unwrap().from_model_mm, [0.0, 0.0, 0.0]);
@@ -791,10 +826,16 @@ mod batch_generation_tests {
         let a = operation([0.0, 0.0, 12.0], [0.0, 0.0, 1.0]);
         let b = operation([5.0, 0.0, 20.0], [5.0, 0.0, 2.0]);
         let mut profile = PostProcessorProfile::grbl_3axis_mm();
-        profile.line_numbers = Some(PostLineNumbers { start: 10, step: 10 });
+        profile.line_numbers = Some(PostLineNumbers {
+            start: 10,
+            step: 10,
+        });
         let paths = [op(&a, None, 100.0, 12.0), op(&b, None, 220.0, 20.0)];
         let batch = generate_batch_program_with_provenance(&profile, &paths).unwrap();
-        assert_eq!(batch.nc(), &generate_batch_program(&profile, &paths).unwrap());
+        assert_eq!(
+            batch.nc(),
+            &generate_batch_program(&profile, &paths).unwrap()
+        );
         assert!(!batch.nc().text.contains("M6"));
         assert_eq!(batch.spans().len(), 2);
         assert_eq!(batch.spans()[0].motion_count, 4);
@@ -802,11 +843,15 @@ mod batch_generation_tests {
         let lines: Vec<_> = batch.nc().text.lines().collect();
         for (i, span) in batch.spans().iter().enumerate() {
             assert_eq!(span.operation_index, i);
-            let motion_lines = &lines[span.lines.start-1..span.lines.end-1];
+            let motion_lines = &lines[span.lines.start - 1..span.lines.end - 1];
             assert_eq!(motion_lines.len(), span.motion_count);
-            assert!(motion_lines.iter().all(|line| line.contains(" G0 ") || line.contains(" G1 ")));
+            assert!(
+                motion_lines
+                    .iter()
+                    .all(|line| line.contains(" G0 ") || line.contains(" G1 "))
+            );
         }
-        assert!(lines[batch.spans()[0].lines.end-2].contains("G0 X5.000"));
+        assert!(lines[batch.spans()[0].lines.end - 2].contains("G0 X5.000"));
     }
 
     #[test]

@@ -197,9 +197,12 @@ impl CamProvenance {
 
     pub(crate) fn target_geometry_current(&self, project: &Project, step: Option<f64>) -> bool {
         project.model.as_ref().is_some_and(|model| {
-            model.size_bytes == self.source_len && model.triangles == self.source_triangles
-                && model.bounds.min == self.model_bounds_min && model.bounds.max == self.model_bounds_max
-                && project.model_transform == self.model_transform && step == self.geometry_step_mm
+            model.size_bytes == self.source_len
+                && model.triangles == self.source_triangles
+                && model.bounds.min == self.model_bounds_min
+                && model.bounds.max == self.model_bounds_max
+                && project.model_transform == self.model_transform
+                && step == self.geometry_step_mm
         }) && fs::metadata(&self.source_path).is_ok_and(|m| {
             m.len() == self.source_len && m.modified().is_ok_and(|t| t == self.source_modified)
         })
@@ -288,7 +291,8 @@ mod tests {
         assert!(first.same_target_geometry(&second));
         assert!(first.target_geometry_current(&project, Some(0.025)));
         assert!(!first.target_geometry_current(&project, Some(0.05)));
-        let different_step = CamProvenance::capture(&project, 0, &path, tool.clone(), Some(0.05)).unwrap();
+        let different_step =
+            CamProvenance::capture(&project, 0, &path, tool.clone(), Some(0.05)).unwrap();
         assert!(!first.same_target_geometry(&different_step));
         project.model_transform.rotation_degrees[2] = 180.0;
         assert!(!first.target_geometry_current(&project, Some(0.025)));
@@ -302,7 +306,14 @@ mod tests {
         let (project, library, path, stamp) = sample_fixture();
         assert!(stamp.is_current(&project, 0, &library, None));
         assert!(!stamp.is_current(&project, 0, &library, Some(0.025)));
-        let grid = CamProvenance::capture(&project, 0, &path, stamp.tool_signature().clone(), Some(0.025)).unwrap();
+        let grid = CamProvenance::capture(
+            &project,
+            0,
+            &path,
+            stamp.tool_signature().clone(),
+            Some(0.025),
+        )
+        .unwrap();
         assert!(grid.is_current(&project, 0, &library, Some(0.025)));
         assert!(!grid.is_current(&project, 0, &library, Some(0.05)));
         assert!(!grid.is_current(&project, 0, &library, None));

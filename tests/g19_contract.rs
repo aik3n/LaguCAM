@@ -82,10 +82,10 @@ fn zero_allowance_matches_nominal_spherical_reference() {
                 &cancelled,
             )
             .unwrap();
-        match (result.tip_z_model,legacy.tip_z_model) {
-            (Some(z),Some(reference))=>assert!((z-reference).abs()<=1e-6),
-            (None,None)=>{},
-            other=>panic!("contact presence mismatch {other:?}"),
+        match (result.tip_z_model, legacy.tip_z_model) {
+            (Some(z), Some(reference)) => assert!((z - reference).abs() <= 1e-6),
+            (None, None) => {}
+            other => panic!("contact presence mismatch {other:?}"),
         }
     }
 }
@@ -166,8 +166,18 @@ fn rejects_invalid_queries_and_accepts_conical_geometries() {
             included_angle_deg: 60.0,
         },
     ] {
-        let result=solver.solve(ContactQuery {x_model:5.0,y_model:5.0,cutter,allowance_model:0.0},&cancelled).unwrap();
-        assert!((result.tip_z_model.unwrap()-5.0).abs()<=1e-6);
+        let result = solver
+            .solve(
+                ContactQuery {
+                    x_model: 5.0,
+                    y_model: 5.0,
+                    cutter,
+                    allowance_model: 0.0,
+                },
+                &cancelled,
+            )
+            .unwrap();
+        assert!((result.tip_z_model.unwrap() - 5.0).abs() <= 1e-6);
     }
 }
 

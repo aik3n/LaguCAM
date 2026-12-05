@@ -8,14 +8,18 @@ use crate::{
     project::{Project, cam_coordinates::WorkFrame},
     tools::model::{Tool, ToolGeometry, ToolLibrary},
 };
-use cam_libre_visor::sparse_material::MaterialRegion;
 use cam_libre_visor::cam_geometry::tool_profile::CutterGeometry;
+use cam_libre_visor::sparse_material::MaterialRegion;
 use cam_libre_visor::{
     material_sim::{
-        CutSegment, CutterShape, CutterSpec, MaterialHeightfield, MaterialProgram, StockBox, segments_from_trace,
+        CutSegment, CutterShape, CutterSpec, MaterialHeightfield, MaterialProgram, StockBox,
+        segments_from_trace,
     },
     nc_contract::NcTrace,
-    sparse_material::{SparseConfig, SparseMaterial},
+    sparse_material::{
+        MaterialCacheContext, MaterialOperationKey, MaterialPrefixCache, SparseConfig,
+        SparseMaterial,
+    },
 };
 use eframe::egui;
 use std::cell::RefCell;
@@ -32,6 +36,7 @@ enum MaterialResult {
     Dense(MaterialHeightfield),
     Sparse(SparseMaterial, Vec<CutSegment>),
     BatchProgressive(SparseMaterial, Arc<MaterialProgram>),
+    LocalProgressive(SparseMaterial, Arc<MaterialProgram>, usize),
 }
 
 struct MaterialJob {
@@ -97,14 +102,38 @@ pub(crate) fn supported_spec(tool: &Tool) -> Option<CutterSpec> {
     let shape = match &tool.geometry {
         ToolGeometry::Flat { .. } => CutterShape::Flat,
         ToolGeometry::BallNose { .. } => CutterShape::Ball,
-        ToolGeometry::BullNose { cutting_diameter_mm, corner_radius_mm } =>
-            CutterShape::Profile(CutterGeometry::BullNose { diameter_model: *cutting_diameter_mm, corner_radius_model: *corner_radius_mm }),
-        ToolGeometry::VBit { cutting_diameter_mm, included_angle_deg } =>
-            CutterShape::Profile(CutterGeometry::VBit { diameter_model: *cutting_diameter_mm, included_angle_deg: *included_angle_deg }),
-        ToolGeometry::ConicalFlat { cutting_diameter_mm, tip_diameter_mm, included_angle_deg } =>
-            CutterShape::Profile(CutterGeometry::ConicalFlat { diameter_model: *cutting_diameter_mm, tip_diameter_model: *tip_diameter_mm, included_angle_deg: *included_angle_deg }),
-        ToolGeometry::ConicalBall { cutting_diameter_mm, tip_sphere_radius_mm, included_angle_deg } =>
-            CutterShape::Profile(CutterGeometry::ConicalBall { diameter_model: *cutting_diameter_mm, tip_sphere_radius_model: *tip_sphere_radius_mm, included_angle_deg: *included_angle_deg }),
+        ToolGeometry::BullNose {
+            cutting_diameter_mm,
+            corner_radius_mm,
+        } => CutterShape::Profile(CutterGeometry::BullNose {
+            diameter_model: *cutting_diameter_mm,
+            corner_radius_model: *corner_radius_mm,
+        }),
+        ToolGeometry::VBit {
+            cutting_diameter_mm,
+            included_angle_deg,
+        } => CutterShape::Profile(CutterGeometry::VBit {
+            diameter_model: *cutting_diameter_mm,
+            included_angle_deg: *included_angle_deg,
+        }),
+        ToolGeometry::ConicalFlat {
+            cutting_diameter_mm,
+            tip_diameter_mm,
+            included_angle_deg,
+        } => CutterShape::Profile(CutterGeometry::ConicalFlat {
+            diameter_model: *cutting_diameter_mm,
+            tip_diameter_model: *tip_diameter_mm,
+            included_angle_deg: *included_angle_deg,
+        }),
+        ToolGeometry::ConicalBall {
+            cutting_diameter_mm,
+            tip_sphere_radius_mm,
+            included_angle_deg,
+        } => CutterShape::Profile(CutterGeometry::ConicalBall {
+            diameter_model: *cutting_diameter_mm,
+            tip_sphere_radius_model: *tip_sphere_radius_mm,
+            included_angle_deg: *included_angle_deg,
+        }),
     };
     tool.validate().ok()?;
     Some(CutterSpec {
@@ -131,25 +160,44 @@ impl MaterialUi {
 
     /// Final accumulated NC: the program already owns resolved cutter intervals.
     /// No single-tool snapshot is used; the parent session owns all dependencies.
-    pub(crate) fn prepare_batch_final(&mut self, project: &Project,
-        program: Arc<MaterialProgram>) -> Result<(), String> {
+    pub(crate) fn prepare_batch_final(
+        &mut self,
+        project: &Project,
+        program: Arc<MaterialProgram>,
+    ) -> Result<(), String> {
         self.prepare_batch(project, program, true)
     }
 
-    pub(crate) fn prepare_batch_progressive(&mut self, project: &Project,
-        program: Arc<MaterialProgram>) -> Result<(), String> {
+    pub(crate) fn prepare_batch_progressive(
+        &mut self,
+        project: &Project,
+        program: Arc<MaterialProgram>,
+    ) -> Result<(), String> {
         self.prepare_batch(project, program, false)
     }
 
-    fn prepare_batch(&mut self, project: &Project, program: Arc<MaterialProgram>,
-        final_only: bool) -> Result<(), String> {
+    fn prepare_batch(
+        &mut self,
+        project: &Project,
+        program: Arc<MaterialProgram>,
+        final_only: bool,
+    ) -> Result<(), String> {
         self.clear();
         let stock = project.stock.as_ref().ok_or("Define un bruto")?;
-        let stock_spec = StockBox { min_mm: stock.min, size_mm: stock.size };
+        let stock_spec = StockBox {
+            min_mm: stock.min,
+            size_mm: stock.size,
+        };
         stock_spec.validate()?;
-        let cutter = program.intervals().first().ok_or("NC conjunto sin herramientas")?.cutter;
+        let cutter = program
+            .intervals()
+            .first()
+            .ok_or("NC conjunto sin herramientas")?
+            .cutter;
         let total = program.segments().len();
-        if total == 0 { return Err("NC conjunto sin movimientos".into()); }
+        if total == 0 {
+            return Err("NC conjunto sin movimientos".into());
+        }
         self.selected_tool_id = None;
         self.use_sparse = true;
         self.visible = true;
@@ -185,9 +233,130 @@ impl MaterialUi {
                 })();
                 let _ = tx.send(result);
             }).map_err(|error| format!("No se pudo iniciar simulacion: {error}"))?;
-        self.job = Some(MaterialJob { rx, cancel, progress, total });
-        self.message = if final_only { "Calculando material acumulado desde el NC definitivo" }
-            else { "Preparando reproduccion multiherramienta" }.into();
+        self.job = Some(MaterialJob {
+            rx,
+            cancel,
+            progress,
+            total,
+        });
+        self.message = if final_only {
+            "Calculando material acumulado desde el NC definitivo"
+        } else {
+            "Preparando reproduccion multiherramienta"
+        }
+        .into();
+        Ok(())
+    }
+
+    /// Resolve only the needed NC prefixes. Cache is owned by the playback UI,
+    /// survives closing the session, and contains only completed operation states.
+    /// The local playback starts at the selected operation's accumulated input.
+    pub(crate) fn prepare_local(
+        &mut self,
+        project: &Project,
+        program: Arc<MaterialProgram>,
+        operation: usize,
+        cache: Arc<std::sync::Mutex<Option<MaterialPrefixCache>>>,
+        context: MaterialCacheContext,
+        keys: Vec<MaterialOperationKey>,
+        final_only: bool,
+    ) -> Result<(), String> {
+        let span = program
+            .intervals()
+            .get(operation)
+            .ok_or("Operacion NC fuera de rango")?;
+        if keys.len() != program.intervals().len() {
+            return Err("Procedencia NC incompleta".into());
+        }
+        let cutter = span.cutter;
+        let total = if final_only {
+            span.range.end
+        } else {
+            span.range.start
+        };
+        let stock = project.stock.as_ref().ok_or("Define un bruto")?;
+        let stock_spec = StockBox {
+            min_mm: stock.min,
+            size_mm: stock.size,
+        };
+        stock_spec.validate()?;
+        self.clear();
+        self.use_sparse = true;
+        self.visible = true;
+        self.final_only = final_only;
+        self.selected_tool_id = None;
+        let config = SparseConfig {
+            stock: stock_spec,
+            cutter: program.intervals()[0].cutter,
+            spacing_mm: self.spacing_mm,
+            checkpoint_every: 25,
+            max_checkpoints: 4,
+            height_budget_mib: self.history_budget_mib,
+        };
+        // Preflight grid size before dispatching a potentially costly worker.
+        let probe = SparseMaterial::new(config)?;
+        let nodes = probe.cells()[0]
+            .checked_mul(probe.cells()[1])
+            .ok_or("Rejilla XY demasiado grande")?;
+        if nodes > 32_000_000 {
+            return Err(format!(
+                "El bruto requiere {nodes} alturas; el visor admite 32 millones. Aumenta el paso XY."
+            ));
+        }
+        let retention_mib = self.history_budget_mib;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicUsize::new(0));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_progress = Arc::clone(&progress);
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("lagucam-heightfield-prefix".into())
+            .spawn(move || {
+                let result = (|| -> Result<MaterialResult, String> {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return Err("Calculo cancelado".into());
+                    }
+                    let mut guard = cache.lock().map_err(|_| "Cache de material bloqueada")?;
+                    if guard.is_none() {
+                        *guard = Some(MaterialPrefixCache::new(
+                            config,
+                            context,
+                            retention_mib,
+                            32,
+                        )?);
+                    }
+                    let current = guard.as_mut().ok_or("Cache NC ausente")?;
+                    current.synchronize(config, context, &keys)?;
+                    let boundary = if final_only { operation + 1 } else { operation };
+                    let field = current.resolve_nc_prefix(
+                        &program,
+                        boundary,
+                        &worker_cancel,
+                        &worker_progress,
+                    )?;
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return Err("Calculo cancelado".into());
+                    }
+                    if final_only {
+                        Ok(MaterialResult::Sparse(field, Vec::new()))
+                    } else {
+                        Ok(MaterialResult::LocalProgressive(
+                            field.into_playback_base(cutter)?,
+                            program,
+                            operation,
+                        ))
+                    }
+                })();
+                let _ = tx.send(result);
+            })
+            .map_err(|error| format!("No se pudo iniciar simulacion: {error}"))?;
+        self.job = Some(MaterialJob {
+            rx,
+            cancel,
+            progress,
+            total,
+        });
+        self.message = "Preparando material acumulado desde el NC definitivo".into();
         Ok(())
     }
 
@@ -224,7 +393,9 @@ impl MaterialUi {
         self.tick_sparse_worker(ctx, playhead);
     }
     fn tick_sparse_worker(&mut self, ctx: &egui::Context, playhead: f64) {
-        if self.message.starts_with("ERROR") { return; }
+        if self.message.starts_with("ERROR") {
+            return;
+        }
         let Some(runtime) = self.sparse_runtime.as_ref() else {
             return;
         };
@@ -280,7 +451,8 @@ impl MaterialUi {
 
     /// Diferencia entre el cursor solicitado y el ultimo material recibido.
     pub fn cursor_update_pending(&self, requested: f64) -> bool {
-        self.visible && self.sparse_runtime.is_some()
+        self.visible
+            && self.sparse_runtime.is_some()
             && !self.message.starts_with("ERROR")
             && self.sparse_display_cursor != requested
     }
@@ -366,7 +538,9 @@ impl MaterialUi {
                 for step in [0.025, 0.05, 0.10, 0.20, 0.255, 0.50] {
                     ui.selectable_value(&mut self.spacing_mm, step, format!("{step} mm"));
                 }
-            }).response.on_hover_text("Resolucion XY del material simulado; no modifica el CAM");
+            })
+            .response
+            .on_hover_text("Resolucion XY del material simulado; no modifica el CAM");
         self.spacing_mm != previous
     }
 
@@ -427,7 +601,8 @@ impl MaterialUi {
         // Debe coincidir con el limite de 3 ejes del postprocesador.
         WorkFrame::new(&project.origin, stock, &model.bounds)
             .map_err(|error| format!("Origen CNC incompatible con 3 ejes: {error}"))?;
-        let diag = final_only && std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1");
+        let diag =
+            final_only && std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1");
         let prepare_start = std::time::Instant::now();
         let segments = segments_from_trace(trace, |work_xyz| {
             project
@@ -436,7 +611,12 @@ impl MaterialUi {
                 .map_err(|error| format!("Transformacion NC -> modelo: {error}"))
         })?;
         let total = segments.len();
-        if diag { eprintln!("[HF PREP] trace_to_segments_s={:.6} moves={total}", prepare_start.elapsed().as_secs_f64()); }
+        if diag {
+            eprintln!(
+                "[HF PREP] trace_to_segments_s={:.6} moves={total}",
+                prepare_start.elapsed().as_secs_f64()
+            );
+        }
         let resolution = self.resolution;
         let budget_mib = self.history_budget_mib;
         let use_sparse = self.use_sparse;
@@ -517,6 +697,21 @@ impl MaterialUi {
                 self.message = "Simulacion 2.5D preparada (motor anterior).".into();
                 ctx.request_repaint();
             }
+            Some(Ok(Ok(MaterialResult::LocalProgressive(field, program, operation)))) => {
+                self.job = None;
+                match field.fresh_playback_base().and_then(|initial| {
+                    SparseRuntime::new_batch_interval(field, program, operation)
+                        .map(|runtime| (initial, runtime))
+                }) {
+                    Ok((initial, runtime)) => {
+                        self.sparse_field = Some(initial);
+                        self.sparse_runtime = Some(runtime);
+                        self.message = "Reproduccion desde material acumulado preparada".into();
+                    }
+                    Err(error) => self.message = format!("ERROR iniciando material: {error}"),
+                }
+                ctx.request_repaint();
+            }
             Some(Ok(Ok(MaterialResult::BatchProgressive(field, program)))) => {
                 self.job = None;
                 match field.fresh().and_then(|initial| {
@@ -538,7 +733,11 @@ impl MaterialUi {
                     let region_start = std::time::Instant::now();
                     let regions = field.take_dirty_regions();
                     if std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1") {
-                        eprintln!("[HF REGIONS] seconds={:.6} blocks={}", region_start.elapsed().as_secs_f64(), regions.len());
+                        eprintln!(
+                            "[HF REGIONS] seconds={:.6} blocks={}",
+                            region_start.elapsed().as_secs_f64(),
+                            regions.len()
+                        );
                     }
                     let changed = regions.len();
                     self.sparse_pending.borrow_mut().clear();
@@ -547,9 +746,8 @@ impl MaterialUi {
                     self.sparse_runtime = None;
                     self.sparse_field = Some(field);
                     self.sparse_segments.clear();
-                    self.message = format!(
-                        "Resultado final calculado. {} bloques modificados", changed
-                    );
+                    self.message =
+                        format!("Resultado final calculado. {} bloques modificados", changed);
                 } else {
                     let fresh = field.fresh();
                     match fresh {
@@ -562,7 +760,9 @@ impl MaterialUi {
                                 *self.sparse_cache.borrow_mut() = None;
                                 self.message = "Material asincrono preparado; bruto intacto".into();
                             }
-                            Err(error) => self.message = format!("ERROR iniciando material: {error}"),
+                            Err(error) => {
+                                self.message = format!("ERROR iniciando material: {error}")
+                            }
                         },
                         Err(error) => self.message = format!("ERROR creando bruto: {error}"),
                     }

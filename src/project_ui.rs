@@ -41,7 +41,6 @@ fn paint_tree_icon(ui: &egui::Ui, rect: egui::Rect, icon: TreeIcon, header: bool
     crate::icons::paint(ui, center, glyph, color, 14.0);
 }
 
-
 fn icon_selectable_label(
     ui: &mut egui::Ui,
     selected: bool,
@@ -134,9 +133,11 @@ pub fn operation_commands(
             {
                 command = Some(OperationCommand::GenerateAllNc);
             }
-            if ui.add_enabled(active > 0 && !simulation_open, egui::Button::new("Simular"))
+            if ui
+                .add_enabled(active > 0 && !simulation_open, egui::Button::new("Simular"))
                 .on_hover_text("Simular el material final acumulado de las operaciones activas")
-                .clicked() {
+                .clicked()
+            {
                 command = Some(OperationCommand::SimulateAll);
             }
         });

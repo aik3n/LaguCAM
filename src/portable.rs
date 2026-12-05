@@ -26,9 +26,16 @@ fn path_for(executable: &Path, file: &str) -> Result<PathBuf, String> {
     // portable executable continues to use its own adjacent configuration.
     let source = Path::new(env!("CARGO_MANIFEST_DIR"));
     let build = source.join("target");
-    let root = match (executable.canonicalize(), build.canonicalize(), source.canonicalize()) {
-        (Ok(exe), Ok(target), Ok(project)) if exe.starts_with(&target)
-            && project.join("Cargo.toml").is_file() => project,
+    let root = match (
+        executable.canonicalize(),
+        build.canonicalize(),
+        source.canonicalize(),
+    ) {
+        (Ok(exe), Ok(target), Ok(project))
+            if exe.starts_with(&target) && project.join("Cargo.toml").is_file() =>
+        {
+            project
+        }
         _ => parent.to_path_buf(),
     };
     Ok(root.join("config").join(file))

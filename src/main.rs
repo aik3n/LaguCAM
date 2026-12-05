@@ -289,7 +289,11 @@ impl App {
             panels: panel_layout::PanelLayout::load(),
             options: options::Options::load(&cc.egui_ctx),
         };
-        app.test_parallel.set_geometry(app.options.geometry_step_mm(), &mut app.project, &app.tool_library);
+        app.test_parallel.set_geometry(
+            app.options.geometry_step_mm(),
+            &mut app.project,
+            &app.tool_library,
+        );
         app.test_parallel.set_memory(app.options.memory_settings());
         if let Some(path) = std::env::args_os().nth(1) {
             app.open(PathBuf::from(path), cc.egui_ctx.clone());
@@ -955,8 +959,14 @@ impl App {
                 }
             });
             ui.menu_button("Vista", |ui| {
-                if ui.add_enabled(self.test_parallel.has_calculation_report() && self.batch_calculation.is_none(),
-                    egui::Button::new("Último resumen CAM…")).clicked() {
+                if ui
+                    .add_enabled(
+                        self.test_parallel.has_calculation_report()
+                            && self.batch_calculation.is_none(),
+                        egui::Button::new("Último resumen CAM…"),
+                    )
+                    .clicked()
+                {
                     self.test_parallel.open_calculation_report();
                     ui.close();
                 }
@@ -1009,19 +1019,35 @@ impl App {
                 if self.nc_playback_ui.simulation_open() {
                     return Err("Cierra la simulacion anterior antes de iniciar otra".into());
                 }
-                let (text, xyz, tool) = self.nc_export_ui.playback_for_operation(
-                    index,
-                    &self.project,
-                    &self.test_parallel,
-                    &self.post_ui,
-                )?;
-                self.nc_playback_ui.load_generated_compact(
-                    text,
-                    xyz,
-                    tool,
-                    &self.project,
-                    &self.tool_library,
-                )?;
+                let accumulated = self.project.operations.items[index].active
+                    && self.project.operations.items[..index]
+                        .iter()
+                        .any(|op| op.active);
+                if accumulated {
+                    let input = cam_combined_nc::NcBatchExportUi::simulation_input_until(
+                        &self.project,
+                        &self.test_parallel,
+                        &self.tool_library,
+                        &self.post_ui,
+                        index,
+                    )?;
+                    self.nc_playback_ui
+                        .load_generated_operation(input, &self.project, index)?;
+                } else {
+                    let (text, xyz, tool) = self.nc_export_ui.playback_for_operation(
+                        index,
+                        &self.project,
+                        &self.test_parallel,
+                        &self.post_ui,
+                    )?;
+                    self.nc_playback_ui.load_generated_compact(
+                        text,
+                        xyz,
+                        tool,
+                        &self.project,
+                        &self.tool_library,
+                    )?;
+                }
                 Ok(())
             }
         }
@@ -1041,7 +1067,10 @@ impl App {
             }
             return;
         }
-        if matches!(command, OperationCommand::CalculateAll | OperationCommand::SimulateAll) {
+        if matches!(
+            command,
+            OperationCommand::CalculateAll | OperationCommand::SimulateAll
+        ) {
             let simulate = command == OperationCommand::SimulateAll;
             if self.project.selection != project::selection::Selection::Operations {
                 self.message = "ERROR: Selecciona el nodo Operaciones".into();
@@ -1068,6 +1097,32 @@ impl App {
         if matches!(command, OperationCommand::Simulate(_)) && self.nc_playback_ui.simulation_open()
         {
             self.message = "ERROR: Cierra la simulacion anterior".into();
+            return;
+        }
+        if matches!(command, OperationCommand::Simulate(_))
+            && self
+                .project
+                .operations
+                .items
+                .get(index)
+                .is_some_and(|op| op.active)
+            && self.project.operations.items[..index]
+                .iter()
+                .any(|op| op.active)
+            && self
+                .project
+                .operations
+                .items
+                .iter()
+                .enumerate()
+                .take(index + 1)
+                .any(|(i, op)| {
+                    op.active
+                        && (op.status != project::operations::OperationStatus::Ready
+                            || self.test_parallel.nc_result(i).is_none())
+                })
+        {
+            self.start_individual_accumulated_calculation(index, ctx);
             return;
         }
         if self.test_parallel.nc_result(index).is_some()
@@ -1140,9 +1195,13 @@ impl App {
             return Err("Cierra la simulacion anterior".into());
         }
         let input = cam_combined_nc::NcBatchExportUi::simulation_input(
-            &self.project, &self.test_parallel, &self.tool_library, &self.post_ui,
+            &self.project,
+            &self.test_parallel,
+            &self.tool_library,
+            &self.post_ui,
         )?;
-        self.nc_playback_ui.load_generated_batch(input, &self.project)
+        self.nc_playback_ui
+            .load_generated_batch(input, &self.project)
     }
 
     fn start_batch_calculation(&mut self, ctx: &egui::Context, simulate_after: bool) {
@@ -1163,6 +1222,25 @@ impl App {
             return;
         };
         batch.simulate_after = simulate_after;
+        self.batch_calculation = Some(batch);
+        self.continue_batch_calculation(ctx);
+    }
+
+    fn start_individual_accumulated_calculation(&mut self, index: usize, ctx: &egui::Context) {
+        if self.busy()
+            || self.test_parallel.calculation_running()
+            || self.batch_calculation.is_some()
+        {
+            self.message = "ERROR: Ya existe una tarea CAM en curso".into();
+            return;
+        }
+        let Some(mut batch) = cam_batch::BatchCalculation::from_project(&self.project) else {
+            self.message = "ERROR: No hay operaciones activas".into();
+            return;
+        };
+        batch.queued.retain(|&i| i <= index);
+        batch.total = batch.queued.len();
+        batch.simulate_operation = Some(index);
         self.batch_calculation = Some(batch);
         self.continue_batch_calculation(ctx);
     }
@@ -1254,6 +1332,14 @@ impl App {
                 batch.total, batch.calculated, batch.reused, batch.skipped
             );
         }
+        if let Some(index) = batch.simulate_operation
+            && batch.errors.is_empty()
+        {
+            match self.execute_ready_cam_command(project_ui::OperationCommand::Simulate(index)) {
+                Ok(()) => self.message = "Preparando simulacion individual acumulada".into(),
+                Err(error) => self.message = format!("ERROR: {error}"),
+            }
+        }
         if batch.simulate_after && batch.errors.is_empty() {
             match self.start_batch_simulation() {
                 Ok(()) => self.message = "Calculando simulacion final conjunta".into(),
@@ -1266,27 +1352,41 @@ impl App {
         ui.set_height(28.0);
         ui.horizontal(|ui| {
             let task = self.nc_playback_ui.processing_progress().or_else(|| {
-                self.sample_profile_job.is_some().then_some(("Calculando perfiles", None))
+                self.sample_profile_job
+                    .is_some()
+                    .then_some(("Calculando perfiles", None))
             });
             if let Some((label, fraction)) = task {
                 ui.label(label);
                 if let Some(fraction) = fraction {
-                    ui.add(egui::ProgressBar::new(fraction).desired_width(180.0).show_percentage());
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(180.0)
+                            .show_percentage(),
+                    );
                 } else {
                     ui.spinner();
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(80));
             } else if self.message.starts_with("ERROR") {
                 ui.colored_label(egui::Color32::RED, &self.message);
-            } else if self.test_parallel.calculation_message().starts_with("ERROR") {
+            } else if self
+                .test_parallel
+                .calculation_message()
+                .starts_with("ERROR")
+            {
                 ui.colored_label(egui::Color32::RED, self.test_parallel.calculation_message());
             }
-
         });
     }
 
     // Una sola presentacion de progreso para tareas explicitas cancelables.
-    fn processing_content(ui: &mut egui::Ui, detail: &str, fraction: Option<f32>, cancelling: bool) -> bool {
+    fn processing_content(
+        ui: &mut egui::Ui,
+        detail: &str,
+        fraction: Option<f32>,
+        cancelling: bool,
+    ) -> bool {
         ui.set_width(300.0);
         if !detail.is_empty() {
             ui.label(detail);
@@ -1297,13 +1397,19 @@ impl App {
                 ui.label("Cancelando...");
             });
         } else if let Some(fraction) = fraction {
-            ui.add(egui::ProgressBar::new(fraction).desired_width(ui.available_width()).show_percentage());
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .desired_width(ui.available_width())
+                    .show_percentage(),
+            );
         } else {
             ui.spinner();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_enabled(!cancelling, egui::Button::new("Cancelar")).clicked()
-        }).inner
+            ui.add_enabled(!cancelling, egui::Button::new("Cancelar"))
+                .clicked()
+        })
+        .inner
     }
 
     fn show_processing(&mut self, ctx: &egui::Context) {
@@ -1321,7 +1427,8 @@ impl App {
                 .show(ctx, |ui| {
                     ui.heading("Importando STL");
                     Self::processing_content(ui, detail, Some(fraction), cancelling)
-                }).inner;
+                })
+                .inner;
             if cancel {
                 self.cancel.store(true, Ordering::Relaxed);
                 self.renderer.lock().abort_upload();
@@ -1336,14 +1443,28 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(80));
             return;
         }
-        if cam.is_none() && self.batch_calculation.is_none() { return; }
-        let elapsed = self.cam_progress_started.map_or(0, |start| start.elapsed().as_secs());
+        if cam.is_none() && self.batch_calculation.is_none() {
+            return;
+        }
+        let elapsed = self
+            .cam_progress_started
+            .map_or(0, |start| start.elapsed().as_secs());
         let (fraction, cancelling) = cam.map_or((None, false), |(done, total, cancelling)| {
-            ((total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0)), cancelling)
+            (
+                (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0)),
+                cancelling,
+            )
         });
-        let detail = self.batch_calculation.as_ref().map_or_else(String::new, |batch| {
-            format!("Operacion {} / {}", (batch.completed() + 1).min(batch.total), batch.total)
-        });
+        let detail = self
+            .batch_calculation
+            .as_ref()
+            .map_or_else(String::new, |batch| {
+                format!(
+                    "Operacion {} / {}",
+                    (batch.completed() + 1).min(batch.total),
+                    batch.total
+                )
+            });
         let mut cancel = false;
         egui::Window::new("Calculando CAM")
             .id(egui::Id::unique("lagucam_cam_progress"))
@@ -1351,25 +1472,44 @@ impl App {
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
-                ui.label(format!("Tiempo transcurrido: {:02}:{:02}:{:02}",
-                    elapsed / 3600, (elapsed / 60) % 60, elapsed % 60));
+                ui.label(format!(
+                    "Tiempo transcurrido: {:02}:{:02}:{:02}",
+                    elapsed / 3600,
+                    (elapsed / 60) % 60,
+                    elapsed % 60
+                ));
                 if let Some((done, total, _)) = cam {
                     if done == 0 {
                         ui.label("Preparando geometría…");
                     } else if done >= total {
                         ui.label("Finalizando…");
                     } else if let Some(eta) = self.test_parallel.calculation_eta_seconds() {
-                        ui.label(format!("ETA: {:02}:{:02}:{:02}",
-                            eta / 3600, (eta / 60) % 60, eta % 60));
+                        ui.label(format!(
+                            "ETA: {:02}:{:02}:{:02}",
+                            eta / 3600,
+                            (eta / 60) % 60,
+                            eta % 60
+                        ));
                     } else {
                         ui.label("ETA: estimando…");
                     }
                 }
-                if !detail.is_empty() { ui.label(&detail); }
+                if !detail.is_empty() {
+                    ui.label(&detail);
+                }
                 if let Some(value) = fraction {
                     ui.add(egui::ProgressBar::new(value).show_percentage());
                 }
-                cancel = ui.add_enabled(!cancelling, egui::Button::new(if cancelling { "Cancelando…" } else { "Cancelar" })).clicked();
+                cancel = ui
+                    .add_enabled(
+                        !cancelling,
+                        egui::Button::new(if cancelling {
+                            "Cancelando…"
+                        } else {
+                            "Cancelar"
+                        }),
+                    )
+                    .clicked();
             });
         if cancel {
             self.test_parallel.cancel_current_calculation();
@@ -1535,12 +1675,31 @@ impl App {
                     mesh.set_model_color(model_color);
                     mesh.set_visual_transform(visual_transform);
                     let viewport = info.viewport_in_pixels();
-                    let reduced = mesh.paint(painter.gl(), yaw, pitch, distance, aspect, pan, projection,
+                    let reduced = mesh.paint(
+                        painter.gl(),
+                        yaw,
+                        pitch,
+                        distance,
+                        aspect,
+                        pan,
+                        projection,
                         render::CacheTarget {
                             framebuffer: painter.intermediate_fbo(),
-                            viewport: [viewport.left_px, viewport.from_bottom_px, viewport.width_px, viewport.height_px],
-                            clip: [clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px],
-                        }, picking.is_some() || !lod_enabled);
+                            viewport: [
+                                viewport.left_px,
+                                viewport.from_bottom_px,
+                                viewport.width_px,
+                                viewport.height_px,
+                            ],
+                            clip: [
+                                clip.left_px,
+                                clip.from_bottom_px,
+                                clip.width_px,
+                                clip.height_px,
+                            ],
+                        },
+                        picking.is_some() || !lod_enabled,
+                    );
                     if reduced {
                         // Asegurar la recuperacion de calidad al cesar el movimiento.
                         pick_ctx.request_repaint_after(Duration::from_millis(100));
@@ -1816,7 +1975,10 @@ impl eframe::App for App {
         self.resume_pending_cam_command();
         self.continue_batch_calculation(ui.ctx());
         if self.nc_playback_ui.sync_batch_session(
-            &self.project, &self.test_parallel, &self.tool_library, &self.post_ui,
+            &self.project,
+            &self.test_parallel,
+            &self.tool_library,
+            &self.post_ui,
         ) {
             self.message = "ERROR: Simulacion conjunta invalidada; han cambiado las operaciones, herramientas o el postprocesador".into();
         }
@@ -1947,22 +2109,32 @@ impl eframe::App for App {
             && self.pending_cam_command.is_none()
             && !self.nc_playback_ui.simulation_open();
         self.options.show(ui.ctx(), geometry_editable);
-        self.test_parallel.set_memory(self.options.memory_settings());
-        if self.test_parallel.set_geometry(self.options.geometry_step_mm(), &mut self.project, &self.tool_library) {
+        self.test_parallel
+            .set_memory(self.options.memory_settings());
+        if self.test_parallel.set_geometry(
+            self.options.geometry_step_mm(),
+            &mut self.project,
+            &self.tool_library,
+        ) {
             self.nc_export_ui = nc_export_ui::NcExportUi::default();
             self.nc_batch_export.invalidate();
             self.nc_playback_ui.invalidate_generated();
-            self.message = "Configuracion del motor CAM modificada: vuelve a calcular las trayectorias".into();
+            self.message =
+                "Configuracion del motor CAM modificada: vuelve a calcular las trayectorias".into();
             ui.ctx().request_repaint();
         }
         self.show_processing(ui.ctx());
-        let name = self.project_path.as_deref()
+        let name = self
+            .project_path
+            .as_deref()
             .and_then(|path| path.file_stem())
             .map(|name| name.to_string_lossy());
         let dirty = self.is_dirty();
-        let title = format!("LaguCAM - {}{}",
+        let title = format!(
+            "LaguCAM - {}{}",
             if dirty { "* " } else { "" },
-            name.as_deref().unwrap_or("Sin título"));
+            name.as_deref().unwrap_or("Sin título")
+        );
         let title_id = egui::Id::new("lagucam_native_window_title");
         let changed = ui.ctx().data_mut(|data| {
             if data.get_temp::<String>(title_id).as_ref() == Some(&title) {
@@ -1973,10 +2145,14 @@ impl eframe::App for App {
             }
         });
         if changed {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
-        if !self.busy() && self.batch_calculation.is_none() && self.pending_cam_command.is_none()
-            && !self.ask_unsaved {
+        if !self.busy()
+            && self.batch_calculation.is_none()
+            && self.pending_cam_command.is_none()
+            && !self.ask_unsaved
+        {
             self.test_parallel.show_calculation_report(ui.ctx());
         }
     }

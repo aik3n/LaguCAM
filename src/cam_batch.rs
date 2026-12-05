@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 pub struct BatchCalculation {
     pub queued: VecDeque<usize>,
     pub simulate_after: bool,
+    pub simulate_operation: Option<usize>,
     pub current: Option<usize>,
     pub total: usize,
     pub calculated: usize,
@@ -29,6 +30,7 @@ impl BatchCalculation {
         Some(Self {
             total: queued.len(),
             simulate_after: false,
+            simulate_operation: None,
             queued,
             current: None,
             calculated: 0,
@@ -48,6 +50,9 @@ impl BatchCalculation {
             *index = remap_index_after_move(*index, from, to);
         }
         if let Some(index) = &mut self.current {
+            *index = remap_index_after_move(*index, from, to);
+        }
+        if let Some(index) = &mut self.simulate_operation {
             *index = remap_index_after_move(*index, from, to);
         }
     }

@@ -48,27 +48,43 @@ fn half_angle(deg: f64) -> Result<f64, String> {
 #[derive(Clone, Copy, Debug)]
 enum Profile {
     Round(f64),
-    Cone { core: f64, slope: f64 },
-    ConeBall { sphere: f64, tangent: f64, height: f64, slope: f64 },
+    Cone {
+        core: f64,
+        slope: f64,
+    },
+    ConeBall {
+        sphere: f64,
+        tangent: f64,
+        height: f64,
+        slope: f64,
+    },
 }
 fn sphere_height(r: f64, rho: f64) -> f64 {
     let u = (rho / r).clamp(0.0, 1.0);
-    r * (u*u / (1.0 + ((1.0-u)*(1.0+u)).sqrt()))
+    r * (u * u / (1.0 + ((1.0 - u) * (1.0 + u)).sqrt()))
 }
 impl Profile {
     fn height(self, radius: f64, rho: f64) -> f64 {
         match self {
             Self::Round(0.0) => 0.0,
-            Self::Round(corner) => sphere_height(corner, (rho-(radius-corner)).max(0.0).min(corner)),
-            Self::Cone { core, slope } => (rho-core).max(0.0)*slope,
-            Self::ConeBall { sphere, tangent, height, slope } => {
-                if rho <= tangent { sphere_height(sphere, rho) }
-                else { height + (rho-tangent)*slope }
+            Self::Round(corner) => {
+                sphere_height(corner, (rho - (radius - corner)).max(0.0).min(corner))
+            }
+            Self::Cone { core, slope } => (rho - core).max(0.0) * slope,
+            Self::ConeBall {
+                sphere,
+                tangent,
+                height,
+                slope,
+            } => {
+                if rho <= tangent {
+                    sphere_height(sphere, rho)
+                } else {
+                    height + (rho - tangent) * slope
+                }
             }
         }
     }
-
-
 }
 
 /// Perfil radial continuo de la envolvente inferior de una herramienta.
@@ -103,7 +119,11 @@ impl CutterProfile {
     /// intervals are omitted, except an entirely horizontal profile.
     pub(super) fn components(&self) -> ([RadialComponent; 4], usize) {
         use ComponentShape::{Arc, Linear};
-        let empty = RadialComponent { lo: 0.0, hi: 0.0, shape: Linear { slope: 0.0 } };
+        let empty = RadialComponent {
+            lo: 0.0,
+            hi: 0.0,
+            shape: Linear { slope: 0.0 },
+        };
         let mut out = [empty; 4];
         let mut count = 0;
         let mut push = |lo: f64, hi: f64, shape: ComponentShape| {
@@ -116,19 +136,42 @@ impl CutterProfile {
         let a = self.allowance;
         match self.profile {
             Profile::Round(corner) => {
-                let core = if corner == 0.0 { self.radius } else { (r-corner)+a };
+                let core = if corner == 0.0 {
+                    self.radius
+                } else {
+                    (r - corner) + a
+                };
                 push(0.0, core, Linear { slope: 0.0 });
-                push(core, self.radius, Arc { core, radius: corner });
+                push(
+                    core,
+                    self.radius,
+                    Arc {
+                        core,
+                        radius: corner,
+                    },
+                );
             }
             Profile::Cone { core, slope } => {
-                let start = core+a;
+                let start = core + a;
                 push(0.0, start, Linear { slope: 0.0 });
                 push(start, self.radius, Linear { slope });
             }
-            Profile::ConeBall { sphere, tangent, slope, .. } => {
-                let end = tangent+a;
+            Profile::ConeBall {
+                sphere,
+                tangent,
+                slope,
+                ..
+            } => {
+                let end = tangent + a;
                 push(0.0, a, Linear { slope: 0.0 });
-                push(a, end, Arc { core: a, radius: sphere });
+                push(
+                    a,
+                    end,
+                    Arc {
+                        core: a,
+                        radius: sphere,
+                    },
+                );
                 push(end, self.radius, Linear { slope });
             }
         }
@@ -142,31 +185,77 @@ impl CutterProfile {
         }
         let (diameter, profile) = match cutter {
             CutterGeometry::Flat { diameter_model } => (diameter_model, Profile::Round(0.0)),
-            CutterGeometry::BallNose { diameter_model } => (diameter_model, Profile::Round(diameter_model * 0.5)),
-            CutterGeometry::BullNose { diameter_model, corner_radius_model } => {
-                if !corner_radius_model.is_finite() || corner_radius_model <= 0.0 || corner_radius_model > diameter_model * 0.5 {
+            CutterGeometry::BallNose { diameter_model } => {
+                (diameter_model, Profile::Round(diameter_model * 0.5))
+            }
+            CutterGeometry::BullNose {
+                diameter_model,
+                corner_radius_model,
+            } => {
+                if !corner_radius_model.is_finite()
+                    || corner_radius_model <= 0.0
+                    || corner_radius_model > diameter_model * 0.5
+                {
                     return Err("Radio toroidal invalido".into());
                 }
                 (diameter_model, Profile::Round(corner_radius_model))
             }
-            CutterGeometry::VBit { diameter_model, included_angle_deg } => {
+            CutterGeometry::VBit {
+                diameter_model,
+                included_angle_deg,
+            } => {
                 let a = half_angle(included_angle_deg)?;
-                (diameter_model, Profile::Cone { core: 0.0, slope: 1.0/a.tan() })
+                (
+                    diameter_model,
+                    Profile::Cone {
+                        core: 0.0,
+                        slope: 1.0 / a.tan(),
+                    },
+                )
             }
-            CutterGeometry::ConicalFlat { diameter_model, tip_diameter_model, included_angle_deg } => {
+            CutterGeometry::ConicalFlat {
+                diameter_model,
+                tip_diameter_model,
+                included_angle_deg,
+            } => {
                 let a = half_angle(included_angle_deg)?;
-                if !tip_diameter_model.is_finite() || tip_diameter_model <= 0.0 || tip_diameter_model >= diameter_model {
+                if !tip_diameter_model.is_finite()
+                    || tip_diameter_model <= 0.0
+                    || tip_diameter_model >= diameter_model
+                {
                     return Err("Diametro de punta plana invalido".into());
                 }
-                (diameter_model, Profile::Cone { core: tip_diameter_model*0.5, slope: 1.0/a.tan() })
+                (
+                    diameter_model,
+                    Profile::Cone {
+                        core: tip_diameter_model * 0.5,
+                        slope: 1.0 / a.tan(),
+                    },
+                )
             }
-            CutterGeometry::ConicalBall { diameter_model, tip_sphere_radius_model: sphere, included_angle_deg } => {
+            CutterGeometry::ConicalBall {
+                diameter_model,
+                tip_sphere_radius_model: sphere,
+                included_angle_deg,
+            } => {
                 let a = half_angle(included_angle_deg)?;
-                let tangent = sphere*a.cos();
-                if !sphere.is_finite() || sphere <= 0.0 || tangent <= 0.0 || tangent >= diameter_model*0.5 {
+                let tangent = sphere * a.cos();
+                if !sphere.is_finite()
+                    || sphere <= 0.0
+                    || tangent <= 0.0
+                    || tangent >= diameter_model * 0.5
+                {
                     return Err("Radio de punta esferica invalido".into());
                 }
-                (diameter_model, Profile::ConeBall { sphere, tangent, height: sphere_height(sphere,tangent), slope: 1.0/a.tan() })
+                (
+                    diameter_model,
+                    Profile::ConeBall {
+                        sphere,
+                        tangent,
+                        height: sphere_height(sphere, tangent),
+                        slope: 1.0 / a.tan(),
+                    },
+                )
             }
         };
         let nominal_radius = diameter * 0.5;
@@ -178,13 +267,27 @@ impl CutterProfile {
         if !max_height.is_finite() || !(radius + max_height.abs()).is_finite() {
             return Err("Altura del perfil fuera de rango".into());
         }
-        Ok(Self { profile, nominal_radius, radius, allowance, max_height })
+        Ok(Self {
+            profile,
+            nominal_radius,
+            radius,
+            allowance,
+            max_height,
+        })
     }
 
-    pub fn nominal_radius(&self) -> f64 { self.nominal_radius }
-    pub fn radius(&self) -> f64 { self.radius }
-    pub fn allowance(&self) -> f64 { self.allowance }
-    pub fn nominal_max_height(&self) -> f64 { self.max_height }
+    pub fn nominal_radius(&self) -> f64 {
+        self.nominal_radius
+    }
+    pub fn radius(&self) -> f64 {
+        self.radius
+    }
+    pub fn allowance(&self) -> f64 {
+        self.allowance
+    }
+    pub fn nominal_max_height(&self) -> f64 {
+        self.max_height
+    }
 
     /// Altura relativa a la punta nominal. Fuera del disco de influencia
     /// no existe perfil de corte. El sobrematerial no se suma solo en Z.
@@ -194,9 +297,12 @@ impl CutterProfile {
             return None;
         }
         // Preserve the nominal endpoint even when (R+a)-a rounds below R.
-        let radial = if rho == self.radius { self.nominal_radius }
-            else { (rho-self.allowance).max(0.0).min(self.nominal_radius) };
-        let z = self.profile.height(self.nominal_radius, radial)-self.allowance;
+        let radial = if rho == self.radius {
+            self.nominal_radius
+        } else {
+            (rho - self.allowance).max(0.0).min(self.nominal_radius)
+        };
+        let z = self.profile.height(self.nominal_radius, radial) - self.allowance;
         z.is_finite().then_some(z)
     }
 }
@@ -206,23 +312,53 @@ mod tests {
     use super::*;
     #[test]
     fn radial_axial_allowance_keeps_flat_bottom_and_original_arc() {
-        let flat=CutterProfile::new(CutterGeometry::Flat{diameter_model:2.0},0.25).unwrap();
-        assert_eq!(flat.radius(),1.25);
-        assert_eq!(flat.height_at(1.25),Some(-0.25));
-        let ball=CutterProfile::new(CutterGeometry::BallNose{diameter_model:2.0},0.25).unwrap();
-        assert_eq!(ball.height_at(0.25),Some(-0.25));
-        assert_eq!(ball.height_at(1.25),Some(0.75));
-        assert!((ball.height_at(0.75).unwrap()-(1.0-0.75_f64.sqrt()-0.25)).abs()<1e-12);
+        let flat = CutterProfile::new(
+            CutterGeometry::Flat {
+                diameter_model: 2.0,
+            },
+            0.25,
+        )
+        .unwrap();
+        assert_eq!(flat.radius(), 1.25);
+        assert_eq!(flat.height_at(1.25), Some(-0.25));
+        let ball = CutterProfile::new(
+            CutterGeometry::BallNose {
+                diameter_model: 2.0,
+            },
+            0.25,
+        )
+        .unwrap();
+        assert_eq!(ball.height_at(0.25), Some(-0.25));
+        assert_eq!(ball.height_at(1.25), Some(0.75));
+        assert!((ball.height_at(0.75).unwrap() - (1.0 - 0.75_f64.sqrt() - 0.25)).abs() < 1e-12);
     }
     #[test]
     fn continuous_profiles_cover_the_six_cutters() {
         let cutters = [
-            CutterGeometry::Flat { diameter_model: 6.0 },
-            CutterGeometry::BallNose { diameter_model: 6.0 },
-            CutterGeometry::BullNose { diameter_model: 6.0, corner_radius_model: 0.5 },
-            CutterGeometry::VBit { diameter_model: 6.0, included_angle_deg: 30.0 },
-            CutterGeometry::ConicalFlat { diameter_model: 6.0, tip_diameter_model: 0.2, included_angle_deg: 30.0 },
-            CutterGeometry::ConicalBall { diameter_model: 6.0, tip_sphere_radius_model: 0.1, included_angle_deg: 30.0 },
+            CutterGeometry::Flat {
+                diameter_model: 6.0,
+            },
+            CutterGeometry::BallNose {
+                diameter_model: 6.0,
+            },
+            CutterGeometry::BullNose {
+                diameter_model: 6.0,
+                corner_radius_model: 0.5,
+            },
+            CutterGeometry::VBit {
+                diameter_model: 6.0,
+                included_angle_deg: 30.0,
+            },
+            CutterGeometry::ConicalFlat {
+                diameter_model: 6.0,
+                tip_diameter_model: 0.2,
+                included_angle_deg: 30.0,
+            },
+            CutterGeometry::ConicalBall {
+                diameter_model: 6.0,
+                tip_sphere_radius_model: 0.1,
+                included_angle_deg: 30.0,
+            },
         ];
         for cutter in cutters {
             let nominal = CutterProfile::new(cutter, 0.0).unwrap();
@@ -236,16 +372,29 @@ mod tests {
                 assert_eq!(p.height_at(-0.1), None);
                 assert_eq!(p.height_at(f64::NAN), None);
                 assert_eq!(p.height_at(p.radius().next_up()), None);
-                assert!((p.height_at(p.radius()).unwrap()-(nominal.nominal_max_height()-allowance)).abs()<1e-6);
+                assert!(
+                    (p.height_at(p.radius()).unwrap() - (nominal.nominal_max_height() - allowance))
+                        .abs()
+                        < 1e-6
+                );
                 let mut last = -allowance;
                 for i in 1..=512 {
-                    let rho = if i == 512 { p.radius() } else { p.radius() * i as f64 / 512.0 };
+                    let rho = if i == 512 {
+                        p.radius()
+                    } else {
+                        p.radius() * i as f64 / 512.0
+                    };
                     let z = p.height_at(rho).unwrap();
-                    assert!(z >= last - 1e-12, "nonmonotone: {cutter:?}, r={rho}, a={allowance}");
+                    assert!(
+                        z >= last - 1e-12,
+                        "nonmonotone: {cutter:?}, r={rho}, a={allowance}"
+                    );
                     last = z;
-                    let shifted=(rho-allowance).max(0.0).min(nominal.radius());
+                    let shifted = (rho - allowance).max(0.0).min(nominal.radius());
                     if i != 512 {
-                        assert!((z-(nominal.height_at(shifted).unwrap()-allowance)).abs()<1e-12);
+                        assert!(
+                            (z - (nominal.height_at(shifted).unwrap() - allowance)).abs() < 1e-12
+                        );
                     }
                     if let Some(h) = nominal.height_at(rho) {
                         assert!(z <= h + 1e-12, "offset above nominal: {cutter:?}");
@@ -257,31 +406,63 @@ mod tests {
 
     #[test]
     fn conical_ball_uses_the_full_cutting_diameter() {
-        let p = CutterProfile::new(CutterGeometry::ConicalBall {
-            diameter_model: 6.0, tip_sphere_radius_model: 0.1, included_angle_deg: 30.0,
-        }, 0.0).unwrap();
+        let p = CutterProfile::new(
+            CutterGeometry::ConicalBall {
+                diameter_model: 6.0,
+                tip_sphere_radius_model: 0.1,
+                included_angle_deg: 30.0,
+            },
+            0.0,
+        )
+        .unwrap();
         let alpha = 15_f64.to_radians();
         let tangent = 0.1 * alpha.cos();
         let h = 0.1 * (1.0 - alpha.sin());
         assert!((p.height_at(tangent).unwrap() - h).abs() < 1e-12);
-        assert!((p.height_at(3.0).unwrap() - (h + (3.0-tangent)/alpha.tan())).abs() < 1e-12);
+        assert!((p.height_at(3.0).unwrap() - (h + (3.0 - tangent) / alpha.tan())).abs() < 1e-12);
         assert_eq!(p.height_at(3.001), None);
     }
 
     #[test]
     fn invalid_continuous_profiles_fail_before_sampling() {
         for cutter in [
-            CutterGeometry::BallNose { diameter_model: 0.0 },
-            CutterGeometry::Flat { diameter_model: f64::NAN },
-            CutterGeometry::BullNose { diameter_model: 2.0, corner_radius_model: 2.0 },
-            CutterGeometry::VBit { diameter_model: 6.0, included_angle_deg: 180.0 },
-            CutterGeometry::ConicalFlat { diameter_model: 6.0, tip_diameter_model: 6.0, included_angle_deg: 30.0 },
-            CutterGeometry::ConicalBall { diameter_model: 6.0, tip_sphere_radius_model: 6.0, included_angle_deg: 30.0 },
+            CutterGeometry::BallNose {
+                diameter_model: 0.0,
+            },
+            CutterGeometry::Flat {
+                diameter_model: f64::NAN,
+            },
+            CutterGeometry::BullNose {
+                diameter_model: 2.0,
+                corner_radius_model: 2.0,
+            },
+            CutterGeometry::VBit {
+                diameter_model: 6.0,
+                included_angle_deg: 180.0,
+            },
+            CutterGeometry::ConicalFlat {
+                diameter_model: 6.0,
+                tip_diameter_model: 6.0,
+                included_angle_deg: 30.0,
+            },
+            CutterGeometry::ConicalBall {
+                diameter_model: 6.0,
+                tip_sphere_radius_model: 6.0,
+                included_angle_deg: 30.0,
+            },
         ] {
             assert!(CutterProfile::new(cutter, 0.0).is_err());
         }
         for allowance in [-0.1, f64::NAN, f64::INFINITY] {
-            assert!(CutterProfile::new(CutterGeometry::Flat { diameter_model: 6.0 }, allowance).is_err());
+            assert!(
+                CutterProfile::new(
+                    CutterGeometry::Flat {
+                        diameter_model: 6.0
+                    },
+                    allowance
+                )
+                .is_err()
+            );
         }
     }
 }

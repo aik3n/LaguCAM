@@ -28,7 +28,10 @@ struct GeometrySettings {
 
 impl Default for GeometrySettings {
     fn default() -> Self {
-        Self { engine: GeometryEngine::Bvh, resolution_mm: 0.025 }
+        Self {
+            engine: GeometryEngine::Bvh,
+            resolution_mm: 0.025,
+        }
     }
 }
 
@@ -70,15 +73,21 @@ pub(crate) struct MemorySettings {
 
 impl Default for MemorySettings {
     fn default() -> Self {
-        Self { mode: MemoryMode::Automatic, manual_gib: 8.0 }
+        Self {
+            mode: MemoryMode::Automatic,
+            manual_gib: 8.0,
+        }
     }
 }
 
 impl MemorySettings {
     fn validate(self) -> Result<(), String> {
         let bytes = self.manual_gib * GIB;
-        if !self.manual_gib.is_finite() || self.manual_gib < 0.25
-            || !bytes.is_finite() || bytes >= isize::MAX as f64 {
+        if !self.manual_gib.is_finite()
+            || self.manual_gib < 0.25
+            || !bytes.is_finite()
+            || bytes >= isize::MAX as f64
+        {
             return Err("Limite de memoria manual invalido".into());
         }
         Ok(())
@@ -98,7 +107,9 @@ impl MemorySettings {
 fn automatic_budget(available: u64) -> Result<usize, String> {
     let bytes = available.saturating_sub(available.div_ceil(4));
     let budget = bytes.min(isize::MAX as u64) as usize;
-    if budget == 0 { return Err("No hay memoria disponible para CAM".into()); }
+    if budget == 0 {
+        return Err("No hay memoria disponible para CAM".into());
+    }
     Ok(budget)
 }
 
@@ -127,19 +138,29 @@ fn available_memory_bytes() -> Result<u64, String> {
     };
     // SAFETY: MEMORYSTATUSEX tiene el layout C esperado y dwLength inicializado.
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
-        return Err(format!("No se puede consultar la memoria disponible: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "No se puede consultar la memoria disponible: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    Ok(status.avail_phys.min(status.avail_page_file).min(status.avail_virtual))
+    Ok(status
+        .avail_phys
+        .min(status.avail_page_file)
+        .min(status.avail_virtual))
 }
 
 #[cfg(target_os = "linux")]
 fn available_memory_bytes() -> Result<u64, String> {
     let info = fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
-    let kib = info.lines().find_map(|line| {
-        let rest = line.strip_prefix("MemAvailable:")?;
-        rest.split_whitespace().next()?.parse::<u64>().ok()
-    }).ok_or("MemAvailable no disponible; selecciona memoria manual")?;
-    kib.checked_mul(1024).ok_or_else(|| "Memoria fuera de rango".into())
+    let kib = info
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("MemAvailable:")?;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .ok_or("MemAvailable no disponible; selecciona memoria manual")?;
+    kib.checked_mul(1024)
+        .ok_or_else(|| "Memoria fuera de rango".into())
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -188,7 +209,11 @@ impl Options {
         if let Some(path) = &path {
             match fs::read(path) {
                 Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-                    Ok(saved) if saved.version == 1 => match saved.geometry.validate().and_then(|_| saved.memory.validate()) {
+                    Ok(saved) if saved.version == 1 => match saved
+                        .geometry
+                        .validate()
+                        .and_then(|_| saved.memory.validate())
+                    {
                         Ok(()) => settings = saved,
                         Err(e) => error = Some(e),
                     },
@@ -412,8 +437,12 @@ mod tests {
         assert_eq!(settings.memory.mode, MemoryMode::Automatic);
         settings.memory.mode = MemoryMode::Manual;
         settings.memory.manual_gib = 12.5;
-        assert_eq!(settings.memory.budget_bytes().unwrap(), (12.5 * GIB) as usize);
-        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(
+            settings.memory.budget_bytes().unwrap(),
+            (12.5 * GIB) as usize
+        );
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(restored.memory, settings.memory);
         settings.memory.mode = MemoryMode::Unlimited;
         assert_eq!(settings.memory.budget_bytes().unwrap(), isize::MAX as usize);
@@ -427,7 +456,8 @@ mod tests {
         assert_eq!(settings.geometry.effective_step(), None);
         settings.geometry.engine = GeometryEngine::ZGrid;
         settings.geometry.resolution_mm = 0.05;
-        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(restored.geometry, settings.geometry);
         assert_eq!(restored.geometry.effective_step(), Some(0.05));
         settings.geometry.engine = GeometryEngine::Bvh;
@@ -441,11 +471,13 @@ mod tests {
 
     #[test]
     fn dynamic_lod_defaults_on_and_persists_off() {
-        let mut settings: Settings = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
         assert!(settings.dynamic_lod);
         assert!(Settings::default().dynamic_lod);
         settings.dynamic_lod = false;
-        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert!(!restored.dynamic_lod);
     }
 

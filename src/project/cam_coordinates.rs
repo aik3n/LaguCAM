@@ -136,7 +136,8 @@ impl WorkFrame {
     )]
     pub fn convert(&self, path: &PlannedToolpath) -> Result<WorkToolpath, WorkCoordinateError> {
         let mut moves = Vec::new();
-        moves.try_reserve_exact(path.moves.len())
+        moves
+            .try_reserve_exact(path.moves.len())
             .map_err(|_| WorkCoordinateError::AllocationFailed)?;
         for movement in &path.moves {
             moves.push(WorkMove {

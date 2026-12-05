@@ -12,8 +12,8 @@
 //! Esta traza NO es una certificacion de seguridad ni un modelo de aceleraciones.
 
 use crate::nc_contract::{
-    MAX_NC_EVENTS, MAX_NC_TEXT_BYTES, NcContractError, NcDistanceMode, NcEvent, NcEventKind, NcInitialState, NcMotion,
-    NcMotionKind, NcSpindleMode, NcTrace, NcUnits,
+    MAX_NC_EVENTS, MAX_NC_TEXT_BYTES, NcContractError, NcDistanceMode, NcEvent, NcEventKind,
+    NcInitialState, NcMotion, NcMotionKind, NcSpindleMode, NcTrace, NcUnits,
 };
 use std::fmt;
 
@@ -171,9 +171,13 @@ fn emit(events: &mut Vec<NcEvent>, line: usize, kind: NcEventKind) -> Result<(),
         return Err(error(line, NcInterpretErrorKind::TooManyEvents));
     }
     if events.len() == events.capacity() {
-        let target = events.capacity().saturating_mul(2)
-            .max(1).min(MAX_NC_EVENTS);
-        events.try_reserve_exact(target - events.len())
+        let target = events
+            .capacity()
+            .saturating_mul(2)
+            .max(1)
+            .min(MAX_NC_EVENTS);
+        events
+            .try_reserve_exact(target - events.len())
             .map_err(|_| error(line, NcInterpretErrorKind::TooManyEvents))?;
     }
     events.push(NcEvent {
@@ -524,9 +528,13 @@ mod program_stop_tests {
     #[test]
     fn m0_preserves_order_and_motion() {
         let initial = NcInitialState {
-            position_work_mm: [0.0; 3], units: NcUnits::Millimeters,
-            distance_mode: NcDistanceMode::Absolute, feed_mm_min: None,
-            spindle_rpm: None, spindle_mode: NcSpindleMode::Stopped, tool_number: None,
+            position_work_mm: [0.0; 3],
+            units: NcUnits::Millimeters,
+            distance_mode: NcDistanceMode::Absolute,
+            feed_mm_min: None,
+            spindle_rpm: None,
+            spindle_mode: NcSpindleMode::Stopped,
+            tool_number: None,
         };
         let trace = interpret_program("M0\nG1 X10 F100 M00\nM0\nG1 X20\nM0\nM30", initial).unwrap();
         let mut count = 0;

@@ -19,19 +19,73 @@ use cam_libre_visor::nc_verify::{
     CutterEnvelope, StockEnvelope, VerificationReport, VerificationSeverity, verify_trace,
 };
 use cam_libre_visor::{
+    material_sim::{MaterialProgram, material_program_from_generated_batch},
     nc_contract::{
         NcDistanceMode, NcEventKind, NcInitialState, NcMotion, NcMotionKind, NcSpindleMode,
         NcTrace, NcUnits,
     },
     nc_interpreter::interpret_program,
-    material_sim::{MaterialProgram, material_program_from_generated_batch},
+    sparse_material::{
+        MaterialCacheContext, MaterialCacheDomain, MaterialOperationKey, MaterialPrefixCache,
+    },
 };
 use eframe::egui;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
+
+/// NC-only cache identity. Tool requests (T/M6), operation names and path
+/// visibility are intentionally excluded: interpreted geometry is authoritative.
+fn material_cache_keys(
+    project: &Project,
+    program: &MaterialProgram,
+) -> (MaterialCacheContext, Vec<MaterialOperationKey>) {
+    let mut setup = Sha256::new();
+    setup.update(
+        format!(
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            project.model_session,
+            project.model_transform,
+            project.origin.reference,
+            project.origin.point,
+            project.origin.offset,
+            project.origin.rotation_degrees,
+            project.model
+        )
+        .as_bytes(),
+    );
+    if let Some(stock) = &project.stock {
+        for value in stock.min.into_iter().chain(stock.size) {
+            setup.update(value.to_bits().to_le_bytes());
+        }
+    }
+    let mut keys = Vec::with_capacity(program.intervals().len());
+    for interval in program.intervals() {
+        let mut hash = Sha256::new();
+        hash.update(format!("{:?}", interval.cutter).as_bytes());
+        for movement in &program.segments()[interval.range.clone()] {
+            for value in movement
+                .from_model_mm
+                .into_iter()
+                .chain(movement.to_model_mm)
+            {
+                hash.update(value.to_bits().to_le_bytes());
+            }
+            hash.update([u8::from(movement.rapid), u8::from(movement.spindle_on)]);
+        }
+        keys.push(hash.finalize().into());
+    }
+    (
+        MaterialCacheContext {
+            domain: MaterialCacheDomain::Nc,
+            setup: setup.finalize().into(),
+        },
+        keys,
+    )
+}
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_VISIBLE_SEGMENTS: usize = 12_000;
@@ -360,10 +414,19 @@ type VerificationSnapshot = (VerificationReport, Tool, [f64; 3], [f64; 3]);
 /// Acota la cola por tiempo NC, no por cantidad de segmentos.
 /// La fresa visible sigue el material confirmado; el trabajador procesa todos
 /// los movimientos intermedios. El reloj solicitado nunca retrocede.
-fn material_limited_cursor(current: f64, proposed: f64, confirmed: f64,
-    speed: f64, timeline: &MotionTimeline) -> f64 {
-    if !current.is_finite() || !proposed.is_finite() || !confirmed.is_finite()
-        || !speed.is_finite() || speed <= 0.0 {
+fn material_limited_cursor(
+    current: f64,
+    proposed: f64,
+    confirmed: f64,
+    speed: f64,
+    timeline: &MotionTimeline,
+) -> f64 {
+    if !current.is_finite()
+        || !proposed.is_finite()
+        || !confirmed.is_finite()
+        || !speed.is_finite()
+        || speed <= 0.0
+    {
         return current;
     }
     // Hasta 250 ms de reproduccion solicitada por delante del material.
@@ -374,7 +437,7 @@ fn material_limited_cursor(current: f64, proposed: f64, confirmed: f64,
 
 #[cfg(test)]
 mod compact_material_cursor_tests {
-    use super::{material_limited_cursor, MotionTimeline, ProgramStops};
+    use super::{MotionTimeline, ProgramStops, material_limited_cursor};
 
     #[test]
     fn stops_wait_for_material_and_resume_in_order() {
@@ -399,15 +462,25 @@ mod compact_material_cursor_tests {
 
     #[test]
     fn material_delay_never_rewinds_tool() {
-        let timeline = MotionTimeline { cumulative_secs: (0..=20).map(|i| i as f64).collect() };
-        assert_eq!(material_limited_cursor(10.0, 12.0, 0.0, 1.0, &timeline), 10.0);
+        let timeline = MotionTimeline {
+            cumulative_secs: (0..=20).map(|i| i as f64).collect(),
+        };
+        assert_eq!(
+            material_limited_cursor(10.0, 12.0, 0.0, 1.0, &timeline),
+            10.0
+        );
     }
 
     #[test]
     fn progress_stays_close_to_confirmed_material() {
-        let timeline = MotionTimeline { cumulative_secs: (0..=20).map(|i| i as f64).collect() };
+        let timeline = MotionTimeline {
+            cumulative_secs: (0..=20).map(|i| i as f64).collect(),
+        };
         assert_eq!(material_limited_cursor(0.0, 4.0, 1.0, 1.0, &timeline), 1.25);
-        assert_eq!(material_limited_cursor(1.25, 1.4, 1.25, 1.0, &timeline), 1.4);
+        assert_eq!(
+            material_limited_cursor(1.25, 1.4, 1.25, 1.0, &timeline),
+            1.4
+        );
     }
 
     #[test]
@@ -431,6 +504,8 @@ pub struct NcPlaybackUi {
     compact_generated: bool,
     compact_progressive: bool,
     batch_program: Option<std::sync::Arc<MaterialProgram>>,
+    batch_operation: Option<usize>,
+    prefix_cache: std::sync::Arc<std::sync::Mutex<Option<MaterialPrefixCache>>>,
     batch_stamp: Option<BatchSimulationStamp>,
     batch_tools: Vec<Tool>,
     /// Se incrementa en cada carga de texto NC; el texto no es editable directamente.
@@ -468,6 +543,8 @@ impl Default for NcPlaybackUi {
             compact_generated: false,
             compact_progressive: false,
             batch_program: None,
+            batch_operation: None,
+            prefix_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             batch_stamp: None,
             batch_tools: Vec::new(),
             nc_text_version: 0,
@@ -518,6 +595,8 @@ impl NcPlaybackUi {
         self.compact_generated = false;
         self.compact_progressive = false;
         self.batch_program = None;
+        self.batch_operation = None;
+        // Prefix cache is deliberately NOT cleared with the playback session.
         self.batch_stamp = None;
         self.batch_tools.clear();
         self.nc_text_version = self.nc_text_version.wrapping_add(1);
@@ -588,11 +667,18 @@ impl NcPlaybackUi {
         }
     }
 
-    pub(crate) fn sync_batch_session(&mut self, project: &Project,
-        panel: &crate::test_parallel::TestParallelPanel, library: &ToolLibrary,
-        post: &crate::post_ui::PostUi) -> bool {
-        if self.batch_stamp.as_ref().is_some_and(|stamp|
-            !stamp.is_current(project, panel, library, post)) {
+    pub(crate) fn sync_batch_session(
+        &mut self,
+        project: &Project,
+        panel: &crate::test_parallel::TestParallelPanel,
+        library: &ToolLibrary,
+        post: &crate::post_ui::PostUi,
+    ) -> bool {
+        if self
+            .batch_stamp
+            .as_ref()
+            .is_some_and(|stamp| !stamp.is_current(project, panel, library, post))
+        {
             self.close_compact();
             return true;
         }
@@ -670,53 +756,147 @@ impl NcPlaybackUi {
         self.message =
             "Simulacion geometrica: posicion inicial teorica CAM; no verifica la maquina".into();
         if let Some(pb) = &self.playback
-            && let Err(error) = self.material.prepare_progressive_compact(project, library, &pb.trace)
+            && let Err(error) = self
+                .material
+                .prepare_progressive_compact(project, library, &pb.trace)
         {
             self.message = format!("No se pudo cambiar la simulacion: {error}");
         }
         Ok(())
     }
 
-    /// Interpret final combined NC once, resolving its cutters from CAM provenance.
-    /// Both progressive and optimized final modes share this immutable program.
-    pub(crate) fn load_generated_batch(&mut self, input: BatchSimulationInput,
-        project: &Project) -> Result<(), String> {
-        let BatchSimulationInput { batch, cutters, tools, stamp } = input;
+    /// The full NC is interpreted once. For an individual view only its local
+    /// interval is played, with all preceding active intervals supplying stock.
+    pub(crate) fn load_generated_batch(
+        &mut self,
+        input: BatchSimulationInput,
+        project: &Project,
+    ) -> Result<(), String> {
+        self.load_generated_batch_mode(input, project, None)
+    }
+
+    pub(crate) fn load_generated_operation(
+        &mut self,
+        input: BatchSimulationInput,
+        project: &Project,
+        project_index: usize,
+    ) -> Result<(), String> {
+        let operation = project
+            .operations
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| op.active)
+            .position(|(index, _)| index == project_index)
+            .ok_or("Operacion NC no activa")?;
+        self.load_generated_batch_mode(input, project, Some(operation))
+    }
+
+    fn load_generated_batch_mode(
+        &mut self,
+        input: BatchSimulationInput,
+        project: &Project,
+        selected: Option<usize>,
+    ) -> Result<(), String> {
+        let BatchSimulationInput {
+            batch,
+            cutters,
+            tools,
+            stamp,
+        } = input;
         let frame = Self::frame(project)?;
         let model = project.model.as_ref().ok_or("No hay modelo STL")?;
         let stock = project.stock.as_ref().ok_or("Define un bruto")?;
-        let (trace, program) = material_program_from_generated_batch(&batch, &cutters, |work_xyz| {
-            project.origin.work_to_model(stock, &model.bounds, work_xyz)
-                .map_err(|error| format!("Transformacion NC -> modelo: {error}"))
-        })?;
-        let moves = motion_list(&trace);
-        let timeline = MotionTimeline::from_motions(&moves)?;
-        let identity = PlaybackSession::capture(project, self.source_path.as_deref(),
-            self.nc_text_version.wrapping_add(1))?;
-        let nc = batch.into_nc();
-        if moves.len() != program.segments().len() || tools.len() != program.intervals().len() {
+        let (trace, program) =
+            material_program_from_generated_batch(&batch, &cutters, |work_xyz| {
+                project
+                    .origin
+                    .work_to_model(stock, &model.bounds, work_xyz)
+                    .map_err(|error| format!("Transformacion NC -> modelo: {error}"))
+            })?;
+        let all_moves = motion_list(&trace);
+        if all_moves.len() != program.segments().len() || tools.len() != program.intervals().len() {
             return Err("Reproduccion NC y procedencia CAM no coinciden".into());
         }
+        let range = selected
+            .map(|i| {
+                program
+                    .intervals()
+                    .get(i)
+                    .map(|interval| interval.range.clone())
+                    .ok_or("Operacion NC fuera de rango")
+            })
+            .transpose()?
+            .unwrap_or(0..all_moves.len());
+        let stops = program_stops(&trace)
+            .into_iter()
+            .filter_map(|(position, line)| {
+                (position > range.start && position <= range.end)
+                    .then_some((position - range.start, line))
+            })
+            .collect();
+        let moves: Vec<_> = all_moves
+            .into_iter()
+            .skip(range.start)
+            .take(range.len())
+            .collect();
+        let timeline = MotionTimeline::from_motions(&moves)?;
+        let identity = PlaybackSession::capture(
+            project,
+            self.source_path.as_deref(),
+            self.nc_text_version.wrapping_add(1),
+        )?;
+        let nc = batch.into_nc();
+        let cache_inputs = selected.map(|_| material_cache_keys(project, &program));
         let program = std::sync::Arc::new(program);
         self.clear();
         self.open = false;
-        if let Err(error) = self.material.prepare_batch_progressive(project, std::sync::Arc::clone(&program)) {
+        let result = if let Some(operation) = selected {
+            let (context, keys) = cache_inputs.ok_or("Procedencia NC ausente")?;
+            self.material.prepare_local(
+                project,
+                std::sync::Arc::clone(&program),
+                operation,
+                std::sync::Arc::clone(&self.prefix_cache),
+                context,
+                keys,
+                false,
+            )
+        } else {
+            self.material
+                .prepare_batch_progressive(project, std::sync::Arc::clone(&program))
+        };
+        if let Err(error) = result {
             self.clear();
             return Err(error);
         }
-        self.initial_xyz = nc.required_first_move_position_work_mm;
+        self.initial_xyz = moves
+            .first()
+            .map_or(nc.required_first_move_position_work_mm, |m| {
+                m.motion.from_work_mm
+            });
         self.initial_confirmed = true;
         self.nc_text = nc.text;
-        self.source_name = "NC conjunto de LaguCAM".into();
+        self.source_name = if selected.is_some() {
+            "NC de operacion sobre material acumulado".into()
+        } else {
+            "NC conjunto de LaguCAM".into()
+        };
         self.playback = Some(Playback {
-            stops: program_stops(&trace), trace, moves, timeline, frame, identity,
+            stops,
+            trace,
+            moves,
+            timeline,
+            frame,
+            identity,
         });
         self.batch_program = Some(program);
+        self.batch_operation = selected;
         self.batch_stamp = Some(stamp);
         self.batch_tools = tools;
         self.compact_generated = true;
         self.compact_progressive = true;
-        self.visible = false; // keep the accumulated material free of path overlay
+        self.visible = false;
         self.show_cutter = true;
         self.playhead = 0.0;
         self.last_source_check = Some(Instant::now());
@@ -733,12 +913,13 @@ impl NcPlaybackUi {
             return None;
         }
         self.material.processing_progress().or_else(|| {
-            (self.compact_progressive && !self.playing
+            (self.compact_progressive
+                && !self.playing
                 && self.material.cursor_update_pending(self.playhead)
-                && self.material_pending_since.is_some_and(|since| {
-                    since.elapsed() >= Duration::from_millis(150)
-                }))
-                .then_some(("Actualizando simulacion", None))
+                && self
+                    .material_pending_since
+                    .is_some_and(|since| since.elapsed() >= Duration::from_millis(150)))
+            .then_some(("Actualizando simulacion", None))
         })
     }
 
@@ -774,10 +955,19 @@ impl NcPlaybackUi {
                 let pb = self.playback.as_ref().expect("Sesion compacta");
                 let proposed = next_tick(self.playhead, elapsed, self.speed, &pb.timeline);
                 let confirmed = self.material.visual_cursor(self.playhead);
-                let proposed = material_limited_cursor(self.playhead, proposed, confirmed, self.speed, &pb.timeline);
+                let proposed = material_limited_cursor(
+                    self.playhead,
+                    proposed,
+                    confirmed,
+                    self.speed,
+                    &pb.timeline,
+                );
                 self.playhead = self.program_stops.limit(&pb.stops, proposed, confirmed);
                 if self.program_stops.paused_line.is_some()
-                    || (self.playhead >= total as f64 && confirmed >= total as f64 && !self.program_stops.pending(&pb.stops)) {
+                    || (self.playhead >= total as f64
+                        && confirmed >= total as f64
+                        && !self.program_stops.pending(&pb.stops))
+                {
                     self.playing = false;
                 } else {
                     ctx.request_repaint_after(Duration::from_millis(16));
@@ -789,7 +979,8 @@ impl NcPlaybackUi {
             self.last_update = None;
             self.playhead = total as f64;
         }
-        self.material.tick_compact(ctx, project, library, self.playhead);
+        self.material
+            .tick_compact(ctx, project, library, self.playhead);
 
         let mut close = false;
         let mut selected_progressive = self.compact_progressive;
@@ -810,14 +1001,28 @@ impl NcPlaybackUi {
                     .show(ui, |ui| {
                         ui.set_width(panel_width);
                         ui.horizontal(|ui| {
-                            ui.strong(if self.batch_program.is_some() {
+                            ui.strong(if self.batch_operation.is_some() {
+                                "Simulacion individual acumulada"
+                            } else if self.batch_program.is_some() {
                                 "Simulacion conjunta"
-                            } else { "Simulacion orientativa" });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if crate::icons::button(ui, crate::icons::CLOSE, true, "Cerrar simulacion").clicked() {
-                                    close = true;
-                                }
+                            } else {
+                                "Simulacion orientativa"
                             });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if crate::icons::button(
+                                        ui,
+                                        crate::icons::CLOSE,
+                                        true,
+                                        "Cerrar simulacion",
+                                    )
+                                    .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                },
+                            );
                         });
                         ui.horizontal(|ui| {
                             ui.label("Paso XY");
@@ -825,24 +1030,54 @@ impl NcPlaybackUi {
                         });
                         let ready = self.material.progressive_ready();
                         ui.horizontal(|ui| {
-                            if crate::icons::button(ui, crate::icons::START, true, "Volver al bruto inicial y pausar").clicked() {
+                            let reset_help = if self.batch_operation.is_some() {
+                                "Volver al material de entrada de la operacion y pausar"
+                            } else {
+                                "Volver al bruto inicial y pausar"
+                            };
+                            if crate::icons::button(ui, crate::icons::START, true, reset_help)
+                                .clicked()
+                            {
                                 selected_progressive = true;
                                 seek_target = Some(0.0);
                             }
-                            let pending = self.playback.as_ref().is_some_and(|pb| self.program_stops.pending(&pb.stops));
-                            let can_play = self.compact_progressive && ready
-                                && (self.playing || (self.material.visual_cursor(self.playhead) == self.playhead
-                                    && (self.playhead < total as f64 || pending)));
-                            if crate::icons::button(ui,
-                                if self.playing { crate::icons::PAUSE } else { crate::icons::PLAY },
-                                can_play, if self.playing { "Pausar" } else { "Reproducir" },
-                            ).clicked() {
+                            let pending = self
+                                .playback
+                                .as_ref()
+                                .is_some_and(|pb| self.program_stops.pending(&pb.stops));
+                            let can_play = self.compact_progressive
+                                && ready
+                                && (self.playing
+                                    || (self.material.visual_cursor(self.playhead)
+                                        == self.playhead
+                                        && (self.playhead < total as f64 || pending)));
+                            if crate::icons::button(
+                                ui,
+                                if self.playing {
+                                    crate::icons::PAUSE
+                                } else {
+                                    crate::icons::PLAY
+                                },
+                                can_play,
+                                if self.playing { "Pausar" } else { "Reproducir" },
+                            )
+                            .clicked()
+                            {
                                 self.playing = !self.playing;
-                                if self.playing { self.program_stops.paused_line = None; }
+                                if self.playing {
+                                    self.program_stops.paused_line = None;
+                                }
                                 self.last_update = None;
                                 ctx.request_repaint();
                             }
-                            if crate::icons::button(ui, crate::icons::END, self.compact_progressive && total > 0, "Calcular resultado final").clicked() {
+                            if crate::icons::button(
+                                ui,
+                                crate::icons::END,
+                                self.compact_progressive && total > 0,
+                                "Calcular resultado final",
+                            )
+                            .clicked()
+                            {
                                 selected_progressive = false;
                                 seek_target = Some(total as f64);
                             }
@@ -852,15 +1087,21 @@ impl NcPlaybackUi {
                                 egui::Slider::new(&mut self.speed, 0.1..=20.0)
                                     .logarithmic(true)
                                     .suffix("×"),
-                            ).on_hover_text("Velocidad de reproduccion");
+                            )
+                            .on_hover_text("Velocidad de reproduccion");
                         });
                         let mut requested = self.playhead;
                         let progress_width = ui.available_width();
                         ui.spacing_mut().slider_width = progress_width;
-                        if ui.add_enabled(total > 0 && (!self.compact_progressive || ready),
-                            egui::Slider::new(&mut requested, 0.0..=total as f64)
-                                .show_value(false),
-                        ).on_hover_text("Avanzar o retroceder en la simulacion").changed() {
+                        if ui
+                            .add_enabled(
+                                total > 0 && (!self.compact_progressive || ready),
+                                egui::Slider::new(&mut requested, 0.0..=total as f64)
+                                    .show_value(false),
+                            )
+                            .on_hover_text("Avanzar o retroceder en la simulacion")
+                            .changed()
+                        {
                             selected_progressive = true;
                             seek_target = Some(requested);
                         }
@@ -873,7 +1114,10 @@ impl NcPlaybackUi {
                         if status.contains("ERROR") || status.contains("Fresa o bruto modificado") {
                             ui.colored_label(egui::Color32::RED, status);
                         }
-                        if self.message.starts_with("No se pudo cambiar la simulacion:") {
+                        if self
+                            .message
+                            .starts_with("No se pudo cambiar la simulacion:")
+                        {
                             ui.colored_label(egui::Color32::RED, &self.message);
                         }
                     });
@@ -894,23 +1138,39 @@ impl NcPlaybackUi {
             ctx.request_repaint();
         }
         // Reutilizar el trabajador para los seeks, excepto si hay que prepararlo.
-        if spacing_changed || selected_progressive != self.compact_progressive
+        if spacing_changed
+            || selected_progressive != self.compact_progressive
             || (selected_progressive && seek_target.is_some() && !self.material.progressive_ready())
         {
             self.playing = false;
             self.last_update = None;
             self.show_cutter = selected_progressive;
-            let result = if let Some(program) = &self.batch_program {
+            let result = if let (Some(program), Some(operation)) =
+                (&self.batch_program, self.batch_operation)
+            {
+                let (context, keys) = material_cache_keys(project, program);
+                self.material.prepare_local(
+                    project,
+                    std::sync::Arc::clone(program),
+                    operation,
+                    std::sync::Arc::clone(&self.prefix_cache),
+                    context,
+                    keys,
+                    !selected_progressive,
+                )
+            } else if let Some(program) = &self.batch_program {
                 if selected_progressive {
-                    self.material.prepare_batch_progressive(project, std::sync::Arc::clone(program))
+                    self.material
+                        .prepare_batch_progressive(project, std::sync::Arc::clone(program))
                 } else {
-                    self.material.prepare_batch_final(project, std::sync::Arc::clone(program))
+                    self.material
+                        .prepare_batch_final(project, std::sync::Arc::clone(program))
                 }
             } else {
                 match self.playback.as_ref() {
-                    Some(pb) if selected_progressive => {
-                        self.material.prepare_progressive_compact(project, library, &pb.trace)
-                    }
+                    Some(pb) if selected_progressive => self
+                        .material
+                        .prepare_progressive_compact(project, library, &pb.trace),
                     Some(pb) => self.material.prepare_compact(project, library, &pb.trace),
                     None => Err("No hay programa NC interpretado".into()),
                 }
@@ -918,14 +1178,18 @@ impl NcPlaybackUi {
             self.compact_progressive = selected_progressive;
             if let Err(error) = result {
                 self.message = format!("No se pudo cambiar la simulacion: {error}");
-            } else if self.message.starts_with("No se pudo cambiar la simulacion:") {
+            } else if self
+                .message
+                .starts_with("No se pudo cambiar la simulacion:")
+            {
                 self.message.clear();
             }
             ctx.request_repaint();
         }
         // El indicador sigue el material confirmado, no el movimiento del slider.
         // Durante Play el pequeno desfase es normal y no debe generar parpadeos.
-        if self.compact_progressive && !self.playing
+        if self.compact_progressive
+            && !self.playing
             && self.material.cursor_update_pending(self.playhead)
         {
             self.material_pending_since.get_or_insert_with(Instant::now);
@@ -1071,7 +1335,9 @@ impl NcPlaybackUi {
             let limited = self.program_stops.limit(&pb.stops, proposed, f64::NAN);
             self.playhead = self.program_stops.limit(&pb.stops, limited, limited);
             if self.program_stops.paused_line.is_some()
-                || (self.playhead >= pb.moves.len() as f64 && !self.program_stops.pending(&pb.stops)) {
+                || (self.playhead >= pb.moves.len() as f64
+                    && !self.program_stops.pending(&pb.stops))
+            {
                 self.playing = false;
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -1151,7 +1417,9 @@ impl NcPlaybackUi {
                             .clicked()
                         {
                             self.playing = !self.playing;
-                            if self.playing { self.program_stops.paused_line = None; }
+                            if self.playing {
+                                self.program_stops.paused_line = None;
+                            }
                             self.last_update = None;
                             ctx.request_repaint();
                         }
@@ -1172,10 +1440,13 @@ impl NcPlaybackUi {
                             self.program_stops.seek(&pb.stops, self.playhead);
                         }
                     });
-                    if ui.add(
-                        egui::Slider::new(&mut self.playhead, 0.0..=pb.moves.len() as f64)
-                            .text("Movimiento NC"),
-                    ).changed() {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.playhead, 0.0..=pb.moves.len() as f64)
+                                .text("Movimiento NC"),
+                        )
+                        .changed()
+                    {
                         self.playing = false;
                         self.program_stops.seek(&pb.stops, self.playhead);
                     }
@@ -1196,8 +1467,13 @@ impl NcPlaybackUi {
                         .get(i)
                         .or_else(|| pb.moves.last())
                         .map_or(0, |m| m.line);
-                    let xyz =
-                        position_at(pb.trace.initial.position_work_mm, &pb.moves, self.playhead);
+                    let xyz = position_at(
+                        pb.moves
+                            .first()
+                            .map_or(pb.trace.initial.position_work_mm, |m| m.motion.from_work_mm),
+                        &pb.moves,
+                        self.playhead,
+                    );
                     ui.monospace(format!(
                         "Linea NC: {line}  ·  X{:.4} Y{:.4} Z{:.4} mm",
                         xyz[0], xyz[1], xyz[2]
@@ -1412,13 +1688,18 @@ impl NcPlaybackUi {
             if !self.compact_progressive || !self.material.progressive_ready() {
                 return None;
             }
+            if let Some(operation) = self.batch_operation {
+                return self.batch_tools.get(operation);
+            }
             let cursor = self.material.visual_cursor(self.playhead);
             let count = program.segments().len();
             if count == 0 || !cursor.is_finite() || !(0.0..=count as f64).contains(&cursor) {
                 return None;
             }
             let movement = (cursor.floor() as usize).min(count - 1);
-            let interval = program.intervals().partition_point(|span| span.range.end <= movement);
+            let interval = program
+                .intervals()
+                .partition_point(|span| span.range.end <= movement);
             self.batch_tools.get(interval)
         } else {
             self.material.simulated_tool()
@@ -1497,7 +1778,9 @@ impl NcPlaybackUi {
             .or_else(|| crate::nc_scene_gl::Scene::from_stock(project))
         {
             let tip = position_at(
-                pb.trace.initial.position_work_mm,
+                pb.moves
+                    .first()
+                    .map_or(pb.trace.initial.position_work_mm, |m| m.motion.from_work_mm),
                 &pb.moves,
                 self.material.visual_cursor(self.playhead),
             );
@@ -1616,7 +1899,9 @@ impl NcPlaybackUi {
             }
         }
         let tip = position_at(
-            pb.trace.initial.position_work_mm,
+            pb.moves
+                .first()
+                .map_or(pb.trace.initial.position_work_mm, |m| m.motion.from_work_mm),
             &pb.moves,
             self.material.visual_cursor(self.playhead),
         );

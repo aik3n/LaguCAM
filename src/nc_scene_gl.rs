@@ -3,10 +3,7 @@
 //! Las superficies comparten el mismo depth buffer; sin ordenacion de triangulos 2D.
 
 use crate::sparse_scene_gpu::{GpuSurface, Surface};
-use crate::{
-    project::Project,
-    tools::model::Tool,
-};
+use crate::{project::Project, tools::model::Tool};
 use cam_libre_visor::material_sim::MaterialHeightfield;
 use eframe::glow;
 use glow::HasContext as _;
@@ -298,8 +295,12 @@ impl Scene {
         let Ok(profile) = tool.geometry.profile(tool.cutting_length_mm) else {
             return;
         };
-        let Some(first) = profile.first() else { return; };
-        let Some(last) = profile.last() else { return; };
+        let Some(first) = profile.first() else {
+            return;
+        };
+        let Some(last) = profile.last() else {
+            return;
+        };
         let sr = tool.shank_diameter_mm / 2.0;
         let cut = tool.cutting_length_mm;
         let total = tool.total_length_mm;
@@ -309,15 +310,26 @@ impl Scene {
         if first.radius_mm > 0.0 {
             let bottom = [center[0], center[1], center[2] + first.z_mm];
             for i in 0..CIRCLE_STEPS {
-                self.triangle(project, [bottom,
-                    Self::ring_point(center, first.radius_mm, first.z_mm, i + 1),
-                    Self::ring_point(center, first.radius_mm, first.z_mm, i)], gold, true);
+                self.triangle(
+                    project,
+                    [
+                        bottom,
+                        Self::ring_point(center, first.radius_mm, first.z_mm, i + 1),
+                        Self::ring_point(center, first.radius_mm, first.z_mm, i),
+                    ],
+                    gold,
+                    true,
+                );
             }
         }
         for pair in profile.windows(2) {
-            self.band(project, center,
+            self.band(
+                project,
+                center,
                 (pair[0].radius_mm, pair[0].z_mm),
-                (pair[1].radius_mm, pair[1].z_mm), gold);
+                (pair[1].radius_mm, pair[1].z_mm),
+                gold,
+            );
         }
         let (top_radius, top_color) = if total > cut {
             // Close the shoulder between cutting diameter and shank.
@@ -331,9 +343,16 @@ impl Scene {
         };
         let top = [center[0], center[1], center[2] + total];
         for i in 0..CIRCLE_STEPS {
-            self.triangle(project, [top,
-                Self::ring_point(center, top_radius, total, i),
-                Self::ring_point(center, top_radius, total, i + 1)], top_color, true);
+            self.triangle(
+                project,
+                [
+                    top,
+                    Self::ring_point(center, top_radius, total, i),
+                    Self::ring_point(center, top_radius, total, i + 1),
+                ],
+                top_color,
+                true,
+            );
         }
     }
 

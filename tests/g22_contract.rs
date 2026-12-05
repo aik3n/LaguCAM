@@ -152,10 +152,10 @@ fn zero_allowance_matches_analytic_flat_solution() {
             .solve(flat(x, y, diameter, 0.0), &cancel)
             .unwrap()
             .tip_z_model;
-        match (got,expected) {
-            (Some(z),Some(reference))=>assert!((z-reference).abs()<=1e-6),
-            (None,None)=>{},
-            other=>panic!("contact presence mismatch {other:?}"),
+        match (got, expected) {
+            (Some(z), Some(reference)) => assert!((z - reference).abs() <= 1e-6),
+            (None, None) => {}
+            other => panic!("contact presence mismatch {other:?}"),
         }
     }
 }
@@ -188,5 +188,14 @@ fn cancellation_and_engine_reuse_are_preserved() {
         Err(ContactSolverError::Engine(ContactEngineError::Cancelled))
     ));
     cancel.store(false, Ordering::Relaxed);
-    assert!((solver.solve(flat(5.0,5.0,4.0,2.0),&cancel).unwrap().tip_z_model.unwrap()-7.0).abs()<=1e-6);
+    assert!(
+        (solver
+            .solve(flat(5.0, 5.0, 4.0, 2.0), &cancel)
+            .unwrap()
+            .tip_z_model
+            .unwrap()
+            - 7.0)
+            .abs()
+            <= 1e-6
+    );
 }

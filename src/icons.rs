@@ -22,35 +22,57 @@ fn font(size: f32) -> egui::FontId {
 
 pub fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(FAMILY.into(), egui::FontData::from_static(include_bytes!("../assets/fonts/lucide.ttf")).into());
-    fonts.families.insert(egui::FontFamily::Name(FAMILY.into()), vec![FAMILY.into()]);
+    fonts.font_data.insert(
+        FAMILY.into(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/lucide.ttf")).into(),
+    );
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(FAMILY.into()), vec![FAMILY.into()]);
     ctx.set_fonts(fonts);
 }
 
 pub fn paint(ui: &egui::Ui, center: egui::Pos2, glyph: &str, color: egui::Color32, size: f32) {
-    ui.painter().text(center, egui::Align2::CENTER_CENTER, glyph, font(size), color);
+    ui.painter().text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        font(size),
+        color,
+    );
 }
 
 pub fn button(ui: &mut egui::Ui, glyph: &str, enabled: bool, tip: &str) -> egui::Response {
-    ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(glyph).font(font(18.0)))
-        .min_size(egui::vec2(28.0, 24.0)))
-        .on_hover_text(tip)
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(glyph).font(font(18.0)))
+            .min_size(egui::vec2(28.0, 24.0)),
+    )
+    .on_hover_text(tip)
 }
 
 /// Ayuda contextual: un icono en la fila y una modal independiente.
 pub fn help_button(ui: &mut egui::Ui, key: &str, title: &str, tooltip: &str, content: &str) {
     let id = ui.make_persistent_id(key);
-    let clicked = ui.add(egui::Button::new(egui::RichText::new(INFO).font(font(16.0)))
-        .frame(false).min_size(egui::vec2(24.0,24.0))).on_hover_text(tooltip).clicked();
+    let clicked = ui
+        .add(
+            egui::Button::new(egui::RichText::new(INFO).font(font(16.0)))
+                .frame(false)
+                .min_size(egui::vec2(24.0, 24.0)),
+        )
+        .on_hover_text(tooltip)
+        .clicked();
     let open = clicked || ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
-    if !open { return; }
+    if !open {
+        return;
+    }
     let modal = egui::Modal::new(id.with("modal")).show(ui.ctx(), |ui| {
         ui.set_width(360.0);
         let mut close = false;
         ui.horizontal(|ui| {
             ui.heading(title);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close = button(ui,CLOSE,true,"Cerrar").clicked();
+                close = button(ui, CLOSE, true, "Cerrar").clicked();
             });
         });
         ui.separator();
@@ -62,12 +84,28 @@ pub fn help_button(ui: &mut egui::Ui, key: &str, title: &str, tooltip: &str, con
         close
     });
     let close = modal.inner || (!clicked && modal.should_close());
-    ui.ctx().data_mut(|d| d.insert_temp(id,!close));
+    ui.ctx().data_mut(|d| d.insert_temp(id, !close));
 }
 
 pub fn visibility_button(ui: &mut egui::Ui, visible: bool) -> egui::Response {
-    let color = if visible { egui::Color32::from_rgb(49, 183, 106) } else { egui::Color32::from_rgb(133, 139, 149) };
-    ui.add(egui::Button::new(egui::RichText::new(if visible { EYE } else { EYE_OFF }).font(font(18.0)).color(color))
-        .frame(false).min_size(egui::vec2(28.0, 24.0)).selected(visible))
-        .on_hover_text(if visible { "Ocultar trayectoria 3D" } else { "Mostrar trayectoria 3D" })
+    let color = if visible {
+        egui::Color32::from_rgb(49, 183, 106)
+    } else {
+        egui::Color32::from_rgb(133, 139, 149)
+    };
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(if visible { EYE } else { EYE_OFF })
+                .font(font(18.0))
+                .color(color),
+        )
+        .frame(false)
+        .min_size(egui::vec2(28.0, 24.0))
+        .selected(visible),
+    )
+    .on_hover_text(if visible {
+        "Ocultar trayectoria 3D"
+    } else {
+        "Mostrar trayectoria 3D"
+    })
 }

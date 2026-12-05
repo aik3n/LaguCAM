@@ -153,7 +153,11 @@ impl ContactRasterBuilder {
             return Err(ToolpathError::NonRectangularRaster);
         }
         // Validar antes de mutar el ensamblador: una fila invalida no deja un tramo parcial.
-        if row.iter().flatten().any(|p| p.iter().any(|v| !v.is_finite())) {
+        if row
+            .iter()
+            .flatten()
+            .any(|p| p.iter().any(|v| !v.is_finite()))
+        {
             return Err(ToolpathError::NonFinitePoint);
         }
         let reverse = self.path.pattern == RasterPattern::Zigzag && pass_index % 2 == 1;
@@ -214,31 +218,54 @@ mod tests {
     #[test]
     fn incremental_raster_preserves_gaps_and_reverse_sample_indices() {
         let mut builder = ContactRasterBuilder::new(3, 4, 12, RasterPattern::Zigzag).unwrap();
-        builder.push_row(vec![hit(0.0, 1.0), None, hit(2.0, 2.0), hit(3.0, 3.0)]).unwrap();
-        builder.push_row(vec![hit(0.0, 4.0), hit(1.0, 5.0), None, hit(3.0, 6.0)]).unwrap();
+        builder
+            .push_row(vec![hit(0.0, 1.0), None, hit(2.0, 2.0), hit(3.0, 3.0)])
+            .unwrap();
+        builder
+            .push_row(vec![hit(0.0, 4.0), hit(1.0, 5.0), None, hit(3.0, 6.0)])
+            .unwrap();
         builder.push_row(vec![None; 4]).unwrap();
         let path = builder.finish().unwrap();
         assert_eq!(path.contact_points, 6);
         assert_eq!(path.raster_passes, 3);
         assert_eq!(path.samples_per_pass, 4);
-        assert_eq!(path.segments.iter().map(|s| (s.pass_index, s.first_sample, s.points.clone())).collect::<Vec<_>>(), vec![
-            (0, 0, vec![[0.0, 0.0, 1.0]]),
-            (0, 2, vec![[2.0, 0.0, 2.0], [3.0, 0.0, 3.0]]),
-            (1, 3, vec![[3.0, 0.0, 6.0]]),
-            (1, 1, vec![[1.0, 0.0, 5.0], [0.0, 0.0, 4.0]]),
-        ]);
+        assert_eq!(
+            path.segments
+                .iter()
+                .map(|s| (s.pass_index, s.first_sample, s.points.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 0, vec![[0.0, 0.0, 1.0]]),
+                (0, 2, vec![[2.0, 0.0, 2.0], [3.0, 0.0, 3.0]]),
+                (1, 3, vec![[3.0, 0.0, 6.0]]),
+                (1, 1, vec![[1.0, 0.0, 5.0], [0.0, 0.0, 4.0]]),
+            ]
+        );
     }
 
     #[test]
     fn incremental_raster_rejects_bad_rows_without_partial_commit() {
-        let mut builder = ContactRasterBuilder::new(1, 2, 2, RasterPattern::Unidirectional).unwrap();
-        assert_eq!(builder.push_row(vec![None]), Err(ToolpathError::NonRectangularRaster));
-        assert_eq!(builder.push_row(vec![hit(0.0, 1.0), hit(1.0, f64::NAN)]), Err(ToolpathError::NonFinitePoint));
+        let mut builder =
+            ContactRasterBuilder::new(1, 2, 2, RasterPattern::Unidirectional).unwrap();
+        assert_eq!(
+            builder.push_row(vec![None]),
+            Err(ToolpathError::NonRectangularRaster)
+        );
+        assert_eq!(
+            builder.push_row(vec![hit(0.0, 1.0), hit(1.0, f64::NAN)]),
+            Err(ToolpathError::NonFinitePoint)
+        );
         builder.push_row(vec![hit(0.0, 1.0), None]).unwrap();
-        assert_eq!(builder.push_row(vec![None; 2]), Err(ToolpathError::NonRectangularRaster));
+        assert_eq!(
+            builder.push_row(vec![None; 2]),
+            Err(ToolpathError::NonRectangularRaster)
+        );
         assert_eq!(builder.finish().unwrap().contact_points, 1);
         let incomplete = ContactRasterBuilder::new(2, 2, 4, RasterPattern::Unidirectional).unwrap();
-        assert_eq!(incomplete.finish(), Err(ToolpathError::NonRectangularRaster));
+        assert_eq!(
+            incomplete.finish(),
+            Err(ToolpathError::NonRectangularRaster)
+        );
     }
 
     #[test]

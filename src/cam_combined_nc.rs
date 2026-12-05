@@ -4,14 +4,17 @@ use crate::{
     post_ui::PostUi,
     project::{Project, cam_coordinates::WorkFrame, operations::OperationStatus},
     test_parallel::TestParallelPanel,
-    tools::{cam_adapter::{ToolSignature, signature_current}, model::ToolLibrary},
+    tools::{
+        cam_adapter::{ToolSignature, signature_current},
+        model::ToolLibrary,
+    },
 };
 use cam_libre_visor::{
     material_sim::CutterSpec,
     nc_contract::{NcDistanceMode, NcInitialState, NcSpindleMode, NcUnits},
     nc_interpreter::interpret_program,
     nc_post::{
-        GeneratedNc, GeneratedBatchNc, PostBatchOperation, PostMove, PostProcessorProfile,
+        GeneratedBatchNc, GeneratedNc, PostBatchOperation, PostMove, PostProcessorProfile,
         generate_batch_program_with_provenance,
     },
     toolpath_links::PlannedMoveKind,
@@ -30,37 +33,70 @@ struct BatchOperationStamp {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BatchSimulationStamp {
     profile: PostProcessorProfile,
+    limit: Option<usize>,
     operations: Vec<BatchOperationStamp>,
 }
 
 impl BatchSimulationStamp {
-    fn capture(project: &Project, panel: &TestParallelPanel, library: &ToolLibrary,
-        profile: &PostProcessorProfile) -> Result<Self, String> {
+    fn capture(
+        project: &Project,
+        panel: &TestParallelPanel,
+        library: &ToolLibrary,
+        profile: &PostProcessorProfile,
+        limit: Option<usize>,
+    ) -> Result<Self, String> {
         let mut operations = Vec::new();
-        for (index, operation) in project.operations.items.iter().enumerate() {
-            if !operation.active { continue; }
+        for (index, operation) in project
+            .operations
+            .items
+            .iter()
+            .enumerate()
+            .take(limit.map_or(usize::MAX, |index| index.saturating_add(1)))
+        {
+            if !operation.active {
+                continue;
+            }
             if operation.status != OperationStatus::Ready {
                 return Err(format!("'{}': trayectoria CAM pendiente", operation.name));
             }
-            let signature = panel.nc_tool_signature(index)
+            let signature = panel
+                .nc_tool_signature(index)
                 .ok_or_else(|| format!("'{}': resultado CAM no vigente", operation.name))?;
             if !signature_current(library, operation.tool_id.as_deref(), &signature) {
-                return Err(format!("'{}': geometria de herramienta modificada", operation.name));
+                return Err(format!(
+                    "'{}': geometria de herramienta modificada",
+                    operation.name
+                ));
             }
             operations.push(BatchOperationStamp {
-                index, kind: operation.kind.clone(), toolpath_id: operation.toolpath_id,
-                signature, tool_number: operation.tool_number,
+                index,
+                kind: operation.kind.clone(),
+                toolpath_id: operation.toolpath_id,
+                signature,
+                tool_number: operation.tool_number,
             });
         }
-        if operations.is_empty() { return Err("No hay operaciones activas".into()); }
-        Ok(Self { profile: profile.clone(), operations })
+        if operations.is_empty() {
+            return Err("No hay operaciones activas".into());
+        }
+        Ok(Self {
+            profile: profile.clone(),
+            limit,
+            operations,
+        })
     }
 
-    pub(crate) fn is_current(&self, project: &Project, panel: &TestParallelPanel,
-        library: &ToolLibrary, post: &PostUi) -> bool {
+    pub(crate) fn is_current(
+        &self,
+        project: &Project,
+        panel: &TestParallelPanel,
+        library: &ToolLibrary,
+        post: &PostUi,
+    ) -> bool {
         post.profiles_for_export().first().is_some_and(|profile| {
-            profile == &self.profile && Self::capture(project, panel, library, profile)
-                .is_ok_and(|current| &current == self)
+            profile == &self.profile
+                && Self::capture(project, panel, library, profile, self.limit)
+                    .is_ok_and(|current| &current == self)
         })
     }
 }
@@ -104,6 +140,7 @@ impl NcBatchExportUi {
         project: &Project,
         panel: &TestParallelPanel,
         profile: &PostProcessorProfile,
+        limit: Option<usize>,
     ) -> Result<(GeneratedBatchNc, Vec<(usize, ToolSignature, Option<u32>)>), String> {
         let model = project.model.as_ref().ok_or("No hay modelo STL")?;
         let stock = project.stock.as_ref().ok_or("Define primero el bruto")?;
@@ -114,7 +151,13 @@ impl NcBatchExportUi {
         let mut conditions = Vec::new();
         let mut clearances = Vec::new();
 
-        for (index, operation) in project.operations.items.iter().enumerate() {
+        for (index, operation) in project
+            .operations
+            .items
+            .iter()
+            .enumerate()
+            .take(limit.map_or(usize::MAX, |index| index.saturating_add(1)))
+        {
             if !operation.active {
                 continue;
             }
@@ -200,26 +243,72 @@ impl NcBatchExportUi {
         Ok((generated, identities))
     }
 
-    pub(crate) fn simulation_input(project: &Project, panel: &TestParallelPanel,
-        library: &ToolLibrary, post: &PostUi) -> Result<BatchSimulationInput, String> {
+    pub(crate) fn simulation_input(
+        project: &Project,
+        panel: &TestParallelPanel,
+        library: &ToolLibrary,
+        post: &PostUi,
+    ) -> Result<BatchSimulationInput, String> {
+        Self::simulation_input_limited(project, panel, library, post, None)
+    }
+
+    pub(crate) fn simulation_input_until(
+        project: &Project,
+        panel: &TestParallelPanel,
+        library: &ToolLibrary,
+        post: &PostUi,
+        index: usize,
+    ) -> Result<BatchSimulationInput, String> {
+        if !project
+            .operations
+            .items
+            .get(index)
+            .is_some_and(|op| op.active)
+        {
+            return Err("La operacion individual debe estar activa".into());
+        }
+        Self::simulation_input_limited(project, panel, library, post, Some(index))
+    }
+
+    fn simulation_input_limited(
+        project: &Project,
+        panel: &TestParallelPanel,
+        library: &ToolLibrary,
+        post: &PostUi,
+        limit: Option<usize>,
+    ) -> Result<BatchSimulationInput, String> {
         let profiles = post.profiles_for_export();
-        let profile = profiles.first().ok_or("No hay postprocesador global disponible")?;
-        let stamp = BatchSimulationStamp::capture(project, panel, library, profile)?;
+        let profile = profiles
+            .first()
+            .ok_or("No hay postprocesador global disponible")?;
+        let stamp = BatchSimulationStamp::capture(project, panel, library, profile, limit)?;
         let mut cutters = Vec::with_capacity(stamp.operations.len());
         let mut tools = Vec::with_capacity(stamp.operations.len());
         for op in &stamp.operations {
-            let tool = library.get(&op.signature.tool_id).ok_or("Fresa CAM no disponible")?;
-            cutters.push(crate::material_ui::supported_spec(tool)
-                .ok_or("Geometria de fresa no valida para simulacion 2.5D")?);
+            let tool = library
+                .get(&op.signature.tool_id)
+                .ok_or("Fresa CAM no disponible")?;
+            cutters.push(
+                crate::material_ui::supported_spec(tool)
+                    .ok_or("Geometria de fresa no valida para simulacion 2.5D")?,
+            );
             tools.push(tool.clone());
         }
-        let (batch, _) = Self::build_batch(project, panel, profile)?;
-        Ok(BatchSimulationInput { batch, cutters, tools, stamp })
+        let (batch, _) = Self::build_batch(project, panel, profile, limit)?;
+        Ok(BatchSimulationInput {
+            batch,
+            cutters,
+            tools,
+            stamp,
+        })
     }
 
-    fn generate_current(project: &Project, panel: &TestParallelPanel,
-        profile: &PostProcessorProfile) -> Result<CombinedPreview, String> {
-        let (batch, identities) = Self::build_batch(project, panel, profile)?;
+    fn generate_current(
+        project: &Project,
+        panel: &TestParallelPanel,
+        profile: &PostProcessorProfile,
+    ) -> Result<CombinedPreview, String> {
+        let (batch, identities) = Self::build_batch(project, panel, profile, None)?;
         let generated = batch.into_nc();
         // Los eventos T y M6 solo representan solicitudes del programa;
         // interpretar el texto no equivale a simular el cambio fisico.

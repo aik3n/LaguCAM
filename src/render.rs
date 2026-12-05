@@ -16,8 +16,12 @@ fn lod_index_count(triangles: usize) -> i32 {
 }
 
 fn lod_indices() -> Vec<u32> {
-    (0..LOD_CHUNK_TRIANGLES).step_by(LOD_STRIDE)
-        .flat_map(|t| { let i = (t * 3) as u32; [i, i + 1, i + 2] })
+    (0..LOD_CHUNK_TRIANGLES)
+        .step_by(LOD_STRIDE)
+        .flat_map(|t| {
+            let i = (t * 3) as u32;
+            [i, i + 1, i + 2]
+        })
         .collect()
 }
 
@@ -32,7 +36,8 @@ impl MotionLod {
         if self.last_mvp.replace(mvp).is_some_and(|old| old != mvp) {
             self.last_motion = Some(now);
         }
-        self.last_motion.is_some_and(|t| now.saturating_duration_since(t) < LOD_SETTLE)
+        self.last_motion
+            .is_some_and(|t| now.saturating_duration_since(t) < LOD_SETTLE)
     }
 }
 
@@ -82,13 +87,27 @@ impl SceneCache {
             let fbo = gl.create_framebuffer()?;
             let color = match gl.create_renderbuffer() {
                 Ok(v) => v,
-                Err(e) => { gl.delete_framebuffer(fbo); return Err(e); }
+                Err(e) => {
+                    gl.delete_framebuffer(fbo);
+                    return Err(e);
+                }
             };
             let depth = match gl.create_renderbuffer() {
                 Ok(v) => v,
-                Err(e) => { gl.delete_renderbuffer(color); gl.delete_framebuffer(fbo); return Err(e); }
+                Err(e) => {
+                    gl.delete_renderbuffer(color);
+                    gl.delete_framebuffer(fbo);
+                    return Err(e);
+                }
             };
-            let cache = Self { fbo, color, depth, size: [w, h], samples, key: None };
+            let cache = Self {
+                fbo,
+                color,
+                depth,
+                size: [w, h],
+                samples,
+                key: None,
+            };
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             for (buffer, format, attachment) in [
                 (color, glow::RGBA8, glow::COLOR_ATTACHMENT0),
@@ -100,7 +119,12 @@ impl SceneCache {
                 } else {
                     gl.renderbuffer_storage(glow::RENDERBUFFER, format, w, h);
                 }
-                gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(buffer));
+                gl.framebuffer_renderbuffer(
+                    glow::FRAMEBUFFER,
+                    attachment,
+                    glow::RENDERBUFFER,
+                    Some(buffer),
+                );
             }
             gl.draw_buffer(glow::COLOR_ATTACHMENT0);
             gl.read_buffer(glow::COLOR_ATTACHMENT0);
@@ -110,7 +134,9 @@ impl SceneCache {
             gl.bind_renderbuffer(glow::RENDERBUFFER, None);
             if status != glow::FRAMEBUFFER_COMPLETE || error != glow::NO_ERROR {
                 cache.destroy(gl);
-                return Err(format!("FBO no compatible (status=0x{status:x}, error=0x{error:x})"));
+                return Err(format!(
+                    "FBO no compatible (status=0x{status:x}, error=0x{error:x})"
+                ));
             }
             Ok(cache)
         }
@@ -125,20 +151,46 @@ impl SceneCache {
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::FRAMEBUFFER_SRGB);
             let (src, dst, a, b) = if restore {
-                (Some(self.fbo), target.framebuffer, [0, 0, w, h], [x, y, x + w, y + h])
+                (
+                    Some(self.fbo),
+                    target.framebuffer,
+                    [0, 0, w, h],
+                    [x, y, x + w, y + h],
+                )
             } else {
-                (target.framebuffer, Some(self.fbo), [x, y, x + w, y + h], [0, 0, w, h])
+                (
+                    target.framebuffer,
+                    Some(self.fbo),
+                    [x, y, x + w, y + h],
+                    [0, 0, w, h],
+                )
             };
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, src);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, dst);
-            gl.blit_framebuffer(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
-                glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT, glow::NEAREST);
+            gl.blit_framebuffer(
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT,
+                glow::NEAREST,
+            );
             let error = gl.get_error();
             gl.bind_framebuffer(glow::FRAMEBUFFER, target.framebuffer);
-            if srgb { gl.enable(glow::FRAMEBUFFER_SRGB); }
-            if scissor { gl.enable(glow::SCISSOR_TEST); }
+            if srgb {
+                gl.enable(glow::FRAMEBUFFER_SRGB);
+            }
+            if scissor {
+                gl.enable(glow::SCISSOR_TEST);
+            }
             if error != glow::NO_ERROR {
-                return Err(format!("Copia color/profundidad no compatible (0x{error:x})"));
+                return Err(format!(
+                    "Copia color/profundidad no compatible (0x{error:x})"
+                ));
             }
             Ok(())
         }
@@ -314,8 +366,12 @@ void main() {
     }
 
     fn ensure_lod_buffer(&mut self, gl: &glow::Context) -> bool {
-        if self.lod_buffer.is_some() { return true; }
-        if self.lod_unavailable { return false; }
+        if self.lod_buffer.is_some() {
+            return true;
+        }
+        if self.lod_unavailable {
+            return false;
+        }
         // Un unico EBO reutilizado en todos los bloques, sin duplicar vertices.
         unsafe {
             let buffer = match gl.create_buffer() {
@@ -328,8 +384,11 @@ void main() {
             };
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer));
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER,
-                bytemuck::cast_slice(&lod_indices()), glow::STATIC_DRAW);
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                bytemuck::cast_slice(&lod_indices()),
+                glow::STATIC_DRAW,
+            );
             let error = gl.get_error();
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
             gl.bind_vertex_array(None);
@@ -345,7 +404,9 @@ void main() {
     }
 
     fn disable_cache(&mut self, gl: &glow::Context, error: String) {
-        if let Some(cache) = self.scene_cache.take() { cache.destroy(gl); }
+        if let Some(cache) = self.scene_cache.take() {
+            cache.destroy(gl);
+        }
         self.cache_disabled = true;
         eprintln!("[VIEW CACHE] Render directo: {error}");
     }
@@ -368,7 +429,9 @@ void main() {
     ) -> bool {
         unsafe {
             if self.clear_requested || (self.finishing && self.pending.is_none()) {
-                if let Some(cache) = self.scene_cache.as_mut() { cache.key = None; }
+                if let Some(cache) = self.scene_cache.as_mut() {
+                    cache.key = None;
+                }
             }
             if self.clear_requested {
                 for chunk in self.active.drain(..) {
@@ -414,7 +477,9 @@ void main() {
                 }
             }
             if self.finishing && self.pending.is_none() {
-                if let Some(cache) = self.scene_cache.as_mut() { cache.key = None; }
+                if let Some(cache) = self.scene_cache.as_mut() {
+                    cache.key = None;
+                }
                 for chunk in self.active.drain(..) {
                     gl.delete_buffer(chunk.buffer);
                 }
@@ -427,10 +492,18 @@ void main() {
                 yaw, pitch, distance, aspect, pan, projection,
             );
             let moving = self.motion_lod.update(mvp.to_cols_array(), Instant::now());
-            let reduced = moving && !force_full
-                && self.active.iter().all(|c| c.elements >= 0
-                    && c.elements as usize / 3 <= LOD_CHUNK_TRIANGLES)
-                && self.active.iter().map(|c| c.elements as usize / 3).sum::<usize>() >= LOD_MIN_TRIANGLES
+            let reduced = moving
+                && !force_full
+                && self
+                    .active
+                    .iter()
+                    .all(|c| c.elements >= 0 && c.elements as usize / 3 <= LOD_CHUNK_TRIANGLES)
+                && self
+                    .active
+                    .iter()
+                    .map(|c| c.elements as usize / 3)
+                    .sum::<usize>()
+                    >= LOD_MIN_TRIANGLES
                 && self.ensure_lod_buffer(gl);
             let mut capture_key = None;
             // Una imagen reducida nunca sustituye a la cache de calidad completa.
@@ -446,8 +519,14 @@ void main() {
                         clip: target.clip,
                         samples,
                     };
-                    if self.scene_cache.as_ref().is_some_and(|c| c.size != [w, h] || c.samples != samples) {
-                        if let Some(cache) = self.scene_cache.take() { cache.destroy(gl); }
+                    if self
+                        .scene_cache
+                        .as_ref()
+                        .is_some_and(|c| c.size != [w, h] || c.samples != samples)
+                    {
+                        if let Some(cache) = self.scene_cache.take() {
+                            cache.destroy(gl);
+                        }
                     }
                     if self.scene_cache.is_none() {
                         match SceneCache::new(gl, target, samples) {
@@ -518,13 +597,19 @@ void main() {
                     gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
                     gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
                     if reduced {
-                        gl.draw_elements(glow::TRIANGLES,
-                            lod_index_count(chunk.elements as usize / 3), glow::UNSIGNED_INT, 0);
+                        gl.draw_elements(
+                            glow::TRIANGLES,
+                            lod_index_count(chunk.elements as usize / 3),
+                            glow::UNSIGNED_INT,
+                            0,
+                        );
                     } else {
                         gl.draw_arrays(glow::TRIANGLES, 0, chunk.elements);
                     }
                 }
-                if reduced { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None); }
+                if reduced {
+                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+                }
                 gl.bind_vertex_array(None);
             }
             gl.disable(glow::DEPTH_TEST);
@@ -541,9 +626,13 @@ void main() {
     }
 
     pub fn destroy(&mut self, gl: &glow::Context) {
-        if let Some(cache) = self.scene_cache.take() { cache.destroy(gl); }
+        if let Some(cache) = self.scene_cache.take() {
+            cache.destroy(gl);
+        }
         unsafe {
-            if let Some(buffer) = self.lod_buffer.take() { gl.delete_buffer(buffer); }
+            if let Some(buffer) = self.lod_buffer.take() {
+                gl.delete_buffer(buffer);
+            }
             for chunk in self.active.drain(..).chain(self.staging.drain(..)) {
                 gl.delete_buffer(chunk.buffer);
             }
@@ -593,8 +682,10 @@ mod tests {
         let key = SceneKey {
             mvp: Mat4::IDENTITY.to_cols_array(),
             transform: Mat4::IDENTITY.to_cols_array(),
-            color: [0.5; 3], viewport: [0, 0, 800, 600],
-            clip: [0, 0, 800, 600], samples: 4,
+            color: [0.5; 3],
+            viewport: [0, 0, 800, 600],
+            clip: [0, 0, 800, 600],
+            samples: 4,
         };
         assert!(key == key);
         let mut changed = key;
