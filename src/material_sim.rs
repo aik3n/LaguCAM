@@ -100,12 +100,76 @@ pub struct CutSegment {
     pub nc_line: usize,
 }
 
-/// Preserva el orden de todos los movimientos interpretados, tambien con M5.
-/// Ningun G0 se convierte arbitrariamente en movimiento libre de contacto.
+/// Explicit binding from a program T number to nominal cutter geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NcCutterBinding {
+    pub number: u32,
+    pub cutter: CutterSpec,
+}
+
+/// Half-open range into a single movement array. None denotes the explicitly
+/// supplied initial mounted cutter, before any interpreted M6.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutterInterval {
+    pub range: std::ops::Range<usize>,
+    pub number: Option<u32>,
+    pub cutter: CutterSpec,
+}
+
+#[derive(Debug)]
+pub struct MaterialProgram {
+    segments: Vec<CutSegment>,
+    intervals: Vec<CutterInterval>,
+}
+
+impl MaterialProgram {
+    pub fn segments(&self) -> &[CutSegment] { &self.segments }
+    pub fn intervals(&self) -> &[CutterInterval] { &self.intervals }
+    pub fn into_parts(self) -> (Vec<CutSegment>, Vec<CutterInterval>) {
+        (self.segments, self.intervals)
+    }
+}
+
+/// Legacy single-cutter adapter: retain its rejection of T and M6.
+/// Preserve every interpreted motion, including G0 and spindle-off motions.
 pub fn segments_from_trace(
     trace: &NcTrace,
-    mut to_model: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
+    to_model: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
 ) -> Result<Vec<CutSegment>, String> {
+    Ok(convert_material_trace(trace, to_model, None)?.segments)
+}
+
+/// Resolve geometry only on M6. A T selection alone never replaces the mounted
+/// cutter. Initial modal T is not proof of a mounted cutter: the caller must
+/// explicitly provide initial geometry if there are motions before the first M6.
+/// Bindings refer to the specific generated NC, not library position or UUID.
+pub fn material_program_from_trace(
+    trace: &NcTrace,
+    initial_cutter: Option<CutterSpec>,
+    bindings: &[NcCutterBinding],
+    to_model: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
+) -> Result<MaterialProgram, String> {
+    let mut table = std::collections::BTreeMap::new();
+    if let Some(cutter) = initial_cutter { cutter.validate()?; }
+    for binding in bindings {
+        if !(1..=9999).contains(&binding.number) {
+            return Err(format!("Numero T{} fuera de rango", binding.number));
+        }
+        binding.cutter.validate()?;
+        if let Some(old) = table.insert(binding.number, binding.cutter) {
+            if old != binding.cutter {
+                return Err(format!("T{} tiene geometrias incompatibles", binding.number));
+            }
+        }
+    }
+    convert_material_trace(trace, to_model, Some((initial_cutter, &table)))
+}
+
+fn convert_material_trace(
+    trace: &NcTrace,
+    mut to_model: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
+    tools: Option<(Option<CutterSpec>, &std::collections::BTreeMap<u32, CutterSpec>)>,
+) -> Result<MaterialProgram, String> {
     trace.validate().map_err(|error| error.to_string())?;
     let mut spindle_on = trace.initial.spindle_mode != NcSpindleMode::Stopped;
     let motion_count = trace.events.iter()
@@ -117,32 +181,49 @@ pub fn segments_from_trace(
     let mut segments = Vec::new();
     segments.try_reserve_exact(motion_count)
         .map_err(|_| "Memoria insuficiente para preparar los segmentos NC".to_owned())?;
+    let mut intervals: Vec<CutterInterval> = Vec::new();
+    let mut selected = trace.initial.tool_number;
+    let mut active = tools.and_then(|(initial, _)| initial.map(|c| (None, c)));
     for event in &trace.events {
         match event.kind {
             NcEventKind::Spindle(mode) => spindle_on = mode != NcSpindleMode::Stopped,
-            NcEventKind::SelectTool(_) | NcEventKind::ToolChange(_) => {
-                return Err(format!(
-                    "Linea {}: cambio de herramienta no soportado en simulacion mono-herramienta",
-                    event.source_line
-                ));
+            NcEventKind::SelectTool(number) => {
+                if tools.is_none() {
+                    return Err(format!("Linea {}: cambio de herramienta no soportado en simulacion mono-herramienta", event.source_line));
+                }
+                selected = Some(number);
+            }
+            NcEventKind::ToolChange(number) => {
+                let Some((_, table)) = tools else {
+                    return Err(format!("Linea {}: cambio de herramienta no soportado en simulacion mono-herramienta", event.source_line));
+                };
+                if selected != Some(number) {
+                    return Err(format!("Linea {}: M6 no coincide con T seleccionado", event.source_line));
+                }
+                let cutter = *table.get(&number).ok_or_else(||
+                    format!("Linea {}: herramienta T{} sin geometria", event.source_line, number))?;
+                active = Some((Some(number), cutter));
             }
             NcEventKind::Motion(motion) => {
                 if segments.len() >= MAX_SIM_MOVES {
-                    return Err(
-                        "Los segmentos NC superan el presupuesto de 1 GiB de simulacion".into(),
-                    );
+                    return Err("Los segmentos NC superan el presupuesto de 1 GiB de simulacion".into());
                 }
                 let from_model_mm = to_model(motion.from_work_mm)?;
                 let to_model_mm = to_model(motion.to_work_mm)?;
-                if !from_model_mm
-                    .iter()
-                    .chain(to_model_mm.iter())
-                    .all(|v| v.is_finite())
-                {
-                    return Err(format!(
-                        "Linea {}: coordenadas no finitas",
-                        event.source_line
-                    ));
+                if !from_model_mm.iter().chain(to_model_mm.iter()).all(|v| v.is_finite()) {
+                    return Err(format!("Linea {}: coordenadas no finitas", event.source_line));
+                }
+                if tools.is_some() {
+                    let (number, cutter) = active.ok_or_else(||
+                        format!("Linea {}: movimiento sin herramienta activa conocida", event.source_line))?;
+                    let index = segments.len();
+                    if let Some(last) = intervals.last_mut().filter(|last|
+                        last.number == number && last.cutter == cutter) {
+                        last.range.end = index + 1;
+                    } else {
+                        intervals.try_reserve(1).map_err(|_| "Memoria insuficiente para intervalos de herramienta")?;
+                        intervals.push(CutterInterval { range: index..index+1, number, cutter });
+                    }
                 }
                 segments.push(CutSegment {
                     from_model_mm,
@@ -155,7 +236,7 @@ pub fn segments_from_trace(
             _ => {}
         }
     }
-    Ok(segments)
+    Ok(MaterialProgram { segments, intervals })
 }
 
 /// Cambio cronologico de una muestra. El historial guarda valores anteriores
@@ -538,6 +619,90 @@ mod tests {
         )
         .unwrap()
     }
+    fn interval_trace(text: &str, selected: Option<u32>) -> NcTrace {
+        interpret_program(text, NcInitialState {
+            position_work_mm: [0.0, 0.0, 10.0],
+            units: NcUnits::Millimeters,
+            distance_mode: NcDistanceMode::Absolute,
+            feed_mm_min: None,
+            spindle_rpm: None,
+            spindle_mode: NcSpindleMode::Stopped,
+            tool_number: selected,
+        }).unwrap()
+    }
+
+    fn interval_bindings() -> [NcCutterBinding; 2] {
+        [NcCutterBinding { number: 1, cutter: tool(CutterShape::Flat) },
+         NcCutterBinding { number: 2, cutter: tool(CutterShape::Ball) }]
+    }
+
+    #[test]
+    fn material_intervals_preserve_preselection_links_and_return_to_tool() {
+        let trace = interval_trace("G21\nG90\nG94\nT1 M6\nS8000 M3\nG1 X1 F600\nT2\nM5\nG0 X2\nM6\nG0 X3\nT1 M6\nG1 X4 F600\nM30\n", None);
+        let bindings = interval_bindings();
+        let p = material_program_from_trace(&trace, None, &bindings, |xyz| Ok([xyz[0]+10.0,xyz[1],xyz[2]])).unwrap();
+        assert_eq!(p.segments().len(),4);
+        assert_eq!(p.intervals(), &[
+            CutterInterval { range: 0..2, number: Some(1), cutter: bindings[0].cutter },
+            CutterInterval { range: 2..3, number: Some(2), cutter: bindings[1].cutter },
+            CutterInterval { range: 3..4, number: Some(1), cutter: bindings[0].cutter },
+        ]);
+        assert!(p.segments()[0].spindle_on);
+        assert!(p.segments()[1].rapid && !p.segments()[1].spindle_on);
+        assert_eq!(p.segments()[1].nc_line,9);
+        assert_eq!(p.segments()[0].from_model_mm,[10.0,0.0,10.0]);
+        assert_eq!(p.segments()[3].to_model_mm,[14.0,0.0,10.0]);
+        assert!(segments_from_trace(&trace, Ok).is_err());
+    }
+
+    #[test]
+    fn material_intervals_require_explicit_initial_mounted_geometry() {
+        let trace = interval_trace("G21\nG90\nG0 X1\nM6\nG0 X2\nM30\n", Some(2));
+        let bindings = interval_bindings();
+        assert!(material_program_from_trace(&trace,None,&bindings,Ok).is_err());
+        let p = material_program_from_trace(&trace,Some(bindings[0].cutter),&bindings,Ok).unwrap();
+        assert_eq!(p.intervals()[0],CutterInterval {range:0..1,number:None,cutter:bindings[0].cutter});
+        assert_eq!(p.intervals()[1],CutterInterval {range:1..2,number:Some(2),cutter:bindings[1].cutter});
+    }
+
+    #[test]
+    fn material_intervals_merge_repeated_changes_and_skip_empty_ranges() {
+        let trace = interval_trace("G21\nG90\nT1 M6\nG0 X1\nT2 M6\nT1 M6\nG0 X2\nT1 M6\nG0 X3\nT2 M6\nM30\n",None);
+        let bindings=interval_bindings();
+        let p=material_program_from_trace(&trace,None,&bindings,Ok).unwrap();
+        assert_eq!(p.intervals(), &[CutterInterval {range:0..3,number:Some(1),cutter:bindings[0].cutter}]);
+        let empty=interval_trace("T1 M6\nM30\n",None);
+        let p=material_program_from_trace(&empty,None,&bindings,Ok).unwrap();
+        assert!(p.segments().is_empty() && p.intervals().is_empty());
+    }
+
+    #[test]
+    fn material_intervals_reject_missing_conflicting_and_invalid_geometry() {
+        let trace=interval_trace("G21\nG90\nT2 M6\nG0 X1\nM30\n",None);
+        let bindings=interval_bindings();
+        assert!(material_program_from_trace(&trace,None,&bindings[..1],Ok).is_err());
+        let conflict=[bindings[0],NcCutterBinding {number:1,cutter:bindings[1].cutter},bindings[1]];
+        assert!(material_program_from_trace(&trace,None,&conflict,Ok).is_err());
+        let invalid=[NcCutterBinding {number:2,cutter:CutterSpec {diameter_mm:0.0,..bindings[1].cutter}}];
+        assert!(material_program_from_trace(&trace,None,&invalid,Ok).is_err());
+        let mut malformed=trace.clone();
+        for event in &mut malformed.events {
+            if matches!(event.kind,NcEventKind::ToolChange(_)) {event.kind=NcEventKind::ToolChange(1);}
+        }
+        assert!(material_program_from_trace(&malformed,None,&bindings,Ok).is_err());
+    }
+
+    #[test]
+    fn material_intervals_single_tool_matches_legacy_conversion() {
+        let trace=interval_trace("G21\nG90\nG0 X1\nG1 X2 F600\nM30\n",None);
+        let cutter=tool(CutterShape::Flat);
+        let p=material_program_from_trace(&trace,Some(cutter),&[],Ok).unwrap();
+        assert_eq!(p.segments(),segments_from_trace(&trace,Ok).unwrap().as_slice());
+        assert_eq!(p.intervals(),&[CutterInterval {range:0..2,number:None,cutter}]);
+        assert!(material_program_from_trace(&trace,Some(cutter),&[],|_| Ok([f64::NAN,0.0,0.0])).is_err());
+        assert!(material_program_from_trace(&trace,Some(cutter),&[],|_| Err("transformacion".into())).is_err());
+    }
+
     #[test]
     fn change_log_uses_bounded_chunks_and_keeps_event_order() {
         let mut log = ChangeLog::new(256).unwrap();
