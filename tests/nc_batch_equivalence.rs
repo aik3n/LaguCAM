@@ -1,6 +1,5 @@
 //! Regresiones de NC conjunto: golden files codificados como literales.
-//! Los textos esperados proceden de la semantica del post anterior a la
-//! extraccion del planificador, no de una segunda ejecucion del plan nuevo.
+//! Incluyen el contrato vigente de entrada explicita Z antes de XY.
 
 use cam_libre_visor::cam_contract::ConfiguredCuttingConditions;
 use cam_libre_visor::nc_post::{
@@ -59,6 +58,7 @@ fn golden_one_operation_no_t() {
     .unwrap();
     let expected = concat!(
         "G21\nG90\nG94\nG17\nS8000\nM3\n",
+        "G0 Z12.000\nG0 X0.000 Y0.000\n",
         "G1 X0.000 Y0.000 Z1.000 F100.000\n",
         "G1 X0.000 Y0.000 Z12.000\nM5\nM30\n",
     );
@@ -82,11 +82,11 @@ fn golden_two_operations_repeated_t_and_higher_clearance() {
     .unwrap();
     let expected = concat!(
         "G21\nG90\nG94\nG17\nT3 M6\nS8000\nM3\n",
+        "G0 Z12.000\nG0 X0.000 Y0.000\n",
         "G1 X0.000 Y0.000 Z1.000 F100.000\n",
         "G1 X0.000 Y0.000 Z12.000\n",
-        "G0 X0.000 Y0.000 Z20.000\n",
-        "G0 X5.000 Y0.000 Z20.000\n",
         "M5\nT3 M6\nS8000\nM3\n",
+        "G0 Z20.000\nG0 X5.000 Y0.000\n",
         "G1 X5.000 Y0.000 Z2.000 F220.000\n",
         "G1 X5.000 Y0.000 Z20.000\nM5\nM30\n",
     );
@@ -110,16 +110,15 @@ fn golden_distinct_and_absent_t_with_lower_clearance() {
     .unwrap();
     let expected = concat!(
         "G21\nG90\nG94\nG17\nT1 M6\nS8000\nM3\n",
+        "G0 Z20.000\nG0 X0.000 Y0.000\n",
         "G1 X0.000 Y0.000 Z1.000 F100.000\n",
         "G1 X0.000 Y0.000 Z20.000\n",
-        "G0 X5.000 Y0.000 Z20.000\n",
-        "G0 X5.000 Y0.000 Z10.000\n",
         "S8000\nM3\n",
+        "G0 Z20.000\nG0 X5.000 Y0.000\nG0 Z10.000\n",
         "G1 X5.000 Y0.000 Z2.000 F150.000\n",
         "G1 X5.000 Y0.000 Z10.000\n",
-        "G0 X5.000 Y0.000 Z20.000\n",
-        "G0 X0.000 Y0.000 Z20.000\n",
         "M5\nT5 M6\nS8000\nM3\n",
+        "G0 Z20.000\nG0 X0.000 Y0.000\n",
         "G1 X0.000 Y0.000 Z1.000 F200.000\n",
         "G1 X0.000 Y0.000 Z20.000\nM5\nM30\n",
     );
@@ -150,8 +149,7 @@ fn unsupported_m6_and_custom_start_end_keep_rejections() {
     );
 }
 
-// Referencias fijadas sobre el comportamiento del SHA 6325e521, antes de
-// unificar los dos emisores. No se derivan del nuevo motor comun.
+// El individual y el conjunto de una operacion comparten el mismo contrato.
 #[test]
 fn golden_single_and_batch_one_operation_share_text_without_custom_blocks() {
     let moves = path([0.0, 0.0, 12.0], [0.0, 0.0, 1.0]);
@@ -170,6 +168,7 @@ fn golden_single_and_batch_one_operation_share_text_without_custom_blocks() {
     let combined = generate_batch_program(&profile, &[op(&moves, None, 100.0, 12.0)]).unwrap();
     let expected = concat!(
         "G21\nG90\nG94\nG17\nS8000\nM3\n",
+        "G0 Z12.000\nG0 X0.000 Y0.000\n",
         "G1 X0.000 Y0.000 Z1.000 F100.000\n",
         "G1 X0.000 Y0.000 Z12.000\nM5\nM30\n",
     );
@@ -229,10 +228,11 @@ fn golden_single_start_end_inches_crlf_modal_precision_and_line_numbers() {
         "N5 (HEADER)\r\nN10 G91 G1 Z1 F10\r\n",
         "N15 G20\r\nN20 G90\r\nN25 G94\r\nN30 G17\r\n",
         "N35 S14000\r\nN40 M3\r\n",
-        "N45 G0 X1.000 Y0.000 Z1.000\r\n",
-        "N50 G1 Z0.500 F10.000\r\n",
-        "N55 G1 X2.000\r\nN60 G1 Z1.000\r\n",
-        "N65 (END)\r\nN70 M9\r\nN75 M5\r\nN80 M30\r\n",
+        "N45 G0 Z1.000\r\nN50 G0 X0.000 Y0.000\r\n",
+        "N55 G0 X1.000 Y0.000 Z1.000\r\n",
+        "N60 G1 Z0.500 F10.000\r\n",
+        "N65 G1 X2.000\r\nN70 G1 Z1.000\r\n",
+        "N75 (END)\r\nN80 M9\r\nN85 M5\r\nN90 M30\r\n",
     );
     assert_eq!(generated.text, expected);
     assert_eq!(generated.cam_move_count, 4);
@@ -263,12 +263,13 @@ fn golden_batch_inches_precision_crlf_modal_numbers_and_repeated_t() {
     let expected = concat!(
         "N10 G20\r\nN15 G90\r\nN20 G94\r\nN25 G17\r\n",
         "N30 T3 M6\r\nN35 S8000\r\nN40 M3\r\n",
-        "N45 G1 X0.00 Y0.00 Z0.50 F10.00\r\n",
-        "N50 G1 Z1.00\r\n",
-        "N55 G0 Z2.00\r\nN60 G0 X1.00\r\n",
+        "N45 G0 Z1.00\r\nN50 G0 X0.00 Y0.00\r\n",
+        "N55 G1 X0.00 Y0.00 Z0.50 F10.00\r\n",
+        "N60 G1 Z1.00\r\n",
         "N65 M5\r\nN70 T3 M6\r\nN75 S8000\r\nN80 M3\r\n",
-        "N85 G1 Z0.00 F20.00\r\nN90 G1 Z2.00\r\n",
-        "N95 M5\r\nN100 M30\r\n",
+        "N85 G0 Z2.00\r\nN90 G0 X1.00 Y0.00\r\n",
+        "N95 G1 Z0.00 F20.00\r\nN100 G1 Z2.00\r\n",
+        "N105 M5\r\nN110 M30\r\n",
     );
     assert_eq!(generated.text, expected);
     assert_eq!(generated.cam_move_count, 6);
@@ -386,7 +387,7 @@ fn golden_input_policies_and_error_precedence_are_unchanged() {
     .unwrap();
     assert_eq!(
         single.text,
-        "G21\nG90\nG94\nG17\nS8000\nM3\nG0 X2.000 Y2.000 Z3.000\nM5\nM30\n"
+        "G21\nG90\nG94\nG17\nS8000\nM3\nG0 Z3.000\nG0 X1.000 Y2.000\nG0 X2.000 Y2.000 Z3.000\nM5\nM30\n"
     );
     assert_eq!(
         generate_batch_program(&profile, &[op(&only_rapid, None, 100.0, 3.0)]).unwrap_err(),

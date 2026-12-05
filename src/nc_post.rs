@@ -6,13 +6,14 @@
 //! pueden modificar estados modales y ejecutar movimientos. Este modulo NO
 //! interpreta ese texto y nunca certifica su seguridad ni su simulacion.
 //!
-//! El primer movimiento exige que la herramienta ya este en su posicion FROM:
-//! NO se inventa una aproximacion desde maquina ni un G0 de posicionamiento.
+//! Cada operacion posiciona explicitamente Z y despues XY segun el plan neutral.
+//! No se conoce la posicion inicial real: para interpretar el NC generado se
+//! supone el FROM de la primera operacion, redondeado a la precision del NC.
 //! El programa devuelto debe interpretarse desde el texto NC final en P2-C,
 //! incluyendo Start/End y los redondeos, antes de simular movimiento o material.
 
 use crate::cam_contract::ConfiguredCuttingConditions;
-use crate::cam_plan::{BatchPlan, plan_batch, plan_single};
+use crate::cam_plan::{BatchPlan, PlannedBatchOperation, plan_batch, plan_single};
 use crate::nc_contract::{MAX_NC_TEXT_BYTES, NcUnits};
 use crate::toolpath_links::PlannedMoveKind;
 use serde::{Deserialize, Serialize};
@@ -215,8 +216,9 @@ pub struct GeneratedNc {
     pub text: String,
     pub profile_id: String,
     pub units: NcUnits,
-    /// Posicion exigida JUSTO ANTES del primer movimiento CAM emitido.
-    /// No garantiza posicion inicial ANTES de ejecutar Start personalizado.
+    /// Posicion teorica inicial usada para interpretar el NC generado, en mm.
+    /// Es el destino del primer posicionamiento, redondeado como el NC.
+    /// No acredita la posicion fisica anterior a Start ni a la primera entrada.
     pub required_first_move_position_work_mm: [f64; 3],
     pub last_cam_position_work_mm: [f64; 3],
     pub cam_move_count: usize,
@@ -226,13 +228,14 @@ pub struct GeneratedNc {
 }
 
 /// Provenance of motions in the final batch NC. Physical line numbers, not N words.
-/// Inter-operation links belong to the outgoing operation.
+/// Each span includes the entry of its destination operation, after tool preparation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NcOperationSpan {
     pub operation_index: usize,
     pub lines: std::ops::Range<usize>,
+    /// Number of actual displacements under the nominal initial state; not NC blocks.
     pub motion_count: usize,
-    /// Number of this operation's own motions, excluding the outgoing link.
+    /// Number of this operation's own motions, excluding its incoming link.
     pub own_motion_count: usize,
 }
 
@@ -538,12 +541,49 @@ fn emit_move(
     Ok(())
 }
 
+/// Emite el posicionamiento definido por el planificador. Las ordenes Z y XY
+/// se escriben siempre, incluso si coinciden con la posicion nominal. Solo
+/// los desplazamientos no nulos del plan incrementan el contador de movimientos.
+fn emit_entry(
+    output: &mut NcWriter,
+    profile: &PostProcessorProfile,
+    planned: &PlannedBatchOperation<'_>,
+) -> Result<([String; 3], usize), PostError> {
+    let target = planned
+        .operation
+        .moves_work_mm
+        .first()
+        .ok_or(PostError::EmptyToolpath)?
+        .from_work_mm;
+    let target_words = formatted_position(target, profile.units, profile.xyz_decimals)?;
+    let top_z = format_number(
+        planned.entry_top_z_work_mm / profile.units.mm_per_unit(),
+        profile.xyz_decimals,
+    )?;
+    let mut count = 0;
+    for movement in planned.transition.iter().flatten() {
+        let from = formatted_position(movement.from_work_mm, profile.units, profile.xyz_decimals)?;
+        let to = formatted_position(movement.to_work_mm, profile.units, profile.xyz_decimals)?;
+        if from == to {
+            return Err(PostError::RoundedMotionLost);
+        }
+        count += 1;
+    }
+    output.line(&format!("G0 Z{top_z}"))?;
+    output.line(&format!("G0 X{} Y{}", target_words[0], target_words[1]))?;
+    if planned.transition[2].is_some() {
+        output.line(&format!("G0 Z{}", target_words[2]))?;
+    }
+    Ok((target_words, count))
+}
+
 /// NC conjunto: las operaciones definen T opcional; el post traduce cada
 /// solicitud en Tn M6 si el perfil lo admite. No deduplica numeros repetidos
 /// ni infiere cambios desde la identidad geometrica.
 /// Cada enlace mantiene Z segura (subir, XY, bajar), sin validar fijaciones.
-/// Una macro M6 configurada debe devolver el control a la misma posicion de
-/// trabajo, o el perfil del controlador debe implementar ese contrato.
+/// La entrada se emite despues de T/M6. La macro M6 debe restablecer el sistema
+/// de trabajo y los modos del perfil; para la simulacion nominal se supone
+/// que retorna a la misma posicion. No se simulan movimientos internos de M6.
 pub fn generate_batch_program(
     profile: &PostProcessorProfile,
     operations: &[PostBatchOperation<'_>],
@@ -639,15 +679,6 @@ fn emit_plan(
     let mut count = 0;
     for (i, planned) in plan.operations.iter().enumerate() {
         let operation = &planned.operation;
-        for movement in planned.transition.iter().flatten() {
-            emit_move(&mut output, profile, movement, &mut last_written, None)?;
-            count += 1;
-            if mode == NcGenerationMode::Batch {
-                let previous = spans.last_mut().ok_or(PostError::UnsafeBatchLink)?;
-                previous.lines.end = output.physical_lines + 1;
-                previous.motion_count += 1;
-            }
-        }
         if mode == NcGenerationMode::Batch {
             // M6 depende exclusivamente del perfil, no de la identidad geometrica.
             if let Some(number) = operation.tool_number {
@@ -673,6 +704,13 @@ fn emit_plan(
             return Err(PostError::InvalidCuttingConditions);
         }
         let first_motion_line = output.physical_lines + 1;
+        let (entry_words, incoming_moves) = emit_entry(&mut output, profile, planned)?;
+        count += incoming_moves;
+        // Conservar XYZ explicito en el primer movimiento propio del programa.
+        // En las siguientes operaciones, los ejes modales parten de la entrada.
+        if i > 0 {
+            last_written = Some(entry_words);
+        }
         let mut feed_written = false;
         for movement in operation.moves_work_mm {
             let print_feed = if movement.kind != PlannedMoveKind::RapidTraverse && !feed_written {
@@ -694,7 +732,7 @@ fn emit_plan(
             spans.push(NcOperationSpan {
                 operation_index: i,
                 lines: first_motion_line..output.physical_lines + 1,
-                motion_count: operation.moves_work_mm.len(),
+                motion_count: incoming_moves + operation.moves_work_mm.len(),
                 own_motion_count: operation.moves_work_mm.len(),
             });
         }
@@ -714,6 +752,14 @@ fn emit_plan(
         .and_then(|op| op.operation.moves_work_mm.first())
         .ok_or(PostError::EmptyToolpath)?
         .from_work_mm;
+    // El interprete convierte las palabras emitidas a mm. Usar exactamente
+    // esa misma posicion inicial evita inventar un desplazamiento de redondeo.
+    let first_words = formatted_position(first, profile.units, profile.xyz_decimals)?;
+    let mut first = [0.0; 3];
+    for (axis, word) in first_words.iter().enumerate() {
+        first[axis] =
+            word.parse::<f64>().map_err(|_| PostError::NumericRange)? * profile.units.mm_per_unit();
+    }
     let last = plan
         .operations
         .last()
@@ -825,7 +871,7 @@ mod batch_generation_tests {
     }
 
     #[test]
-    fn batch_provenance_preserves_text_and_outgoing_links() {
+    fn batch_provenance_preserves_text_and_incoming_links() {
         let a = operation([0.0, 0.0, 12.0], [0.0, 0.0, 1.0]);
         let b = operation([5.0, 0.0, 20.0], [5.0, 0.0, 2.0]);
         let mut profile = PostProcessorProfile::grbl_3axis_mm();
@@ -841,20 +887,22 @@ mod batch_generation_tests {
         );
         assert!(!batch.nc().text.contains("M6"));
         assert_eq!(batch.spans().len(), 2);
-        assert_eq!(batch.spans()[0].motion_count, 4);
-        assert_eq!(batch.spans()[1].motion_count, 2);
+        assert_eq!(batch.spans()[0].motion_count, 2);
+        assert_eq!(batch.spans()[1].motion_count, 4);
         let lines: Vec<_> = batch.nc().text.lines().collect();
         for (i, span) in batch.spans().iter().enumerate() {
             assert_eq!(span.operation_index, i);
+            assert_eq!(span.own_motion_count, 2);
             let motion_lines = &lines[span.lines.start - 1..span.lines.end - 1];
-            assert_eq!(motion_lines.len(), span.motion_count);
-            assert!(
-                motion_lines
-                    .iter()
-                    .all(|line| line.contains(" G0 ") || line.contains(" G1 "))
+            // La primera entrada nominal es nula pero conserva las dos ordenes.
+            assert_eq!(
+                motion_lines.len(),
+                span.motion_count + if i == 0 { 2 } else { 0 }
             );
+            assert!(motion_lines[0].contains(" G0 Z"));
+            assert!(motion_lines[1].contains(" G0 X"));
         }
-        assert!(lines[batch.spans()[0].lines.end - 2].contains("G0 X5.000"));
+        assert!(lines[batch.spans()[1].lines.start].contains("G0 X5.000 Y0.000"));
     }
 
     #[test]
@@ -868,10 +916,90 @@ mod batch_generation_tests {
         assert_eq!(nc.text.lines().filter(|line| *line == "T3 M6").count(), 2);
         assert_eq!(nc.text.lines().filter(|line| *line == "M3").count(), 2);
         assert_eq!(nc.text.lines().filter(|line| *line == "M30").count(), 1);
-        assert!(nc.text.contains("G0 X0.000 Y0.000 Z20.000"));
-        assert!(nc.text.contains("G0 X5.000 Y0.000 Z20.000"));
+        assert!(
+            nc.text
+                .contains("T3 M6\nS8000\nM3\nG0 Z20.000\nG0 X5.000 Y0.000\n")
+        );
+        assert!(nc.text.contains("G0 Z12.000\nG0 X0.000 Y0.000\n"));
         assert!(nc.text.contains("F220.000"));
         assert_eq!(nc.cam_move_count, 6);
+    }
+
+    #[test]
+    fn shared_clearance_entries_are_explicit_even_with_coincident_xy() {
+        use crate::nc_contract::{NcDistanceMode, NcEventKind, NcInitialState, NcSpindleMode};
+        use crate::nc_interpreter::interpret_program;
+        let a = operation([1.123456, 2.0, 10.123456], [1.123456, 2.0, 1.0]);
+        let b = operation([5.0, 2.0, 10.123456], [5.0, 2.0, 2.0]);
+        let mut profile = PostProcessorProfile::grbl_3axis_mm();
+        profile.tool_change = PostToolChange::M6;
+        profile.suppress_unchanged_axes = true;
+        let batch = generate_batch_program_with_provenance(
+            &profile,
+            &[
+                op(&a, Some(1), 100.0, 10.123456),
+                op(&b, Some(2), 100.0, 10.123456),
+                op(&b, Some(2), 100.0, 10.123456),
+            ],
+        )
+        .unwrap();
+        let nc = batch.nc();
+        assert_eq!(
+            nc.required_first_move_position_work_mm,
+            [1.123, 2.0, 10.123]
+        );
+        assert_eq!(nc.text.matches("G0 Z10.123\n").count(), 3);
+        assert_eq!(nc.text.matches("G0 X5.000 Y2.000\n").count(), 2);
+        assert_eq!(nc.cam_move_count, 7);
+        assert_eq!(
+            batch
+                .spans()
+                .iter()
+                .map(|s| s.motion_count)
+                .collect::<Vec<_>>(),
+            vec![2, 3, 2]
+        );
+        let initial = NcInitialState {
+            position_work_mm: nc.required_first_move_position_work_mm,
+            units: NcUnits::Millimeters,
+            distance_mode: NcDistanceMode::Absolute,
+            feed_mm_min: None,
+            spindle_rpm: None,
+            spindle_mode: NcSpindleMode::Stopped,
+            tool_number: None,
+        };
+        let trace = interpret_program(&nc.text, initial).unwrap();
+        assert_eq!(
+            trace
+                .events
+                .iter()
+                .filter(|e| matches!(e.kind, NcEventKind::Motion(_)))
+                .count(),
+            7
+        );
+        // Desde otra posicion conocida, el NC ejecuta primero Z y luego XY.
+        let trace = interpret_program(
+            &nc.text,
+            NcInitialState {
+                position_work_mm: [20.0, 30.0, 5.0],
+                ..initial
+            },
+        )
+        .unwrap();
+        let motions: Vec<_> = trace
+            .events
+            .iter()
+            .filter_map(|e| {
+                if let NcEventKind::Motion(m) = e.kind {
+                    Some(m)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(motions[0].to_work_mm, [20.0, 30.0, 10.123]);
+        assert_eq!(motions[1].to_work_mm, [1.123, 2.0, 10.123]);
+        assert_eq!(motions.len(), 9);
     }
 
     #[test]
@@ -1029,6 +1157,7 @@ mod tests {
             output.text,
             concat!(
                 "G21\nG90\nG94\nG17\nS14000\nM3\n",
+                "G0 Z25.400\nG0 X0.000 Y0.000\n",
                 "G0 X25.400 Y0.000 Z25.400\n",
                 "G1 X25.400 Y0.000 Z12.700 F254.000\n",
                 "G1 X50.800 Y0.000 Z12.700\n",

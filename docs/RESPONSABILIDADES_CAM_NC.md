@@ -12,14 +12,14 @@ Este documento especifica **responsabilidades**, no certifica su cumplimiento fu
 
 - Recibe operaciones **activas y ordenadas**, trayectorias válidas, fresas y condiciones de mecanizado.
 - Produce enlaces neutrales entre operaciones y solicitudes de herramienta **T**, incluso repetidas, cuando correspondan. Una operación individual es un caso del mismo motor interno de planificación.
-- Para enlazar operaciones usa desplazamientos **G0** y la Z de seguridad global. Se conserva el planificador como capa común; la siguiente entrega hará explícita la entrada Z antes de XY de cada operación, incluso si es redundante. Los extremos de operaciones del proyecto coinciden en la cota común; el desplazamiento horizontal sigue siendo un movimiento real del NC. No asume espacio libre si no ha sido verificado.
+- Para enlazar operaciones usa desplazamientos **G0** y la Z de seguridad global. El planificador conserva las etapas geométricas y la cota de entrada, incluso si el desplazamiento es nulo. Cada operación emite Z antes de XY después de preparar su herramienta, también en NC individual. El enlace se asigna a la operación de destino. No asume espacio libre si no ha sido verificado.
 - No transforma los cortes ni inventa condiciones de despeje. La salida individual y la conjunta mantienen sus contratos específicos.
 
 ## C3. Postprocesador
 
 - Traduce el plan neutral a **G-code definitivo** del controlador configurado (cabecera, modos, F/S, T/M6, G53 y final cuando procedan).
 - **No calcula trayectorias ni enlaces**. Emitir M6 no significa ejecutar ni verificar un cambio físico de herramienta.
-- Mantiene reglas diferenciadas para NC individual y conjunto, aunque compartan el motor interno de emisión.
+- Mantiene reglas diferenciadas para NC individual y conjunto, aunque compartan el motor interno de emisión. La macro M6 debe restablecer el sistema de trabajo y modos del perfil; la interpretación nominal supone que devuelve la punta a la misma posición y no reconstruye sus movimientos internos.
 
 ## C4. Configuración de máquina
 
@@ -34,7 +34,7 @@ Este documento especifica **responsabilidades**, no certifica su cumplimiento fu
 
 ## C6. Simulador
 
-- Recibe los movimientos interpretados y calcula **material restante orientativo** con un Heightfield de 3 ejes verticales.
+- Recibe los movimientos interpretados y calcula **material restante orientativo** con un Heightfield de 3 ejes verticales. En NC CAM interno la primera entrada usa una posición inicial teórica redondeada al NC: no se inventa el recorrido desde una posición física desconocida. Las entradas nulas no añaden desplazamientos al material; los enlaces reales de entrada se simulan con la fresa de destino, independientemente de M6.
 - Ofrece **resultado final** y **reproducción progresiva**, usando el mismo motor, sin alterar G-code ni trayectoria.
 - No representa socavados ni colisiones completas de herramienta, mango, portaherramientas, fijaciones o máquina. No es una herramienta de certificación CNC.
 

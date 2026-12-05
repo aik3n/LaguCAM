@@ -463,7 +463,7 @@ impl NcBatchExportUi {
                     ui.label(format!("Programa: {} bytes", result.text.len()));
                     let start = result.required_first_move_position_work_mm;
                     ui.label(format!(
-                        "\u{24d8} Posicion inicial requerida antes del NC: X{:.3} Y{:.3} Z{:.3} mm (coordenadas de trabajo).",
+                        "\u{24d8} Posicion inicial teorica para simular: X{:.3} Y{:.3} Z{:.3} mm (coordenadas de trabajo).",
                         start[0], start[1], start[2]
                     ));
                     ui.separator();

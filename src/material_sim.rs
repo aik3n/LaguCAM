@@ -233,7 +233,6 @@ pub fn material_program_from_generated_batch(
     let mut program = convert_material_trace(&trace, to_model, None, true)?;
     let mut cursor = 0usize;
     let mut previous_end = 0usize;
-    let mut operation_start = 0usize;
     program
         .operation_ranges
         .try_reserve_exact(spans.len())
@@ -261,17 +260,12 @@ pub fn material_program_from_generated_batch(
         if movements.iter().any(|m| !span.lines.contains(&m.nc_line)) {
             return Err("Movimientos NC fuera de su operacion de origen".into());
         }
-        let own_end = cursor
-            .checked_add(span.own_motion_count)
-            .ok_or("Limite de operacion NC fuera de rango")?;
-        if span.own_motion_count == 0
-            || own_end > end
-            || (index + 1 == spans.len() && own_end != end)
-        {
+        if span.own_motion_count == 0 || span.own_motion_count > span.motion_count {
             return Err("Limite de mecanizado NC invalido".into());
         }
-        program.operation_ranges.push(operation_start..own_end);
-        operation_start = own_end;
+        // La entrada se ejecuta tras preparar la herramienta de destino.
+        // El limite de material sigue estando antes de la entrada siguiente.
+        program.operation_ranges.push(cursor..end);
         program.intervals.push(CutterInterval {
             range: cursor..end,
             number: None,
@@ -1153,8 +1147,8 @@ mod tests {
         let (_, a) = material_program_from_generated_batch(&without, &cutters, Ok).unwrap();
         let (_, b) = material_program_from_generated_batch(&with, &cutters, Ok).unwrap();
         assert_eq!(a.intervals(), b.intervals());
-        assert_eq!(a.intervals()[0].range, 0..3);
-        assert_eq!(a.intervals()[1].range, 3..5);
+        assert_eq!(a.intervals()[0].range, 0..2);
+        assert_eq!(a.intervals()[1].range, 2..5);
         assert_eq!(a.operation_range(0), Some(0..2));
         assert_eq!(a.operation_range(1), Some(2..5));
         assert_eq!(a.operation_range(0), b.operation_range(0));

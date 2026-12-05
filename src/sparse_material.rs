@@ -985,8 +985,8 @@ impl MaterialPrefixCache {
             let range = program
                 .operation_range(index)
                 .ok_or("Operacion NC fuera de rango")?;
-            // The incoming transition can belong to the previous cutter.
             // Publish only after every cutter subrange of this operation succeeds.
+            // The standard CAM entry now uses the destination cutter.
             let mut cursor = range.start;
             for span in spans {
                 let a = range.start.max(span.range.start);
@@ -5613,7 +5613,7 @@ mod tests {
             let validated = ValidatedPlaybackProgram::new(Arc::clone(&program)).unwrap();
             let start = program.operation_range(1).unwrap().start as f64;
             let length = validated.operation_len(1).unwrap() as f64;
-            assert!(start < program.intervals()[1].range.start as f64);
+            assert_eq!(start, program.intervals()[1].range.start as f64);
             assert!(!cache.publish_completed_playback(2, [2; 32], length as usize, &local));
             for target in [0.0, 1.5, length, 0.0, length / 2.0, length] {
                 local.seek_program_operation(&validated, 1, target).unwrap();
@@ -5672,8 +5672,8 @@ mod tests {
             let validated = ValidatedPlaybackProgram::new(Arc::clone(&program)).unwrap();
             let range = program.operation_range(1).unwrap();
             assert_eq!(program.operation_range(0).unwrap().end, range.start);
-            assert!(range.start < program.intervals()[1].range.start);
-            assert_eq!(validated.cutter_at(range.start as f64), Some(cfg.cutter));
+            assert_eq!(range.start, program.intervals()[1].range.start);
+            assert_eq!(validated.cutter_at(range.start as f64), Some(ball));
             let mut cache = MaterialPrefixCache::new(cfg, context, 16, 8).unwrap();
             cache
                 .synchronize(cfg, context, &[[1; 32], [2; 32]])
@@ -5681,14 +5681,15 @@ mod tests {
             let previous = cache
                 .resolve_nc_prefix(&program, 1, &cancel, &progress)
                 .unwrap();
-            // XY=(10,8.25), 0.72 mm from the diagonal incoming link: within
-            // the flat radius 1 mm, outside the new ball radius 0.5 mm.
-            let (ix, iy) = (80, 66);
+            // XY=(10,7.5) on the diagonal incoming link: ball tip at Z=6.
+            // XY=(10,8.25) is outside the ball radius but inside the old flat.
+            let (ix, iy) = (80, 60);
             assert_eq!(previous.height_at(ix, iy), Some(8.0));
             let mut local = previous.into_playback_base(ball).unwrap();
             let length = range.len();
             local.seek_program_operation(&validated, 1, 1.0).unwrap();
-            assert_eq!(local.height_at(ix, iy), Some(6.0));
+            assert!((local.height_at(ix, iy).unwrap() - 6.0).abs() <= 1e-5);
+            assert_eq!(local.height_at(80, 66), Some(8.0));
             assert!(!cache.publish_completed_playback(2, [2; 32], length, &local));
             local
                 .seek_program_operation(&validated, 1, length as f64)
@@ -5696,7 +5697,8 @@ mod tests {
             assert!(!cache.publish_completed_playback(2, [9; 32], length, &local));
             assert!(cache.publish_completed_playback(2, [2; 32], length, &local));
             let published = cache.restore(2).unwrap().unwrap();
-            assert_eq!(published.height_at(ix, iy), Some(6.0));
+            assert!((published.height_at(ix, iy).unwrap() - 6.0).abs() <= 1e-5);
+            assert_eq!(published.height_at(80, 66), Some(8.0));
             assert_eq!(
                 cache.restore(1).unwrap().unwrap().height_at(ix, iy),
                 Some(8.0)

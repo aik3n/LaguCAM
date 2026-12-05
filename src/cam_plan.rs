@@ -30,7 +30,9 @@ pub(crate) struct PlannedOperation<'a> {
 
 pub(crate) struct PlannedBatchOperation<'a> {
     pub(crate) operation: PlannedOperation<'a>,
-    /// Se preservan las tres etapas, omitiendo exclusivamente las nulas.
+    /// Cota de la orden explicita Z previa a XY, incluso si no hay movimiento.
+    pub(crate) entry_top_z_work_mm: f64,
+    /// Tramos geometricos de entrada: subir, XY y ajustar Z. Los nulos no son movimientos.
     pub(crate) transition: [Option<CamMove>; 3],
 }
 
@@ -70,8 +72,8 @@ fn transition(
     ]
 }
 
-/// Un NC individual se planifica como una operacion sin enlaces externos.
-/// No recibe ni inventa una altura de despeje de lote.
+/// Un NC individual no tiene enlace desde una operacion previa. Su entrada
+/// explicita toma el FROM inicial de la trayectoria, sin inventar otra cota.
 pub(crate) fn plan_single<'a>(
     moves_work_mm: &'a [CamMove],
     conditions: ConfiguredCuttingConditions,
@@ -83,6 +85,10 @@ pub(crate) fn plan_single<'a>(
                 conditions,
                 tool_number: None,
             },
+            entry_top_z_work_mm: moves_work_mm
+                .first()
+                .expect("Trayectoria validada")
+                .from_work_mm[2],
             transition: [None; 3],
         }],
     }
@@ -108,12 +114,18 @@ pub(crate) fn plan_batch<'moves>(operations: &[CamBatchOperation<'moves>]) -> Ba
             ),
             None => [None; 3],
         };
+        // El enlace ya resuelto contiene la cota superior si hay desplazamiento.
+        // Si todo coincide, sigue existiendo una orden de posicionamiento Z/XY.
+        let entry_top_z_work_mm = links.iter().flatten().fold(first.from_work_mm[2], |z, m| {
+            z.max(m.from_work_mm[2]).max(m.to_work_mm[2])
+        });
         planned.push(PlannedBatchOperation {
             operation: PlannedOperation {
                 moves_work_mm: operation.moves_work_mm,
                 conditions: operation.conditions,
                 tool_number: operation.tool_number,
             },
+            entry_top_z_work_mm,
             transition: links,
         });
         previous = operation
@@ -274,5 +286,7 @@ mod tests {
         let ops = [op(&a, 10.0), op(&a, 10.0)];
         let plan = plan_batch(&ops);
         assert_eq!(plan.operations[1].transition, [None; 3]);
+        assert_eq!(plan.operations[0].entry_top_z_work_mm, 10.0);
+        assert_eq!(plan.operations[1].entry_top_z_work_mm, 10.0);
     }
 }

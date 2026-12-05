@@ -55,7 +55,7 @@ fn summarize_interpreted_nc(
     generated: &GeneratedNc,
     profile: &PostProcessorProfile,
 ) -> Result<NcSummary, String> {
-    // El origen CAM es la posicion exigida antes del primer movimiento CAM.
+    // La posicion teorica inicial CAM es el destino de la primera entrada.
     // Un bloque Start personalizado puede haber desplazado la herramienta.
     if !profile.start_commands.trim().is_empty() {
         return Err("Start personalizado: posicion inicial anterior a Start desconocida; no se calculan metricas NC automaticamente".into());
@@ -935,9 +935,8 @@ mod tests {
     }
 
     #[test]
-    fn model_to_work_happens_before_post_and_preserves_initial_precondition() {
+    fn model_to_work_happens_before_post_and_initial_position_matches_nc() {
         let frame = frame();
-        let expected = frame.model_to_work(path().moves[0].from).unwrap();
         let nc = build_nc(
             &frame,
             &path(),
@@ -945,7 +944,11 @@ mod tests {
             &PostProcessorProfile::grbl_3axis_mm(),
         )
         .unwrap();
-        assert_eq!(nc.required_first_move_position_work_mm, expected);
+        // Stock top Z=30, first model Z=25.4. The default NC has 3 decimals.
+        // The theoretical initial position must match the emitted NC, not
+        // the unrounded floating-point result of the coordinate transform.
+        assert_eq!(nc.required_first_move_position_work_mm, [0.0, 0.0, -4.6]);
+        assert!(nc.text.contains("G0 Z-4.600\nG0 X0.000 Y0.000\n"));
         assert!(nc.text.contains("G90\n"));
         assert!(nc.text.contains("G0 "));
         assert!(nc.text.contains("G1 "));
