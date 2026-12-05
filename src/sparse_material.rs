@@ -109,6 +109,49 @@ impl ValidatedPlaybackSegments {
     }
 }
 
+/// Immutable NC plus the CAM-resolved cutter intervals. Share the program
+/// with the final solver without duplicating millions of movements.
+pub struct ValidatedPlaybackProgram(Arc<MaterialProgram>);
+
+impl ValidatedPlaybackProgram {
+    pub fn new(program: Arc<MaterialProgram>) -> Result<Self, String> {
+        let segments = program.segments();
+        if segments.is_empty() || segments.len() > MAX_SIM_MOVES {
+            return Err("Programa de reproduccion NC invalido".into());
+        }
+        validate_playback_coordinates(segments)?;
+        let mut end = 0;
+        for interval in program.intervals() {
+            if interval.range.start != end || interval.range.end <= end
+                || interval.range.end > segments.len() {
+                return Err("Intervalos de herramienta NC invalidos".into());
+            }
+            interval.cutter.validate()?;
+            end = interval.range.end;
+        }
+        if end != segments.len() {
+            return Err("Intervalos de herramienta NC incompletos".into());
+        }
+        Ok(Self(program))
+    }
+
+    pub fn contains_cursor(&self, cursor: f64) -> bool {
+        cursor.is_finite() && (0.0..=self.0.segments().len() as f64).contains(&cursor)
+    }
+
+    /// At an exact boundary the next movement owns the tool. At EOF retain
+    /// the last tool. This is a geometric display convention, not CNC state.
+    pub fn interval_index_at(&self, cursor: f64) -> Option<usize> {
+        if !self.contains_cursor(cursor) { return None; }
+        let index = (cursor.floor() as usize).min(self.0.segments().len() - 1);
+        Some(self.0.intervals().partition_point(|span| span.range.end <= index))
+    }
+
+    pub fn cutter_at(&self, cursor: f64) -> Option<CutterSpec> {
+        self.interval_index_at(cursor).map(|i| self.0.intervals()[i].cutter)
+    }
+}
+
 fn validate_playback_coordinates(segments: &[CutSegment]) -> Result<(), String> {
     for segment in segments {
         if segment.from_model_mm.iter().chain(segment.to_model_mm.iter())
@@ -1968,15 +2011,32 @@ impl SparseMaterial {
     /// fraccion = parte del movimiento siguiente.
     /// El estado anterior permanece sin cambios si falla la validacion.
     pub fn seek(&mut self, segments: &[CutSegment], target: f64) -> Result<(), String> {
-        self.seek_impl(segments, target, true)
+        self.seek_impl(segments, target, true, None)
     }
 
     /// Same sweep and cursor contract, with immutable prevalidated NC.
     pub fn seek_validated(&mut self, segments: &ValidatedPlaybackSegments, target: f64) -> Result<(), String> {
-        self.seek_impl(&segments.0, target, false)
+        self.seek_impl(&segments.0, target, false, None)
     }
 
-    fn seek_impl(&mut self, segments: &[CutSegment], target: f64, validate_all: bool) -> Result<(), String> {
+    /// The caller must keep the same immutable program for the life of this
+    /// field, as with the original mono-tool seek API. Use a fresh field for
+    /// another program. Checkpoints contain only heights, not tool state.
+    pub fn seek_program(&mut self, program: &ValidatedPlaybackProgram, target: f64) -> Result<(), String> {
+        self.seek_impl(program.0.segments(), target, false, Some(program))
+    }
+
+    fn apply_playback_move(&mut self, segment: &CutSegment, start: f64, end: f64,
+        cutter: Option<CutterSpec>) -> Result<(), String> {
+        let original = self.config.cutter;
+        if let Some(cutter) = cutter { self.config.cutter = cutter; }
+        let result = self.apply(segment, start, end);
+        self.config.cutter = original;
+        result
+    }
+
+    fn seek_impl(&mut self, segments: &[CutSegment], target: f64, validate_all: bool,
+        program: Option<&ValidatedPlaybackProgram>) -> Result<(), String> {
         if self.operation_mode {
             return Err("El material de operaciones no admite reproduccion NC".into());
         }
@@ -2028,7 +2088,8 @@ impl SparseMaterial {
             } else {
                 0.0
             };
-            self.apply(&segments[index], start, 1.0)?;
+            let cutter = program.and_then(|p| p.cutter_at(index as f64));
+            self.apply_playback_move(&segments[index], start, 1.0, cutter)?;
             if (index + 1) % self.config.checkpoint_every == 0 {
                 self.remember(index + 1)?;
             }
@@ -2039,7 +2100,8 @@ impl SparseMaterial {
             } else {
                 0.0
             };
-            self.apply(&segments[completed], start, fraction)?;
+            let cutter = program.and_then(|p| p.cutter_at(completed as f64));
+            self.apply_playback_move(&segments[completed], start, fraction, cutter)?;
         }
         self.cursor = target;
         if rewinding {
@@ -3126,6 +3188,103 @@ mod tests {
         assert_eq!(field.cursor,0.0);
         assert!(!field.operation_mode);
         assert_eq!(field.height_at(1000,10),Some(8.0));
+    }
+
+    // Build the same internal CAM program with or without CNC tool requests.
+    fn playback_cam_program(with_m6: bool, cutters: &[CutterSpec]) -> Arc<MaterialProgram> {
+        use crate::cam_contract::ConfiguredCuttingConditions;
+        use crate::nc_post::{PostBatchOperation, PostMove, PostProcessorProfile,
+            PostToolChange, generate_batch_program_with_provenance};
+        use crate::toolpath_links::PlannedMoveKind;
+        let path = |y: f64, z: f64| [
+            PostMove { kind: PlannedMoveKind::Approach, from_work_mm: [2.,y,8.], to_work_mm: [2.,y,z], pass_index: 0 },
+            PostMove { kind: PlannedMoveKind::Cutting, from_work_mm: [2.,y,z], to_work_mm: [18.,y,z], pass_index: 0 },
+            PostMove { kind: PlannedMoveKind::Retract, from_work_mm: [18.,y,z], to_work_mm: [18.,y,8.], pass_index: 0 },
+        ];
+        let a = path(5.,4.);
+        let b = path(10.,2.);
+        let conditions = ConfiguredCuttingConditions { feed_mm_min: 100., spindle_rpm: 8000. };
+        let mut profile = PostProcessorProfile::grbl_3axis_mm();
+        if with_m6 { profile.tool_change = PostToolChange::M6; }
+        let batch = generate_batch_program_with_provenance(&profile, &[
+            PostBatchOperation { moves_work_mm: &a, conditions, tool_number: with_m6.then_some(1), clearance_z_work_mm: 8. },
+            PostBatchOperation { moves_work_mm: &b, conditions, tool_number: with_m6.then_some(2), clearance_z_work_mm: 8. },
+        ]).unwrap();
+        let (_, program) = crate::material_sim::material_program_from_generated_batch(&batch, cutters, Ok).unwrap();
+        Arc::new(program)
+    }
+
+    #[test]
+    fn progressive_program_resolves_exact_boundaries_without_m6() {
+        let cfg = config(CutterShape::Flat,0.125);
+        let ball = CutterSpec { shape:CutterShape::Ball, diameter_mm:1.0, ..cfg.cutter };
+        let p = playback_cam_program(false, &[cfg.cutter,ball]);
+        let boundary = p.intervals()[1].range.start as f64;
+        let end = p.segments().len() as f64;
+        let v = ValidatedPlaybackProgram::new(p).unwrap();
+        assert_eq!(v.interval_index_at(0.),Some(0));
+        assert_eq!(v.cutter_at(boundary-0.25),Some(cfg.cutter));
+        assert_eq!(v.interval_index_at(boundary),Some(1));
+        assert_eq!(v.cutter_at(boundary),Some(ball));
+        assert_eq!(v.cutter_at(end),Some(ball));
+        assert_eq!(v.cutter_at(end+1.),None);
+        assert_eq!(v.cutter_at(f64::NAN),None);
+    }
+
+    #[test]
+    fn progressive_program_rewind_matches_fresh_prefix() {
+        let cfg = config(CutterShape::Flat,0.125);
+        let ball = CutterSpec { shape:CutterShape::Ball, diameter_mm:1.0, ..cfg.cutter };
+        let p = playback_cam_program(false, &[cfg.cutter,ball]);
+        let v = ValidatedPlaybackProgram::new(Arc::clone(&p)).unwrap();
+        let boundary = p.intervals()[1].range.start as f64;
+        let end = p.segments().len() as f64;
+        let mut actual = SparseMaterial::new(cfg).unwrap();
+        for target in [1.5,boundary,boundary+1.5,end,boundary-0.5,1.5,0.,end] {
+            actual.seek_program(&v,target).unwrap();
+            let mut reference = SparseMaterial::new(cfg).unwrap();
+            // Independent chronological reference, no snapshots or seek.
+            for (index,motion) in p.segments().iter().enumerate() {
+                let fraction = (target-index as f64).clamp(0.,1.);
+                if fraction == 0. { break; }
+                reference.config.cutter = if (index as f64) < boundary {cfg.cutter} else {ball};
+                reference.apply(motion,0.,fraction).unwrap();
+            }
+            for y in 0..actual.cells[1] { for x in 0..actual.cells[0] {
+                let a = actual.height_at(x,y).unwrap();
+                let b = reference.height_at(x,y).unwrap();
+                assert!((a-b).abs() <= 1e-5, "cursor={target} sample=({x},{y}) {a} != {b}");
+            }}
+            assert_eq!(actual.stats().cursor,target);
+            assert!(actual.stats().height_bytes <= cfg.height_budget_mib*1024*1024);
+            assert_eq!(actual.config.cutter,cfg.cutter);
+        }
+        assert!(actual.seek_program(&v,end+1.).is_err());
+        assert_eq!(actual.stats().cursor,end);
+    }
+
+    #[test]
+    fn progressive_program_matches_final_with_or_without_m6() {
+        let cfg = config(CutterShape::Flat,0.125);
+        let ball = CutterSpec { shape:CutterShape::Ball, diameter_mm:1.0, ..cfg.cutter };
+        let a = playback_cam_program(false,&[cfg.cutter,ball]);
+        let b = playback_cam_program(true,&[cfg.cutter,ball]);
+        let va = ValidatedPlaybackProgram::new(Arc::clone(&a)).unwrap();
+        let vb = ValidatedPlaybackProgram::new(Arc::clone(&b)).unwrap();
+        let mut x = SparseMaterial::new(cfg).unwrap();
+        let mut y = SparseMaterial::new(cfg).unwrap();
+        let mut final_field = SparseMaterial::new(cfg).unwrap();
+        let end = a.segments().len() as f64;
+        assert_eq!(a.intervals(),b.intervals());
+        x.seek_program(&va,end).unwrap();
+        y.seek_program(&vb,end).unwrap();
+        final_field.calculate_final_program(&a,&AtomicBool::new(false),&AtomicUsize::new(0)).unwrap();
+        for iy in 0..x.cells[1] { for ix in 0..x.cells[0] {
+            let hx = x.height_at(ix,iy).unwrap();
+            assert_eq!(Some(hx),y.height_at(ix,iy));
+            assert!((hx-final_field.height_at(ix,iy).unwrap()).abs() <= 1e-5);
+        }}
+        assert!(final_field.seek_program(&va,0.).is_err());
     }
 
     #[test]
