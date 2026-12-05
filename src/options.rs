@@ -178,6 +178,7 @@ struct Settings {
     memory: MemorySettings,
     dynamic_lod: bool,
     show_planner_links: bool,
+    show_cam_report: bool,
 }
 
 impl Default for Settings {
@@ -190,6 +191,7 @@ impl Default for Settings {
             memory: MemorySettings::default(),
             dynamic_lod: true,
             show_planner_links: true,
+            show_cam_report: false,
         }
     }
 }
@@ -260,6 +262,10 @@ impl Options {
         }
     }
 
+    pub fn show_cam_report(&self) -> bool {
+        self.settings.show_cam_report
+    }
+
     pub fn geometry_step_mm(&self) -> Option<f64> {
         self.settings.geometry.effective_step()
     }
@@ -309,6 +315,11 @@ impl Options {
                     self.save();
                 }
                 ui.small("El visor 3D conserva su fondo azul.");
+                ui.separator();
+                ui.heading("Calculo CAM");
+                if ui.checkbox(&mut self.settings.show_cam_report, "Mostrar resumen al finalizar el calculo CAM").changed() {
+                    self.save();
+                }
                 ui.separator();
                 ui.heading("Visor 3D");
                 if ui.checkbox(&mut self.settings.dynamic_lod, "Nivel de detalle dinámico (LOD)")
@@ -507,6 +518,18 @@ mod tests {
     }
 
     #[test]
+    fn cam_report_defaults_off_and_persists_on() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(!settings.show_cam_report);
+        assert!(!Settings::default().show_cam_report);
+        settings.show_cam_report = true;
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(restored.show_cam_report);
+    }
+
+    #[test]
     fn default_theme_is_dark() {
         assert_eq!(Settings::default().theme, Theme::Dark);
     }
@@ -522,6 +545,7 @@ mod tests {
                 memory: MemorySettings::default(),
                 dynamic_lod: true,
                 show_planner_links: true,
+                show_cam_report: false,
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();
@@ -574,6 +598,7 @@ mod tests {
                 memory: MemorySettings::default(),
                 dynamic_lod: true,
                 show_planner_links: true,
+                show_cam_report: false,
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();

@@ -188,6 +188,7 @@ pub struct PanelLayout {
     window_generation: u32,
     dragging: Option<DockDrag>,
     edit_operation: Option<usize>,
+    report_operation: Option<usize>,
     move_operation: Option<(usize, usize)>,
     operation_command: Option<project_ui::OperationCommand>,
 }
@@ -208,6 +209,7 @@ impl PanelLayout {
             window_generation: 0,
             dragging: None,
             edit_operation: None,
+            report_operation: None,
             move_operation: None,
             operation_command: None,
         }
@@ -215,6 +217,10 @@ impl PanelLayout {
 
     pub fn take_edit_operation(&mut self) -> Option<usize> {
         self.edit_operation.take()
+    }
+
+    pub fn take_report_operation(&mut self) -> Option<usize> {
+        self.report_operation.take()
     }
 
     pub fn take_move_operation(&mut self) -> Option<(usize, usize)> {
@@ -231,6 +237,7 @@ impl PanelLayout {
         self.window_generation = self.window_generation.wrapping_add(1);
         self.dragging = None;
         self.edit_operation = None;
+        self.report_operation = None;
         self.move_operation = None;
         self.operation_command = None;
     }
@@ -314,6 +321,9 @@ impl PanelLayout {
                         let actions = project_ui::tree(ui, project);
                         if let Some(index) = actions.edit {
                             self.edit_operation = Some(index);
+                        }
+                        if let Some(index) = actions.report {
+                            self.report_operation = Some(index);
                         }
                         if let Some(moved) = actions.move_operation {
                             self.move_operation = Some(moved);
@@ -816,6 +826,7 @@ mod tests {
             window_generation: 0,
             dragging: None,
             edit_operation: None,
+            report_operation: None,
             move_operation: None,
             operation_command: None,
         };
@@ -872,6 +883,7 @@ mod tests {
             window_generation: 0,
             dragging: None,
             edit_operation: None,
+            report_operation: None,
             move_operation: None,
             operation_command: None,
         };
@@ -911,6 +923,7 @@ mod tests {
             window_generation: 0,
             dragging: None,
             edit_operation: None,
+            report_operation: None,
             move_operation: None,
             operation_command: None,
         };
@@ -932,6 +945,7 @@ mod tests {
             window_generation: 0,
             dragging: None,
             edit_operation: None,
+            report_operation: None,
             move_operation: None,
             operation_command: None,
         };

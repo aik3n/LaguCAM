@@ -1172,6 +1172,7 @@ impl App {
             self.message = "ERROR: Ya se esta calculando otra operacion".into();
             return;
         }
+        self.test_parallel.begin_report_group();
         match self.test_parallel.calculate_operation(
             index,
             &mut self.project,
@@ -1243,6 +1244,7 @@ impl App {
             return;
         };
         batch.simulate_after = simulate_after;
+        self.test_parallel.begin_report_group();
         self.batch_calculation = Some(batch);
         self.continue_batch_calculation(ctx);
     }
@@ -1262,6 +1264,7 @@ impl App {
         batch.queued.retain(|&i| i <= index);
         batch.total = batch.queued.len();
         batch.simulate_operation = Some(index);
+        self.test_parallel.begin_report_group();
         self.batch_calculation = Some(batch);
         self.continue_batch_calculation(ctx);
     }
@@ -2002,7 +2005,8 @@ impl eframe::App for App {
         self.poll(ui.ctx());
         self.test_parallel
             .sync_tools(&mut self.project, &self.tool_library);
-        self.test_parallel.poll(ui.ctx(), &mut self.project);
+        self.test_parallel
+            .poll(ui.ctx(), &mut self.project, self.options.show_cam_report());
         self.resume_pending_cam_command();
         self.continue_batch_calculation(ui.ctx());
         if self.nc_playback_ui.sync_batch_session(
@@ -2082,6 +2086,14 @@ impl eframe::App for App {
         }
         if let Some(command) = self.panels.take_operation_command() {
             self.request_cam_command(command, ui.ctx());
+        }
+        if let Some(index) = self.panels.take_report_operation() {
+            if let Err(error) = self
+                .test_parallel
+                .open_operation_report(index, &self.project)
+            {
+                self.message = format!("ERROR: {error}");
+            }
         }
         if let Some(index) = self.panels.take_edit_operation() {
             self.test_parallel.open_editor(index, &self.project);

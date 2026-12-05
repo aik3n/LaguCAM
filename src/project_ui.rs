@@ -184,6 +184,7 @@ pub fn operation_commands(
 #[derive(Default)]
 pub struct OperationTreeActions {
     pub edit: Option<usize>,
+    pub report: Option<usize>,
     pub move_operation: Option<(usize, usize)>,
 }
 
@@ -310,6 +311,15 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                 if response.double_clicked() {
                                     actions.edit = Some(i);
                                 }
+                                response.context_menu(|ui| {
+                                    if ui.add_enabled(
+                                        matches!(op.status, crate::project::operations::OperationStatus::Ready | crate::project::operations::OperationStatus::Error),
+                                        egui::Button::new("Ver resumen de calculo"),
+                                    ).clicked() {
+                                        actions.report = Some(i);
+                                        ui.close();
+                                    }
+                                });
                             });
                         });
                         if let Some(source) = row.response.dnd_hover_payload::<OperationDrag>()

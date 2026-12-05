@@ -281,7 +281,7 @@ impl SamplingPlan {
 }
 
 // Diagnostico transitorio: se construye con los datos del calculo, no leyendo la consola.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct CamTimings {
     prepare: f64,
     contacts: f64,
@@ -291,7 +291,7 @@ struct CamTimings {
     total: f64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct CamCalculationReport {
     geometry_step_mm: Option<f64>,
     cutter: CutterGeometry,
@@ -1400,6 +1400,8 @@ pub struct TestParallelPanel {
     result_provenances: HashMap<usize, CamProvenance>,
     message: String,
     last_reports: Vec<NamedCamReport>,
+    report_group_pending: bool,
+    operation_report: Option<NamedCamReport>,
     report_open: bool,
     report_copied: bool,
 }
@@ -1665,6 +1667,8 @@ impl TestParallelPanel {
         self.results.clear();
         self.result_provenances.clear();
         self.last_reports.clear();
+        self.report_group_pending = false;
+        self.operation_report = None;
         self.report_open = false;
         self.report_copied = false;
         self.editing = None;
@@ -1722,7 +1726,15 @@ impl TestParallelPanel {
         }
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context, project: &mut Project) {
+    /// Una nueva peticion CAM inicia un grupo, pero conserva el ultimo informe
+    /// hasta que haya un resultado nuevo. No depende de la ventana modal.
+    pub fn begin_report_group(&mut self) {
+        self.report_group_pending = true;
+        self.operation_report = None;
+        self.report_open = false;
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context, project: &mut Project, show_report: bool) {
         let completed = self.active_job.as_ref().and_then(|(_, job)| job.poll());
         if let Some(result) = completed {
             let (index, job) = self.active_job.take().expect("Existe trabajo terminado");
@@ -1771,9 +1783,10 @@ impl TestParallelPanel {
                         validation_label(&outcome.validation),
                         first_issue,
                     );
-                    if let Some(report) = outcome.calculation_report.take() {
-                        if !self.report_open {
+                    if let Some(report) = outcome.calculation_report.as_ref().cloned() {
+                        if self.report_group_pending {
                             self.last_reports.clear();
+                            self.report_group_pending = false;
                         }
                         let operation = project.operations.items.get(index).map_or_else(
                             || format!("Operación {}", index + 1),
@@ -1788,7 +1801,8 @@ impl TestParallelPanel {
                             ),
                             report,
                         });
-                        self.report_open = true;
+                        self.operation_report = None;
+                        self.report_open = show_report;
                         self.report_copied = false;
                     }
                     static NEXT_PATH_ID: std::sync::atomic::AtomicU64 =
@@ -1821,13 +1835,56 @@ impl TestParallelPanel {
 
     pub fn open_calculation_report(&mut self) {
         if self.has_calculation_report() {
+            self.operation_report = None;
             self.report_open = true;
             self.report_copied = false;
         }
     }
 
+    pub fn open_operation_report(&mut self, index: usize, project: &Project) -> Result<(), String> {
+        if self.active_job.is_some() {
+            return Err("Espera a que termine el calculo CAM".into());
+        }
+        let operation = project
+            .operations
+            .items
+            .get(index)
+            .ok_or("Operacion inexistente")?;
+        let outcome = self
+            .results
+            .get(&index)
+            .ok_or("No hay resumen vigente para esta operacion")?;
+        let report = outcome
+            .calculation_report
+            .as_ref()
+            .cloned()
+            .ok_or("No hay resumen para esta operacion")?;
+        let first_issue = outcome
+            .validation
+            .issues
+            .first()
+            .map(|issue| format!(" Detalle: {}", issue.detail))
+            .unwrap_or_default();
+        self.operation_report = Some(NamedCamReport {
+            operation: operation.name.clone(),
+            validation: format!("{}{}", validation_label(&outcome.validation), first_issue),
+            report,
+        });
+        self.report_open = true;
+        self.report_copied = false;
+        Ok(())
+    }
+
     pub fn show_calculation_report(&mut self, ctx: &egui::Context) {
-        if !self.report_open || !self.has_calculation_report() {
+        if !self.report_open || self.active_job.is_some() {
+            return;
+        }
+        let entries = self
+            .operation_report
+            .as_ref()
+            .map(std::slice::from_ref)
+            .unwrap_or(self.last_reports.as_slice());
+        if entries.is_empty() {
             return;
         }
         let mut copied = self.report_copied;
@@ -1846,7 +1903,7 @@ impl TestParallelPanel {
                 egui::ScrollArea::vertical()
                     .max_height(420.0)
                     .show(ui, |ui| {
-                        for (i, entry) in self.last_reports.iter().enumerate() {
+                        for (i, entry) in entries.iter().enumerate() {
                             ui.push_id(i, |ui| {
                                 let r = &entry.report;
                                 let t = &r.timings;
@@ -1898,7 +1955,7 @@ impl TestParallelPanel {
                                     ui.monospace(entry.full_text());
                                 });
                             });
-                            if i + 1 < self.last_reports.len() {
+                            if i + 1 < entries.len() {
                                 ui.separator();
                             }
                         }
@@ -1907,7 +1964,7 @@ impl TestParallelPanel {
                 ui.horizontal(|ui| {
                     if ui.button("Copiar al portapapeles").clicked() {
                         ctx.copy_text(
-                            self.last_reports
+                            entries
                                 .iter()
                                 .map(NamedCamReport::full_text)
                                 .collect::<Vec<_>>()
@@ -1927,6 +1984,7 @@ impl TestParallelPanel {
         self.report_copied = copied;
         if modal.inner || modal.should_close() {
             self.report_open = false;
+            self.operation_report = None;
         }
     }
 
