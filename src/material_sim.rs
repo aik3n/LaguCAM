@@ -230,6 +230,25 @@ pub fn material_program_from_generated_batch(
         },
     )
     .map_err(|error| error.to_string())?;
+    // Las solicitudes T/M6 generadas por el post quedan fuera de los intervalos.
+    // Un cambio de herramienta escrito por el usuario dentro de una operacion
+    // no tiene procedencia geometrica CAM: no publicar material con una fresa inventada.
+    if nc.has_custom_blocks {
+        for event in &trace.events {
+            if matches!(
+                event.kind,
+                NcEventKind::SelectTool(_) | NcEventKind::ToolChange(_) | NcEventKind::ProgramEnd
+            ) && spans
+                .iter()
+                .any(|span| span.lines.contains(&event.source_line))
+            {
+                return Err(format!(
+                    "Linea {}: cambio de herramienta o fin de programa dentro del NC libre sin procedencia CAM",
+                    event.source_line
+                ));
+            }
+        }
+    }
     let mut program = convert_material_trace(&trace, to_model, None, true)?;
     let mut cursor = 0usize;
     let mut previous_end = 0usize;
@@ -247,12 +266,30 @@ pub fn material_program_from_generated_batch(
             || span.lines.start == 0
             || span.lines.is_empty()
             || span.motion_count == 0
+            || span.own_lines.is_empty()
+            || span.own_lines.start < span.lines.start
+            || span.own_lines.end > span.lines.end
         {
             return Err("Procedencia NC de operaciones invalida".into());
         }
-        let end = cursor
-            .checked_add(span.motion_count)
-            .ok_or("Intervalo NC fuera de rango")?;
+        // El numero de movimientos del enlace puede cambiar por el NC libre.
+        // Usar las lineas fisicas del texto definitivo, nunca los contadores del plan
+        // para asignar movimientos personalizados ni la entrada posterior a ellos.
+        let end = if nc.has_custom_blocks {
+            let mut end = cursor;
+            while program
+                .segments
+                .get(end)
+                .is_some_and(|m| span.lines.contains(&m.nc_line))
+            {
+                end += 1;
+            }
+            end
+        } else {
+            cursor
+                .checked_add(span.motion_count)
+                .ok_or("Intervalo NC fuera de rango")?
+        };
         let movements = program
             .segments
             .get(cursor..end)
@@ -260,7 +297,13 @@ pub fn material_program_from_generated_batch(
         if movements.iter().any(|m| !span.lines.contains(&m.nc_line)) {
             return Err("Movimientos NC fuera de su operacion de origen".into());
         }
-        if span.own_motion_count == 0 || span.own_motion_count > span.motion_count {
+        if span.own_motion_count == 0
+            || movements
+                .iter()
+                .filter(|m| span.own_lines.contains(&m.nc_line))
+                .count()
+                != span.own_motion_count
+        {
             return Err("Limite de mecanizado NC invalido".into());
         }
         // La entrada se ejecuta tras preparar la herramienta de destino.
@@ -274,7 +317,7 @@ pub fn material_program_from_generated_batch(
         cursor = end;
         previous_end = span.lines.end;
     }
-    if cursor != program.segments.len() || cursor != nc.cam_move_count {
+    if cursor != program.segments.len() || (!nc.has_custom_blocks && cursor != nc.cam_move_count) {
         return Err("Hay movimientos NC sin procedencia CAM".into());
     }
     Ok((trace, program))
@@ -1087,10 +1130,17 @@ mod tests {
         assert_eq!(segs[0].nc_line, 5);
     }
     fn provenance_batch(with_m6: bool) -> crate::nc_post::GeneratedBatchNc {
+        provenance_batch_custom(with_m6, &[])
+    }
+
+    fn provenance_batch_custom(
+        with_m6: bool,
+        blocks: &[crate::nc_post::OperationNcBlocks<'_>],
+    ) -> crate::nc_post::GeneratedBatchNc {
         use crate::cam_contract::ConfiguredCuttingConditions;
         use crate::nc_post::{
             PostBatchOperation, PostMove, PostProcessorProfile, PostToolChange,
-            generate_batch_program_with_provenance,
+            generate_batch_program_with_operation_nc,
         };
         use crate::toolpath_links::PlannedMoveKind;
         let make = |x: f64, z: f64| {
@@ -1119,7 +1169,7 @@ mod tests {
         if with_m6 {
             profile.tool_change = PostToolChange::M6;
         }
-        generate_batch_program_with_provenance(
+        generate_batch_program_with_operation_nc(
             &profile,
             &[
                 PostBatchOperation {
@@ -1135,6 +1185,7 @@ mod tests {
                     clearance_z_work_mm: 8.0,
                 },
             ],
+            blocks,
         )
         .unwrap()
     }
@@ -1182,6 +1233,57 @@ mod tests {
         }
         assert_eq!(x.height_at(20, 50), Some(3.0));
         assert_eq!(x.height_at(80, 50), Some(2.0));
+    }
+
+    #[test]
+    fn custom_nc_motion_is_assigned_by_real_lines_and_destination_tool() {
+        use crate::nc_post::OperationNcBlocks;
+        let cutters = [tool(CutterShape::Flat), tool(CutterShape::Ball)];
+        let blocks = [
+            OperationNcBlocks {
+                before: "(PRE A)",
+                after: "G91\nG0 X1\nG0 Z-1",
+            },
+            OperationNcBlocks {
+                before: "G91\nG0 Y1\nG0 Z-1",
+                after: "(POST B)",
+            },
+        ];
+        for with_m6 in [false, true] {
+            let batch = provenance_batch_custom(with_m6, &blocks);
+            let (_, program) = material_program_from_generated_batch(&batch, &cutters, Ok).unwrap();
+            assert_eq!(program.operation_range(0), Some(0..4));
+            assert_eq!(program.operation_range(1), Some(4..10));
+            assert_eq!(program.intervals()[0].range, 0..4);
+            assert_eq!(program.intervals()[1].range, 4..10);
+            assert_eq!(program.intervals()[0].cutter, cutters[0]);
+            assert_eq!(program.intervals()[1].cutter, cutters[1]);
+            assert_eq!(program.segments()[3].to_model_mm, [3.0, 5.0, 7.0]);
+            assert_eq!(program.segments()[5].to_model_mm, [3.0, 6.0, 6.0]);
+            assert_eq!(program.segments()[6].to_model_mm, [3.0, 6.0, 8.0]);
+            assert_eq!(program.segments()[7].to_model_mm, [8.0, 5.0, 8.0]);
+            assert_eq!(program.segments()[9].to_model_mm, [8.0, 5.0, 8.0]);
+        }
+    }
+
+    #[test]
+    fn custom_nc_cannot_silently_change_cutter_or_ignore_unknown_commands() {
+        use crate::nc_post::OperationNcBlocks;
+        let cutters = [tool(CutterShape::Flat), tool(CutterShape::Ball)];
+        for code in ["T9 M6", "T9", "M8", "G53 G0 Z0", "M30"] {
+            let blocks = [
+                OperationNcBlocks {
+                    before: code,
+                    after: "",
+                },
+                OperationNcBlocks::default(),
+            ];
+            let batch = provenance_batch_custom(false, &blocks);
+            assert!(
+                material_program_from_generated_batch(&batch, &cutters, Ok).is_err(),
+                "{code}"
+            );
+        }
     }
 
     #[test]
