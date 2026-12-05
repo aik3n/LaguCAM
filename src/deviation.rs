@@ -68,6 +68,26 @@ impl DeviationStats {
     }
 }
 
+/// Clasificacion visual de un byte por muestra, sin duplicar alturas.
+/// Codigos estables para la textura R8: 0 sin objetivo, 1 negativo,
+/// 2 tolerancia inclusiva, 3 positivo. Estadisticas de la misma lectura.
+pub struct DeviationRaster {
+    cells: [usize; 2],
+    codes: Vec<u8>,
+    stats: DeviationStats,
+}
+impl DeviationRaster {
+    pub fn cells(&self) -> [usize; 2] {
+        self.cells
+    }
+    pub fn codes(&self) -> &[u8] {
+        &self.codes
+    }
+    pub fn stats(&self) -> DeviationStats {
+        self.stats
+    }
+}
+
 /// Referencias prestadas al estado de material elegido por el llamante y al
 /// objetivo correspondiente. La UI debe verificar procedencia STL y estado
 /// final de simulacion antes de construir el analisis. La rejilla no acredita
@@ -138,6 +158,59 @@ impl<'a> DeviationAnalysis<'a> {
     /// proporcionales al numero de nodos. Error/cancelacion no devuelve
     /// estadisticas parciales. No consume regiones sucias del renderizador.
     pub fn summarize(&self, cancel: &AtomicBool) -> Result<DeviationStats, String> {
+        self.scan(cancel, |_| {})
+    }
+
+    /// Clasifica y resume en una sola lectura. El presupuesto cubre los bytes
+    /// de la textura CPU; ninguna rejilla adicional de alturas.
+    pub fn classify(
+        &self,
+        budget_bytes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<DeviationRaster, String> {
+        let cells = self.material.cells();
+        let count = cells[0]
+            .checked_mul(cells[1])
+            .ok_or("Rejilla fuera de rango")?;
+        if count > budget_bytes || cancel.load(Ordering::Relaxed) {
+            return Err("Presupuesto de clasificacion excedido o calculo cancelado".into());
+        }
+        let mut codes = Vec::new();
+        codes
+            .try_reserve_exact(count)
+            .map_err(|_| "Memoria insuficiente para mapa de desviaciones")?;
+        if codes.capacity() > budget_bytes {
+            return Err("Presupuesto de clasificacion excedido".into());
+        }
+        let stats = self.scan(cancel, |sample| {
+            codes.push(match sample {
+                DeviationSample::NoTarget => 0,
+                DeviationSample::Covered {
+                    class: DeviationClass::Undercut,
+                    ..
+                } => 1,
+                DeviationSample::Covered {
+                    class: DeviationClass::WithinTolerance,
+                    ..
+                } => 2,
+                DeviationSample::Covered {
+                    class: DeviationClass::Excess,
+                    ..
+                } => 3,
+            })
+        })?;
+        Ok(DeviationRaster {
+            cells,
+            codes,
+            stats,
+        })
+    }
+
+    fn scan(
+        &self,
+        cancel: &AtomicBool,
+        mut visit: impl FnMut(DeviationSample),
+    ) -> Result<DeviationStats, String> {
         let [nx, ny] = self.material.cells();
         let check = || {
             if cancel.load(Ordering::Relaxed) {
@@ -153,7 +226,9 @@ impl<'a> DeviationAnalysis<'a> {
                 if ix % 4096 == 0 {
                     check()?;
                 }
-                stats.include(self.sample_in_grid(ix, iy));
+                let sample = self.sample_in_grid(ix, iy);
+                stats.include(sample);
+                visit(sample);
             }
         }
         check()?;
@@ -357,6 +432,35 @@ mod tests {
         ] {
             assert!(DeviationAnalysis::new(&other, &t, 0.05).is_err());
         }
+    }
+
+    #[test]
+    fn visual_codes_match_stats_and_preserve_signed_classes() {
+        let m = stock();
+        let t = target(&m, &plane(9., 11.), None);
+        let a = DeviationAnalysis::new(&m, &t, 0.5).unwrap();
+        let cancel = AtomicBool::new(false);
+        let raster = a.classify(25, &cancel).unwrap();
+        assert_eq!(raster.cells(), [5, 5]);
+        for row in raster.codes().chunks_exact(5) {
+            assert_eq!(row, &[3, 2, 2, 2, 1]);
+        }
+        assert_eq!(raster.stats(), a.summarize(&cancel).unwrap());
+        assert!(a.classify(24, &cancel).is_err());
+        assert!(a.classify(25, &AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn uncovered_visual_codes_are_not_within_tolerance() {
+        let m = stock();
+        let t = target(&m, &[[[0., 0., 10.], [2., 0., 10.], [0., 2., 10.]]], None);
+        let raster = DeviationAnalysis::new(&m, &t, 0.)
+            .unwrap()
+            .classify(25, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(raster.codes().iter().filter(|&&c| c == 0).count(), 19);
+        assert_eq!(raster.codes().iter().filter(|&&c| c == 2).count(), 6);
+        assert_eq!(raster.stats().covered(), 6);
     }
 
     #[test]

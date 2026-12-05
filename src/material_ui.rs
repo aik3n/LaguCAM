@@ -75,7 +75,7 @@ pub struct MaterialUi {
     isolated_view: bool,
     history_budget_mib: usize,
     field: Option<MaterialHeightfield>,
-    sparse_field: Option<SparseMaterial>,
+    sparse_field: Option<Arc<SparseMaterial>>,
     sparse_segments: Vec<CutSegment>,
     sparse_cache: RefCell<Option<(f64, Arc<Surface>)>>,
     sparse_runtime: Option<SparseRuntime>,
@@ -546,6 +546,15 @@ impl MaterialUi {
         Ok(Some(built))
     }
 
+    /// Solo estado final publicado, no la base provisional de reproduccion.
+    /// Arc evita duplicar tiles al analizar en otro hilo.
+    pub(crate) fn final_sparse_field(&self) -> Option<Arc<SparseMaterial>> {
+        if !self.final_only || self.job.is_some() || self.sparse_runtime.is_some() {
+            return None;
+        }
+        self.sparse_field.clone()
+    }
+
     pub(crate) fn spacing_mm(&self) -> f64 {
         self.spacing_mm
     }
@@ -729,7 +738,7 @@ impl MaterialUi {
                         // entrada antes del primer movimiento, incluso en pausa.
                         *self.sparse_pending.borrow_mut() = initial.take_dirty_regions();
                         *self.sparse_cache.borrow_mut() = None;
-                        self.sparse_field = Some(initial);
+                        self.sparse_field = Some(Arc::new(initial));
                         self.sparse_runtime = Some(runtime);
                         self.message = "Reproduccion desde material acumulado preparada".into();
                     }
@@ -743,7 +752,7 @@ impl MaterialUi {
                     SparseRuntime::new_batch(field, program).map(|runtime| (initial, runtime))
                 }) {
                     Ok((initial, runtime)) => {
-                        self.sparse_field = Some(initial);
+                        self.sparse_field = Some(Arc::new(initial));
                         self.sparse_runtime = Some(runtime);
                         self.message = "Reproduccion multiherramienta preparada".into();
                     }
@@ -769,7 +778,7 @@ impl MaterialUi {
                     self.sparse_pending.borrow_mut().extend(regions);
                     *self.sparse_cache.borrow_mut() = None;
                     self.sparse_runtime = None;
-                    self.sparse_field = Some(field);
+                    self.sparse_field = Some(Arc::new(field));
                     self.sparse_segments.clear();
                     self.message =
                         format!("Resultado final calculado. {} bloques modificados", changed);
@@ -778,7 +787,7 @@ impl MaterialUi {
                     match fresh {
                         Ok(initial) => match SparseRuntime::new(field, segments) {
                             Ok(runtime) => {
-                                self.sparse_field = Some(initial);
+                                self.sparse_field = Some(Arc::new(initial));
                                 self.sparse_runtime = Some(runtime);
                                 self.sparse_segments.clear();
                                 self.sparse_pending.borrow_mut().clear();

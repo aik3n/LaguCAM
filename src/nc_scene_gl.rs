@@ -2,7 +2,7 @@
 //! La geometria y el render son transitorios: no alteran CAM, NC ni heightfield.
 //! Las superficies comparten el mismo depth buffer; sin ordenacion de triangulos 2D.
 
-use crate::sparse_scene_gpu::{GpuSurface, Surface};
+use crate::sparse_scene_gpu::{DeviationOverlay, GpuSurface, Surface};
 use crate::{project::Project, tools::model::Tool};
 use cam_libre_visor::material_sim::MaterialHeightfield;
 use eframe::glow;
@@ -22,6 +22,7 @@ pub struct Scene {
     tool: Vec<f32>,
     lines: Vec<f32>,
     sparse_surface: Option<Arc<Surface>>,
+    deviation: Option<Arc<DeviationOverlay>>,
 }
 
 fn shade(a: [f64; 3], b: [f64; 3], c: [f64; 3], base: [f32; 3]) -> [f32; 3] {
@@ -100,6 +101,11 @@ impl Scene {
             sparse_surface: Some(surface),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn with_deviation(mut self, overlay: Option<Arc<DeviationOverlay>>) -> Self {
+        self.deviation = overlay;
+        self
     }
 
     fn triangle(&mut self, project: &Project, xyz: [[f64; 3]; 3], color: [f32; 3], tool: bool) {
@@ -509,7 +515,13 @@ void main(){ fragColor=vec4(v_color,1.0); }
                     self.sparse_gpu = Some(created);
                 }
                 if let Some(Ok(gpu)) = self.sparse_gpu.as_mut() {
-                    gpu.paint(gl, surface, &mvp);
+                    if !gpu.paint(gl, surface, &mvp, scene.deviation.as_deref()) {
+                        if let Some(overlay) = &scene.deviation {
+                            overlay.mark_failed();
+                        }
+                    }
+                } else if let Some(overlay) = &scene.deviation {
+                    overlay.mark_failed();
                 }
                 gl.use_program(Some(self.program));
                 gl.uniform_matrix_4_f32_slice(Some(&self.u_mvp), false, &mvp.to_cols_array());

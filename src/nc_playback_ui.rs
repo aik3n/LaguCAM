@@ -3,6 +3,10 @@
 //! La velocidad es movimientos/segundo, NO tiempo real de la maquina.
 //! El cursor se interpola entre endpoints del NC interpretado; no cambia el STL.
 
+#[path = "deviation_view.rs"]
+mod deviation_view;
+use deviation_view::DeviationView;
+
 use crate::{
     cam_combined_nc::{BatchSimulationInput, BatchSimulationStamp},
     material_ui::MaterialUi,
@@ -547,6 +551,7 @@ pub struct NcPlaybackUi {
     scene_renderer:
         std::sync::Arc<egui::mutex::Mutex<Option<Result<crate::nc_scene_gl::Renderer, String>>>>,
     material: MaterialUi,
+    deviation: DeviationView,
     source_tool: Option<ToolSignature>,
     verify_tool_id: Option<String>,
     verification: Option<VerificationSnapshot>,
@@ -585,6 +590,7 @@ impl Default for NcPlaybackUi {
             show_cutter: true,
             scene_renderer: std::sync::Arc::new(egui::mutex::Mutex::new(None)),
             material: MaterialUi::default(),
+            deviation: DeviationView::default(),
             source_tool: None,
             verify_tool_id: None,
             verification: None,
@@ -691,6 +697,7 @@ impl NcPlaybackUi {
     }
 
     pub fn clear(&mut self) {
+        self.deviation.clear();
         self.material_pending_since = None;
         self.compact_generated = false;
         self.compact_progressive = false;
@@ -786,6 +793,7 @@ impl NcPlaybackUi {
     }
 
     fn invalidate_derived(&mut self, message: &str) {
+        self.deviation.clear();
         if self.batch_stamp.is_some() {
             self.close_compact();
             self.message = message.into();
@@ -1011,15 +1019,22 @@ impl NcPlaybackUi {
         if !self.compact_active() {
             return None;
         }
-        self.material.processing_progress().or_else(|| {
-            (self.compact_progressive
-                && !self.playing
-                && self.material.cursor_update_pending(self.playhead)
-                && self
-                    .material_pending_since
-                    .is_some_and(|since| since.elapsed() >= Duration::from_millis(150)))
-            .then_some(("Actualizando simulacion", None))
-        })
+        self.material
+            .processing_progress()
+            .or_else(|| {
+                self.deviation
+                    .processing()
+                    .then_some(("Calculando desviaciones", None))
+            })
+            .or_else(|| {
+                (self.compact_progressive
+                    && !self.playing
+                    && self.material.cursor_update_pending(self.playhead)
+                    && self
+                        .material_pending_since
+                        .is_some_and(|since| since.elapsed() >= Duration::from_millis(150)))
+                .then_some(("Actualizando simulacion", None))
+            })
     }
 
     pub fn close_compact(&mut self) {
@@ -1209,6 +1224,14 @@ impl NcPlaybackUi {
                                 ui.small(format!("Pausa programada (M0) · linea {line}"));
                             }
                         }
+                        if !self.compact_progressive {
+                            self.deviation.show(
+                                ui,
+                                self.material.final_sparse_field(),
+                                project,
+                                self.playback.as_ref().map(|pb| &pb.identity.source),
+                            );
+                        }
                         let status = self.material.compact_status();
                         if status.contains("ERROR") || status.contains("Fresa o bruto modificado") {
                             ui.colored_label(egui::Color32::RED, status);
@@ -1244,6 +1267,7 @@ impl NcPlaybackUi {
             self.playing = false;
             self.last_update = None;
             self.show_cutter = selected_progressive;
+            self.deviation.clear();
             let result = if let (Some(program), Some(operation)) =
                 (&self.batch_program, self.batch_operation)
             {
@@ -1886,7 +1910,14 @@ impl NcPlaybackUi {
             .render_sparse_surface(project)
             .ok()
             .flatten()
-            .map(crate::nc_scene_gl::Scene::from_sparse_surface);
+            .map(|surface| {
+                let overlay = if self.compact_active() && !self.compact_progressive {
+                    self.deviation.overlay(self.material.final_sparse_field())
+                } else {
+                    None
+                };
+                crate::nc_scene_gl::Scene::from_sparse_surface(surface).with_deviation(overlay)
+            });
         let dense_scene = self
             .material
             .render_field()

@@ -2,14 +2,17 @@
 //! La resolucion de las alturas y de los tiles mecanizados NO se reduce.
 //! Un solo EBO indexado para todos los tiles; no se reconstruye por fotograma.
 use crate::project::Project;
-use cam_libre_visor::sparse_material::{MaterialRegion, SparseMaterial};
+use cam_libre_visor::{
+    deviation::DeviationRaster,
+    sparse_material::{MaterialRegion, SparseMaterial},
+};
 use eframe::glow;
 use glow::HasContext as _;
 use std::{
     collections::BTreeMap,
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -95,6 +98,31 @@ impl Surface {
     }
 }
 
+static NEXT_DEVIATION_ID: AtomicU64 = AtomicU64::new(1);
+pub(crate) struct DeviationOverlay {
+    id: u64,
+    raster: DeviationRaster,
+    failed: AtomicBool,
+}
+impl DeviationOverlay {
+    pub(crate) fn new(raster: DeviationRaster) -> Self {
+        Self {
+            id: NEXT_DEVIATION_ID.fetch_add(1, Ordering::Relaxed),
+            raster,
+            failed: AtomicBool::new(false),
+        }
+    }
+    pub(crate) fn raster(&self) -> &DeviationRaster {
+        &self.raster
+    }
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+    pub(crate) fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+    }
+}
+
 pub struct GpuSurface {
     program: glow::Program,
     vao: glow::VertexArray,
@@ -114,6 +142,10 @@ pub struct GpuSurface {
     u_top_rel: glow::UniformLocation,
     u_mode: glow::UniformLocation,
     u_input_color: glow::UniformLocation,
+    u_deviation: glow::UniformLocation,
+    u_show_deviation: glow::UniformLocation,
+    deviation_texture: Option<glow::Texture>,
+    uploaded_deviation_id: u64,
     uploaded_id: u64,
     tile_grid: [usize; 2],
     detail_tiles: Vec<u8>,
@@ -143,6 +175,7 @@ uniform int u_mode;
 out vec3 v_pos;
 out float v_cut;
 out float v_wall;
+out vec2 v_sample;
 
 void main(){
     int vid = gl_VertexID % 6;
@@ -155,7 +188,7 @@ void main(){
         int tx = gl_InstanceID % u_tile_grid.x;
         int ty = gl_InstanceID / u_tile_grid.x;
         if (texelFetch(u_mask, ivec2(tx,ty), 0).r > 0.5) {
-            v_pos = vec3(0.0); v_cut = 0.0; v_wall = 0.0;
+            v_pos = vec3(0.0); v_cut = 0.0; v_wall = 0.0; v_sample = vec2(0.0);
             gl_Position = vec4(3.0, 3.0, 3.0, 1.0);
             return;
         }
@@ -196,6 +229,7 @@ void main(){
             z = u_mode == 4 ? 0.0 : texelFetch(u_heights, pixel, 0).r;
         }
     }
+    v_sample = vec2(pixel);
     v_pos = vec3(u_origin_xy + vec2(pixel)*u_step_xy,
                  u_base_z + z*u_scale_z);
     v_wall = u_mode >= 3 ? 2.0 : (u_mode == 2 ? 1.0 : 0.0);
@@ -209,7 +243,11 @@ void main(){
 in vec3 v_pos;
 in float v_cut;
 in float v_wall;
+in vec2 v_sample;
 uniform vec4 u_input_color;
+uniform sampler2D u_deviation;
+uniform bool u_show_deviation;
+uniform ivec2 u_grid;
 out vec4 fragColor;
 void main(){
     if (u_input_color.a >= 0.0 && v_wall > 1.5) {
@@ -225,6 +263,17 @@ void main(){
     vec3 cut = vec3(0.20,0.65,0.83);
     vec3 color = v_wall > 0.5 ? vec3(0.32,0.39,0.43)
         : mix(wood, cut, clamp(v_cut, 0.0, 1.0));
+    // La clasificacion se muestrea por fragmento incluso en tiles planos.
+    // No interpolar clases ni colorear paredes o previsualizacion de entrada.
+    if (u_show_deviation && v_wall < 0.5 && u_input_color.a < 0.0) {
+        ivec2 ij = clamp(ivec2(floor(v_sample + vec2(0.5))), ivec2(0), u_grid - ivec2(1));
+        int code = int(floor(texelFetch(u_deviation, ij, 0).r * 255.0 + 0.5));
+        color = code == 1 ? vec3(66.0,133.0,237.0)/255.0
+             : (code == 2 ? vec3(85.0,185.0,119.0)/255.0
+             : (code == 3 ? vec3(232.0,173.0,53.0)/255.0 : vec3(0.55)));
+        fragColor = vec4(color * (0.70 + 0.30*light),1.0);
+        return;
+    }
     fragColor = u_input_color.a >= 0.0
         ? vec4(u_input_color.rgb * (0.65 + 0.35*light), u_input_color.a)
         : vec4(color * (0.45 + 0.55*light),1.0);
@@ -270,6 +319,8 @@ void main(){
             let u_top_rel = uniform("u_top_rel")?;
             let u_mode = uniform("u_mode")?;
             let u_input_color = uniform("u_input_color")?;
+            let u_deviation = uniform("u_deviation")?;
+            let u_show_deviation = uniform("u_show_deviation")?;
             let vao = gl.create_vertex_array()?;
             let ebo = gl.create_buffer()?;
             let heights = gl.create_texture()?;
@@ -339,6 +390,10 @@ void main(){
                 u_top_rel,
                 u_mode,
                 u_input_color,
+                u_deviation,
+                u_show_deviation,
+                deviation_texture: None,
+                uploaded_deviation_id: 0,
                 uploaded_id: 0,
                 tile_grid: [0, 0],
                 detail_tiles: Vec::new(),
@@ -346,8 +401,98 @@ void main(){
         }
     }
 
-    pub fn paint(&mut self, gl: &glow::Context, surface: &Surface, mvp: &glam::Mat4) {
-        self.paint_impl(gl, surface, mvp, None);
+    pub(crate) fn paint(
+        &mut self,
+        gl: &glow::Context,
+        surface: &Surface,
+        mvp: &glam::Mat4,
+        deviation: Option<&DeviationOverlay>,
+    ) -> bool {
+        self.paint_impl(gl, surface, mvp, None, deviation)
+    }
+
+    fn release_deviation(&mut self, gl: &glow::Context) {
+        if let Some(texture) = self.deviation_texture.take() {
+            unsafe {
+                gl.delete_texture(texture);
+            }
+        }
+        self.uploaded_deviation_id = 0;
+    }
+
+    /// Una textura R8 por clasificacion, sube solo cuando cambia el resultado
+    /// o tolerancia. No altera textura de alturas ni topologia de tiles.
+    fn prepare_deviation(
+        &mut self,
+        gl: &glow::Context,
+        surface: &Surface,
+        overlay: Option<&DeviationOverlay>,
+    ) -> bool {
+        let Some(overlay) = overlay else {
+            self.release_deviation(gl);
+            return false;
+        };
+        if overlay.failed() || overlay.raster.cells() != surface.cells {
+            overlay.mark_failed();
+            self.release_deviation(gl);
+            return false;
+        }
+        unsafe {
+            gl.active_texture(glow::TEXTURE2);
+            let texture = match self.deviation_texture {
+                Some(t) => t,
+                None => match gl.create_texture() {
+                    Ok(t) => {
+                        self.deviation_texture = Some(t);
+                        t
+                    }
+                    Err(e) => {
+                        eprintln!("Mapa de desviaciones GPU: {e}");
+                        overlay.mark_failed();
+                        gl.active_texture(glow::TEXTURE0);
+                        return false;
+                    }
+                },
+            };
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            if self.uploaded_deviation_id != overlay.id {
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::NEAREST as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::NEAREST as i32,
+                );
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::R8 as i32,
+                    surface.cells[0] as i32,
+                    surface.cells[1] as i32,
+                    0,
+                    glow::RED,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(overlay.raster.codes())),
+                );
+                let error = gl.get_error();
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                if error != glow::NO_ERROR {
+                    eprintln!("Mapa de desviaciones GPU: error OpenGL {error}");
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    self.release_deviation(gl);
+                    overlay.mark_failed();
+                    gl.active_texture(glow::TEXTURE0);
+                    return false;
+                }
+                self.uploaded_deviation_id = overlay.id;
+            }
+            gl.active_texture(glow::TEXTURE0);
+        }
+        true
     }
 
     pub(crate) fn paint_input(
@@ -367,7 +512,7 @@ void main(){
             gl.blend_equation(glow::FUNC_ADD);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
-        let ok = self.paint_impl(gl, surface, mvp, Some((rgb, display)));
+        let ok = self.paint_impl(gl, surface, mvp, Some((rgb, display)), None);
         unsafe {
             gl.depth_mask(true);
             gl.disable(glow::DEPTH_TEST);
@@ -387,6 +532,7 @@ void main(){
         surface: &Surface,
         mvp: &glam::Mat4,
         input: Option<([f32; 3], crate::project::display::StockDisplay)>,
+        deviation: Option<&DeviationOverlay>,
     ) -> bool {
         unsafe {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
@@ -486,7 +632,10 @@ void main(){
                     glow::PixelUnpackData::Slice(Some(&self.detail_tiles)),
                 );
             }
+            let show_deviation = self.prepare_deviation(gl, surface, deviation);
             gl.use_program(Some(self.program));
+            gl.uniform_1_i32(Some(&self.u_deviation), 2);
+            gl.uniform_1_i32(Some(&self.u_show_deviation), i32::from(show_deviation));
             gl.uniform_matrix_4_f32_slice(Some(&self.u_mvp), false, &mvp.to_cols_array());
             gl.uniform_1_i32(Some(&self.u_heights), 0);
             gl.uniform_1_i32(Some(&self.u_mask), 1);
@@ -570,6 +719,8 @@ void main(){
             }
             gl.bind_vertex_array(None);
             gl.use_program(None);
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE0);
@@ -578,7 +729,8 @@ void main(){
         true
     }
 
-    pub fn destroy(self, gl: &glow::Context) {
+    pub fn destroy(mut self, gl: &glow::Context) {
+        self.release_deviation(gl);
         unsafe {
             gl.delete_texture(self.mask);
             gl.delete_texture(self.heights);
