@@ -2790,17 +2790,24 @@ impl SparseMaterial {
         self.spacing
     }
 
-    pub fn height_at(&self, ix: usize, iy: usize) -> Option<f64> {
+    /// Altura almacenada respecto al fondo del bruto. Permite comparar con
+    /// otra rejilla relativa sin perder precision por un origen Z grande.
+    pub fn relative_z_at(&self, ix: usize, iy: usize) -> Option<f32> {
         if ix >= self.cells[0] || iy >= self.cells[1] {
             return None;
         }
         let top = self.config.stock.size_mm[2] as f32;
-        let rel = self
-            .tiles
-            .get(&(ix / TILE, iy / TILE))
-            .map(|tile| tile[(iy % TILE) * TILE + ix % TILE])
-            .unwrap_or(top);
-        Some(self.config.stock.min_mm[2] + rel as f64)
+        Some(
+            self.tiles
+                .get(&(ix / TILE, iy / TILE))
+                .map(|tile| tile[(iy % TILE) * TILE + ix % TILE])
+                .unwrap_or(top),
+        )
+    }
+
+    pub fn height_at(&self, ix: usize, iy: usize) -> Option<f64> {
+        self.relative_z_at(ix, iy)
+            .map(|rel| self.config.stock.min_mm[2] + f64::from(rel))
     }
 
     /// Devuelve UNICAMENTE los bloques cuyo material cambio desde la ultima lectura.
