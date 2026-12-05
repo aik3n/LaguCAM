@@ -655,6 +655,44 @@ impl MaterialPrefixCache {
         Ok((field, retained))
     }
 
+    /// Resolve an exact boundary from a synchronized NC program. The working
+    /// field survives retention misses: cache capacity is not a requirement
+    /// for correctness. Complete boundaries alone are published.
+    pub fn resolve_nc_prefix(&mut self, program: &MaterialProgram, completed: usize,
+        cancel: &AtomicBool, progress: &AtomicUsize) -> Result<SparseMaterial, String> {
+        let spans = program.intervals();
+        let segments = program.segments();
+        if self.context.domain != MaterialCacheDomain::Nc
+            || spans.len() != self.keys.len() || completed > spans.len() {
+            return Err("Programa incompatible con la cache NC sincronizada".into());
+        }
+        let mut end = 0;
+        for span in spans {
+            if span.range.start != end || span.range.end <= end || span.range.end > segments.len() {
+                return Err("Intervalos de herramienta NC invalidos".into());
+            }
+            span.cutter.validate()?;
+            end = span.range.end;
+        }
+        if end != segments.len() { return Err("Intervalos NC incompletos".into()); }
+        if cancel.load(Ordering::Relaxed) { return Err("Operacion cancelada".into()); }
+        let start = self.nearest_prefix(completed).ok_or("Limite NC invalido")?;
+        let mut field = self.restore(start)?.ok_or("Prefijo NC no disponible")?;
+        let total = if completed == 0 { 0 } else { spans[completed - 1].range.end };
+        let offset = if start == 0 { 0 } else { spans[start - 1].range.end };
+        progress.store(offset, Ordering::Relaxed);
+        for (index, span) in spans.iter().enumerate().take(completed).skip(start) {
+            if cancel.load(Ordering::Relaxed) { return Err("Operacion cancelada".into()); }
+            let local = AtomicUsize::new(0);
+            field.apply_operation_with_cutter(span.cutter, &segments[span.range.clone()], cancel, &local)?;
+            if cancel.load(Ordering::Relaxed) { return Err("Operacion cancelada".into()); }
+            self.retain_boundary(index + 1, &field);
+            progress.store(span.range.end, Ordering::Relaxed);
+        }
+        progress.store(total, Ordering::Relaxed);
+        Ok(field)
+    }
+
     fn retain_boundary(&mut self, completed: usize, field: &SparseMaterial) -> bool {
         // A single state that exceeds retention must not evict useful entries.
         if field.tiles.len().saturating_mul(TILE_BYTES) > self.retention_bytes {
@@ -3664,6 +3702,38 @@ mod tests {
         assert_eq!(hash,local.height_fingerprint());
         assert!(local.apply_operation(&moves,&cancel,&progress).is_err());
         assert!(local.calculate_final(&moves,&cancel,&progress).is_err());
+    }
+
+    #[test]
+    fn nc_prefix_resolution_works_without_retention_and_reuses_boundaries() {
+        use crate::material_sim::NcCutterBinding;
+        let cfg = config(CutterShape::Flat, 0.125);
+        let ctx = prefix_context(MaterialCacheDomain::Nc);
+        let ball = CutterSpec { shape: CutterShape::Ball, ..cfg.cutter };
+        let bindings = [NcCutterBinding { number: 1, cutter: cfg.cutter },
+            NcCutterBinding { number: 2, cutter: ball }];
+        let program = multi_nc_program("G21\nG90\nG94\nT1 M6\nG1 X18 F600\nT2 M6\nG1 Y15 Z2 F600\nM30\n",
+            [2.,5.,4.], &bindings, None);
+        assert_eq!(program.intervals().len(), 2);
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut cache = MaterialPrefixCache::new(cfg, ctx, 16, 8).unwrap();
+        cache.synchronize(cfg, ctx, &[[1;32],[2;32]]).unwrap();
+        cache.retention_bytes = 1; // Force every nonempty height state to miss retention.
+        let cold = cache.resolve_nc_prefix(&program, 2, &cancel, &progress).unwrap();
+        assert_eq!(cache.retained_prefixes(), 0);
+        assert_eq!(progress.load(Ordering::Relaxed), program.segments().len());
+        let mut direct = SparseMaterial::new(cfg).unwrap();
+        direct.calculate_final_program(&program, &cancel, &progress).unwrap();
+        assert_eq!(cold.height_fingerprint(), direct.height_fingerprint());
+        cache.retention_bytes = 16 * 1024 * 1024;
+        let first = cache.resolve_nc_prefix(&program, 1, &cancel, &progress).unwrap();
+        assert_eq!(cache.nearest_prefix(2), Some(1));
+        let warm = cache.resolve_nc_prefix(&program, 2, &cancel, &progress).unwrap();
+        assert_eq!(warm.height_fingerprint(), cold.height_fingerprint());
+        assert_eq!(cache.resolve_nc_prefix(&program, 1, &cancel, &progress).unwrap().height_fingerprint(), first.height_fingerprint());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(cache.resolve_nc_prefix(&program, 2, &cancel, &progress).is_err());
     }
 
     #[test]
