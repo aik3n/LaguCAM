@@ -157,6 +157,24 @@ struct HfMonotoneStats {
     compare_s: f64,
 }
 
+impl HfMonotoneStats {
+    fn merge(&mut self, other: Self) {
+        self.runs+=other.runs; self.run_refs+=other.run_refs;
+        self.general_refs+=other.general_refs; self.run_fallbacks+=other.run_fallbacks;
+        self.rows+=other.rows; self.rows_pruned+=other.rows_pruned;
+        self.blocks_tested+=other.blocks_tested; self.blocks_pruned+=other.blocks_pruned;
+        self.block_samples_pruned+=other.block_samples_pruned;
+        self.row_fallbacks+=other.row_fallbacks; self.calls+=other.calls;
+        self.compared_tiles+=other.compared_tiles; self.budget_tiles+=other.budget_tiles;
+        self.compared_slots+=other.compared_slots; self.different_tiles+=other.different_tiles;
+        self.different_bits+=other.different_bits; self.lower_samples+=other.lower_samples;
+        self.higher_samples+=other.higher_samples;
+        self.max_error_mm=self.max_error_mm.max(other.max_error_mm);
+        self.hybrid_s+=other.hybrid_s; self.reference_s+=other.reference_s;
+        self.compare_s+=other.compare_s;
+    }
+}
+
 struct HfMonoRun {
     begin: usize,
     end: usize,
@@ -492,7 +510,7 @@ impl SparseMaterial {
         let experimental=matches!(mode.as_str(),"1"|"verify"|"hybrid");
         if experimental && matches!(self.config.cutter.shape,CutterShape::Profile(_)) {
             // Unverified hybrid is explicitly experimental; default remains BVH.
-            return self.calculate_final_tiled_experiment(segments,cancel,progress,hierarchical,1,true,mode!="hybrid");
+            return self.calculate_final_tiled_experiment(segments,cancel,progress,hierarchical,workers,true,mode!="hybrid");
         }
         if experimental {eprintln!("[HF MONOTONE] unsupported_profile=true; using reference");}
         self.calculate_final_tiled_workers(segments,cancel,progress,hierarchical,workers)
@@ -594,10 +612,11 @@ impl SparseMaterial {
         // Every indexed tile may allocate one height block. If the worst case
         // exceeds the height budget, retain the original sparse serial path.
         // This budget does not include index/BVH scratch or allocator metadata.
-        let budget_fallback = keys.len().saturating_mul(TILE_BYTES)>self.budget_bytes();
-        let workers = if budget_fallback || hybrid { 1 } else {
-            requested_workers.clamp(1,8).min(keys.len().max(1))
-        };
+        let target_workers=requested_workers.clamp(1,8).min(keys.len().max(1));
+        // Reserve one additional reference tile per concurrent verifier.
+        let extra=if hybrid && verify {target_workers} else {0};
+        let budget_fallback=keys.len().saturating_add(extra).saturating_mul(TILE_BYTES)>self.budget_bytes();
+        let workers=if budget_fallback {1} else {target_workers};
         let mut mono_stats=HfMonotoneStats::default();
         let sweep_start=std::time::Instant::now();
         if workers == 1 {
@@ -605,32 +624,9 @@ impl SparseMaterial {
                 if candidate.tiles.len().saturating_add(1).saturating_mul(TILE_BYTES)>self.budget_bytes() {
                     return Err("Presupuesto de alturas insuficiente para calculo por tiles".into());
                 }
-                if hybrid && candidate.tiles.len().saturating_add(if verify {2} else {1}).saturating_mul(TILE_BYTES)<=self.budget_bytes() {
-                    let tick=std::time::Instant::now();
-                    candidate.hf_monotone_tile(key,&index[&key],segments,cancel,hierarchical,prune,spatial,
-                        tree_stats.effective_radius,&mut mono_stats)?;
-                    mono_stats.hybrid_s+=tick.elapsed().as_secs_f64();
-                    if verify {
-                        let tick=std::time::Instant::now();
-                        let mut reference=Self::new(self.config)?;
-                        reference.hf_calculate_tile(key,&index[&key],segments,cancel,&mut diag,
-                            hierarchical,prune,spatial,&mut tree_stats,&done,refs,progress)?;
-                        mono_stats.reference_s+=tick.elapsed().as_secs_f64();
-                        let tick=std::time::Instant::now();
-                        candidate.hf_verify_monotone_tile(&mut reference,key,&mut mono_stats);
-                        mono_stats.compare_s+=tick.elapsed().as_secs_f64();
-                    } else {
-                        let completed=done.fetch_add(index[&key].len(),Ordering::Relaxed)+index[&key].len();
-                        let scaled=((completed as u128 * segments.len() as u128)/refs.max(1) as u128) as usize;
-                        progress.fetch_max(scaled.min(segments.len().saturating_sub(1)),Ordering::Relaxed);
-                    }
-                } else {
-                    if hybrid {mono_stats.budget_tiles+=1;}
-                    let tick=std::time::Instant::now();
-                    candidate.hf_calculate_tile(key,&index[&key],segments,cancel,&mut diag,
-                        hierarchical,prune,spatial,&mut tree_stats,&done,refs,progress)?;
-                    if hybrid {mono_stats.reference_s+=tick.elapsed().as_secs_f64();}
-                }
+                candidate.hf_dispatch_tile(key,&index[&key],segments,cancel,&mut diag,
+                    hierarchical,prune,spatial,&mut tree_stats,&done,refs,progress,
+                    hybrid,verify,&mut mono_stats)?;
             }
         } else {
             // Schedule heavier tiles first, then dynamically claim remaining
@@ -650,15 +646,17 @@ impl SparseMaterial {
                             let mut local=Self::new(config)?;
                             let mut local_diag=enabled.then(FinalDiagnostics::default);
                             let mut stats=HfTreeStats {effective_radius,..HfTreeStats::default()};
+                            let mut mono=HfMonotoneStats::default();
                             loop {
                                 if abort.load(Ordering::Relaxed) { break; }
                                 if cancel.load(Ordering::Relaxed) { return Err("Calculo final cancelado".into()); }
                                 let i=next.fetch_add(1,Ordering::Relaxed);
                                 let Some(&key)=keys.get(i) else {break;};
-                                local.hf_calculate_tile(key,&index[&key],segments,cancel,&mut local_diag,
-                                    hierarchical,prune,spatial,&mut stats,done,refs,progress)?;
+                                local.hf_dispatch_tile(key,&index[&key],segments,cancel,&mut local_diag,
+                                    hierarchical,prune,spatial,&mut stats,done,refs,progress,
+                                    hybrid,verify,&mut mono)?;
                             }
-                            Ok((local,local_diag,stats))
+                            Ok((local,local_diag,stats,mono))
                         })();
                         if result.is_err() {abort.store(true,Ordering::Relaxed);}
                         result
@@ -672,11 +670,12 @@ impl SparseMaterial {
                 // clone heights. All merged state remains private until success.
                 for handle in handles {
                     match handle.join() {
-                        Ok(Ok((local,local_diag,stats)))=>{
+                        Ok(Ok((local,local_diag,stats,mono)))=>{
                             if error.is_none() {
                                 candidate.tiles.extend(local.tiles);
                                 candidate.dirty_tiles.extend(local.dirty_tiles);
                                 if let (Some(a),Some(b))=(diag.as_mut(),local_diag) {a.merge(b);}
+                                mono_stats.merge(mono);
                                 tree_stats.nodes+=stats.nodes;
                                 tree_stats.pruned_nodes+=stats.pruned_nodes;
                                 tree_stats.pruned_refs+=stats.pruned_refs;
@@ -708,9 +707,10 @@ impl SparseMaterial {
             eprintln!("[HF HASH] fnv64={:016x}",candidate.height_fingerprint());
         }
         if hybrid {
+            eprintln!("[HF MONOTONE THREADS] requested={requested_workers} workers={workers} budget_fallback={budget_fallback} sweep_wall_s={:.6}",sweep_start.elapsed().as_secs_f64());
             let s=&mono_stats;
             let speedup=if verify && s.hybrid_s>0.0 {s.reference_s/s.hybrid_s} else {0.0};
-            eprintln!("[HF MONOTONE PERF] moves={} index_s={index_s:.6} hybrid_s={:.6} reference_s={:.6} compare_s={:.6} speedup={speedup:.4} total_s={:.6} reference_diag={enabled} workers=1 verify={verify}",
+            eprintln!("[HF MONOTONE PERF] moves={} index_s={index_s:.6} hybrid_s={:.6} reference_s={:.6} compare_s={:.6} speedup={speedup:.4} total_s={:.6} reference_diag={enabled} workers={workers} verify={verify} timing=worker_sum",
                 segments.len(),s.hybrid_s,s.reference_s,s.compare_s,start.elapsed().as_secs_f64());
             eprintln!("[HF MONOTONE WORK] runs={} run_refs={} general_refs={} run_fallbacks={} rows={} rows_pruned={} row_fallbacks={} candidate_calls={} refs={refs}",
                 s.runs,s.run_refs,s.general_refs,s.run_fallbacks,s.rows,s.rows_pruned,s.row_fallbacks,s.calls);
@@ -722,6 +722,42 @@ impl SparseMaterial {
         }
         *self = candidate;
         progress.store(segments.len(),Ordering::Relaxed);
+        Ok(())
+    }
+
+    // One dispatch path for serial and parallel execution. Each tile belongs
+    // to one worker; verification remains private until comparison completes.
+    #[allow(clippy::too_many_arguments)]
+    fn hf_dispatch_tile(&mut self,key:Key,ids:&[u32],segments:&[CutSegment],cancel:&AtomicBool,
+        diag:&mut Option<FinalDiagnostics>,hierarchical:bool,prune:bool,spatial:bool,
+        tree_stats:&mut HfTreeStats,done:&AtomicUsize,refs:usize,progress:&AtomicUsize,
+        hybrid:bool,verify:bool,mono:&mut HfMonotoneStats)->Result<(),String> {
+        if hybrid && self.tiles.len().saturating_add(if verify {2} else {1}).saturating_mul(TILE_BYTES)<=self.budget_bytes() {
+            let tick=std::time::Instant::now();
+            self.hf_monotone_tile(key,ids,segments,cancel,hierarchical,prune,spatial,
+                tree_stats.effective_radius,mono)?;
+            mono.hybrid_s+=tick.elapsed().as_secs_f64();
+            if verify {
+                let tick=std::time::Instant::now();
+                let mut reference=Self::new(self.config)?;
+                reference.hf_calculate_tile(key,ids,segments,cancel,diag,
+                    hierarchical,prune,spatial,tree_stats,done,refs,progress)?;
+                mono.reference_s+=tick.elapsed().as_secs_f64();
+                let tick=std::time::Instant::now();
+                self.hf_verify_monotone_tile(&mut reference,key,mono);
+                mono.compare_s+=tick.elapsed().as_secs_f64();
+            } else {
+                let completed=done.fetch_add(ids.len(),Ordering::Relaxed)+ids.len();
+                let scaled=((completed as u128 * segments.len() as u128)/refs.max(1) as u128) as usize;
+                progress.fetch_max(scaled.min(segments.len().saturating_sub(1)),Ordering::Relaxed);
+            }
+        } else {
+            if hybrid {mono.budget_tiles+=1;}
+            let tick=std::time::Instant::now();
+            self.hf_calculate_tile(key,ids,segments,cancel,diag,hierarchical,prune,spatial,
+                tree_stats,done,refs,progress)?;
+            if hybrid {mono.reference_s+=tick.elapsed().as_secs_f64();}
+        }
         Ok(())
     }
 
@@ -1876,6 +1912,40 @@ mod tests {
         let mut empty=SparseMaterial::new(cfg).unwrap();
         a.hf_verify_monotone_tile(&mut empty,(0,0),&mut stats);
         assert!(a.tiles.is_empty());assert!(a.dirty_tiles.is_empty());
+    }
+
+    #[test]
+    fn monotone_parallel_matches_serial_raw_and_verified() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let mut cfg=config(CutterShape::Profile(CutterGeometry::ConicalBall{
+            diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0}),0.125);
+        cfg.cutter.cutting_length_mm=30.0;
+        cfg.stock.size_mm=[40.0,40.0,8.0];
+        let mut moves=Vec::new();
+        for (axis,reverse,fixed) in [(0usize,false,4.0),(0,true,17.0),(0,false,33.0),(1,true,19.0)] {
+            let point=|i:usize| {let j=if reverse {320-i} else {i};
+                let q=j as f64*0.125; let z=3.0+0.2*(q*0.7).sin();
+                if axis==0 {[q,fixed,z]} else {[fixed,q,z]}};
+            for i in 0..320 {moves.push(CutSegment{from_model_mm:point(i),to_model_mm:point(i+1),
+                spindle_on:true,rapid:false,nc_line:moves.len()+1});}
+        }
+        moves.push(CutSegment{from_model_mm:[0.,0.,6.],to_model_mm:[40.,40.,3.],
+            spindle_on:true,rapid:true,nc_line:moves.len()+1});
+        let cancel=AtomicBool::new(false);let progress=AtomicUsize::new(0);
+        for verify in [false,true] {
+            let mut serial=SparseMaterial::new(cfg).unwrap();
+            serial.calculate_final_tiled_experiment(&moves,&cancel,&progress,true,1,true,verify).unwrap();
+            for workers in [2,4,8] {
+                let mut parallel=SparseMaterial::new(cfg).unwrap();
+                parallel.calculate_final_tiled_experiment(&moves,&cancel,&progress,true,workers,true,verify).unwrap();
+                assert_eq!(serial.height_fingerprint(),parallel.height_fingerprint());
+                assert_eq!(serial.dirty_tiles,parallel.dirty_tiles);
+                for y in 0..serial.cells[1] {for x in 0..serial.cells[0] {
+                    assert_eq!(serial.height_at(x,y),parallel.height_at(x,y));
+                }}
+                assert_eq!(progress.load(Ordering::Relaxed),moves.len());
+            }
+        }
     }
 
     #[test]
