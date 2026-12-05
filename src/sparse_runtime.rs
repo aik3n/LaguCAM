@@ -1,7 +1,7 @@
 //! Ejecucion asicrona del barrido NC; la interfaz nunca llama a SparseMaterial::seek.
 use cam_libre_visor::{
-    material_sim::CutSegment,
-    sparse_material::{MaterialRegion, SparseMaterial, ValidatedPlaybackSegments},
+    material_sim::{CutSegment, MaterialProgram},
+    sparse_material::{MaterialRegion, SparseMaterial, ValidatedPlaybackSegments, ValidatedPlaybackProgram},
 };
 use std::{
     sync::{
@@ -40,8 +40,47 @@ pub struct SparseRuntime {
     rx: Receiver<Result<MaterialFrame, String>>,
 }
 
+enum PlaybackInput {
+    Single(Vec<CutSegment>),
+    Batch(Arc<MaterialProgram>),
+}
+
+enum ValidatedInput {
+    Single(ValidatedPlaybackSegments),
+    Batch(ValidatedPlaybackProgram),
+}
+
+impl ValidatedInput {
+    fn new(input: PlaybackInput) -> Result<Self, String> {
+        match input {
+            PlaybackInput::Single(s) => ValidatedPlaybackSegments::new(s).map(Self::Single),
+            PlaybackInput::Batch(p) => ValidatedPlaybackProgram::new(p).map(Self::Batch),
+        }
+    }
+    fn contains_cursor(&self, cursor: f64) -> bool {
+        match self {
+            Self::Single(s) => s.contains_cursor(cursor),
+            Self::Batch(p) => p.contains_cursor(cursor),
+        }
+    }
+    fn seek(&self, field: &mut SparseMaterial, cursor: f64) -> Result<(), String> {
+        match self {
+            Self::Single(s) => field.seek_validated(s, cursor),
+            Self::Batch(p) => field.seek_program(p, cursor),
+        }
+    }
+}
+
 impl SparseRuntime {
-    pub fn new(mut field: SparseMaterial, segments: Vec<CutSegment>) -> Result<Self, String> {
+    pub fn new(field: SparseMaterial, segments: Vec<CutSegment>) -> Result<Self, String> {
+        Self::spawn(field, PlaybackInput::Single(segments))
+    }
+
+    pub fn new_batch(field: SparseMaterial, program: Arc<MaterialProgram>) -> Result<Self, String> {
+        Self::spawn(field, PlaybackInput::Batch(program))
+    }
+
+    fn spawn(mut field: SparseMaterial, input: PlaybackInput) -> Result<Self, String> {
         let desired = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel(2);
@@ -50,7 +89,7 @@ impl SparseRuntime {
         thread::Builder::new()
             .name("lagucam-material-worker".to_string())
             .spawn(move || {
-                let segments = match ValidatedPlaybackSegments::new(segments) {
+                let segments = match ValidatedInput::new(input) {
                     Ok(segments) => segments,
                     Err(error) => { let _ = tx.send(Err(error)); return; }
                 };
@@ -72,7 +111,7 @@ impl SparseRuntime {
                     let target = batch_target(previous, requested, batch);
                     if target != previous {
                         let tick = Instant::now();
-                        match field.seek_validated(&segments, target) {
+                        match segments.seek(&mut field, target) {
                             Ok(()) => {
                                 let after_seek = Instant::now();
                                 let forward = target > previous;

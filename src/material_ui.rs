@@ -31,6 +31,7 @@ use std::{
 enum MaterialResult {
     Dense(MaterialHeightfield),
     Sparse(SparseMaterial, Vec<CutSegment>),
+    BatchProgressive(SparseMaterial, Arc<MaterialProgram>),
 }
 
 struct MaterialJob {
@@ -132,17 +133,27 @@ impl MaterialUi {
     /// No single-tool snapshot is used; the parent session owns all dependencies.
     pub(crate) fn prepare_batch_final(&mut self, project: &Project,
         program: Arc<MaterialProgram>) -> Result<(), String> {
+        self.prepare_batch(project, program, true)
+    }
+
+    pub(crate) fn prepare_batch_progressive(&mut self, project: &Project,
+        program: Arc<MaterialProgram>) -> Result<(), String> {
+        self.prepare_batch(project, program, false)
+    }
+
+    fn prepare_batch(&mut self, project: &Project, program: Arc<MaterialProgram>,
+        final_only: bool) -> Result<(), String> {
+        self.clear();
         let stock = project.stock.as_ref().ok_or("Define un bruto")?;
         let stock_spec = StockBox { min_mm: stock.min, size_mm: stock.size };
         stock_spec.validate()?;
         let cutter = program.intervals().first().ok_or("NC conjunto sin herramientas")?.cutter;
         let total = program.segments().len();
         if total == 0 { return Err("NC conjunto sin movimientos".into()); }
-        self.clear();
         self.selected_tool_id = None;
         self.use_sparse = true;
         self.visible = true;
-        self.final_only = true;
+        self.final_only = final_only;
         let spacing_mm = self.spacing_mm;
         let budget_mib = self.history_budget_mib;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -162,13 +173,21 @@ impl MaterialUi {
                     if nodes > 32_000_000 {
                         return Err(format!("El bruto requiere {nodes} alturas; el visor admite 32 millones. Aumenta el paso XY."));
                     }
-                    field.calculate_final_program(&program, &worker_cancel, &worker_progress)?;
-                    Ok(MaterialResult::Sparse(field, Vec::new()))
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return Err("Calculo cancelado".into());
+                    }
+                    if final_only {
+                        field.calculate_final_program(&program, &worker_cancel, &worker_progress)?;
+                        Ok(MaterialResult::Sparse(field, Vec::new()))
+                    } else {
+                        Ok(MaterialResult::BatchProgressive(field, program))
+                    }
                 })();
                 let _ = tx.send(result);
             }).map_err(|error| format!("No se pudo iniciar simulacion: {error}"))?;
         self.job = Some(MaterialJob { rx, cancel, progress, total });
-        self.message = "Calculando material acumulado desde el NC definitivo".into();
+        self.message = if final_only { "Calculando material acumulado desde el NC definitivo" }
+            else { "Preparando reproduccion multiherramienta" }.into();
         Ok(())
     }
 
@@ -187,7 +206,7 @@ impl MaterialUi {
 
     /// El boton Reproducir se habilita solo cuando el trabajador G3 esta listo.
     pub fn progressive_ready(&self) -> bool {
-        self.sparse_runtime.is_some()
+        self.sparse_runtime.is_some() && !self.message.starts_with("ERROR")
     }
     /// El visor compacto mantiene al dia el material incluso sin panel inferior.
     pub fn tick_compact(
@@ -205,6 +224,7 @@ impl MaterialUi {
         self.tick_sparse_worker(ctx, playhead);
     }
     fn tick_sparse_worker(&mut self, ctx: &egui::Context, playhead: f64) {
+        if self.message.starts_with("ERROR") { return; }
         let Some(runtime) = self.sparse_runtime.as_ref() else {
             return;
         };
@@ -495,6 +515,20 @@ impl MaterialUi {
                 self.field = Some(field);
                 self.job = None;
                 self.message = "Simulacion 2.5D preparada (motor anterior).".into();
+                ctx.request_repaint();
+            }
+            Some(Ok(Ok(MaterialResult::BatchProgressive(field, program)))) => {
+                self.job = None;
+                match field.fresh().and_then(|initial| {
+                    SparseRuntime::new_batch(field, program).map(|runtime| (initial, runtime))
+                }) {
+                    Ok((initial, runtime)) => {
+                        self.sparse_field = Some(initial);
+                        self.sparse_runtime = Some(runtime);
+                        self.message = "Reproduccion multiherramienta preparada".into();
+                    }
+                    Err(error) => self.message = format!("ERROR iniciando material: {error}"),
+                }
                 ctx.request_repaint();
             }
             Some(Ok(Ok(MaterialResult::Sparse(mut field, segments)))) => {

@@ -68,6 +68,7 @@ impl BatchSimulationStamp {
 pub(crate) struct BatchSimulationInput {
     pub batch: GeneratedBatchNc,
     pub cutters: Vec<CutterSpec>,
+    pub tools: Vec<crate::tools::model::Tool>,
     pub stamp: BatchSimulationStamp,
 }
 
@@ -205,13 +206,15 @@ impl NcBatchExportUi {
         let profile = profiles.first().ok_or("No hay postprocesador global disponible")?;
         let stamp = BatchSimulationStamp::capture(project, panel, library, profile)?;
         let mut cutters = Vec::with_capacity(stamp.operations.len());
+        let mut tools = Vec::with_capacity(stamp.operations.len());
         for op in &stamp.operations {
             let tool = library.get(&op.signature.tool_id).ok_or("Fresa CAM no disponible")?;
             cutters.push(crate::material_ui::supported_spec(tool)
                 .ok_or("Geometria de fresa no valida para simulacion 2.5D")?);
+            tools.push(tool.clone());
         }
         let (batch, _) = Self::build_batch(project, panel, profile)?;
-        Ok(BatchSimulationInput { batch, cutters, stamp })
+        Ok(BatchSimulationInput { batch, cutters, tools, stamp })
     }
 
     fn generate_current(project: &Project, panel: &TestParallelPanel,

@@ -432,6 +432,7 @@ pub struct NcPlaybackUi {
     compact_progressive: bool,
     batch_program: Option<std::sync::Arc<MaterialProgram>>,
     batch_stamp: Option<BatchSimulationStamp>,
+    batch_tools: Vec<Tool>,
     /// Se incrementa en cada carga de texto NC; el texto no es editable directamente.
     nc_text_version: u64,
     source_path: Option<PathBuf>,
@@ -468,6 +469,7 @@ impl Default for NcPlaybackUi {
             compact_progressive: false,
             batch_program: None,
             batch_stamp: None,
+            batch_tools: Vec::new(),
             nc_text_version: 0,
             source_path: None,
             last_source_check: None,
@@ -517,6 +519,7 @@ impl NcPlaybackUi {
         self.compact_progressive = false;
         self.batch_program = None;
         self.batch_stamp = None;
+        self.batch_tools.clear();
         self.nc_text_version = self.nc_text_version.wrapping_add(1);
         self.last_source_check = None;
         self.verification = None;
@@ -675,10 +678,10 @@ impl NcPlaybackUi {
     }
 
     /// Interpret final combined NC once, resolving its cutters from CAM provenance.
-    /// Only the final material mode is available for this multi-tool session.
+    /// Both progressive and optimized final modes share this immutable program.
     pub(crate) fn load_generated_batch(&mut self, input: BatchSimulationInput,
         project: &Project) -> Result<(), String> {
-        let BatchSimulationInput { batch, cutters, stamp } = input;
+        let BatchSimulationInput { batch, cutters, tools, stamp } = input;
         let frame = Self::frame(project)?;
         let model = project.model.as_ref().ok_or("No hay modelo STL")?;
         let stock = project.stock.as_ref().ok_or("Define un bruto")?;
@@ -691,11 +694,13 @@ impl NcPlaybackUi {
         let identity = PlaybackSession::capture(project, self.source_path.as_deref(),
             self.nc_text_version.wrapping_add(1))?;
         let nc = batch.into_nc();
-        let total = moves.len();
+        if moves.len() != program.segments().len() || tools.len() != program.intervals().len() {
+            return Err("Reproduccion NC y procedencia CAM no coinciden".into());
+        }
         let program = std::sync::Arc::new(program);
         self.clear();
         self.open = false;
-        if let Err(error) = self.material.prepare_batch_final(project, std::sync::Arc::clone(&program)) {
+        if let Err(error) = self.material.prepare_batch_progressive(project, std::sync::Arc::clone(&program)) {
             self.clear();
             return Err(error);
         }
@@ -708,11 +713,12 @@ impl NcPlaybackUi {
         });
         self.batch_program = Some(program);
         self.batch_stamp = Some(stamp);
+        self.batch_tools = tools;
         self.compact_generated = true;
-        self.compact_progressive = false;
-        self.visible = false; // final material without the trajectory overlay
-        self.show_cutter = false;
-        self.playhead = total as f64;
+        self.compact_progressive = true;
+        self.visible = false; // keep the accumulated material free of path overlay
+        self.show_cutter = true;
+        self.playhead = 0.0;
         self.last_source_check = Some(Instant::now());
         self.open = true;
         Ok(())
@@ -805,7 +811,7 @@ impl NcPlaybackUi {
                         ui.set_width(panel_width);
                         ui.horizontal(|ui| {
                             ui.strong(if self.batch_program.is_some() {
-                                "Simulacion final conjunta"
+                                "Simulacion conjunta"
                             } else { "Simulacion orientativa" });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if crate::icons::button(ui, crate::icons::CLOSE, true, "Cerrar simulacion").clicked() {
@@ -817,7 +823,6 @@ impl NcPlaybackUi {
                             ui.label("Paso XY");
                             spacing_changed = self.material.spacing_selector(ui);
                         });
-                        if self.batch_program.is_none() {
                         let ready = self.material.progressive_ready();
                         ui.horizontal(|ui| {
                             if crate::icons::button(ui, crate::icons::START, true, "Volver al bruto inicial y pausar").clicked() {
@@ -864,9 +869,6 @@ impl NcPlaybackUi {
                                 ui.small(format!("Pausa programada (M0) · linea {line}"));
                             }
                         }
-                        } else {
-                            ui.small("Resultado acumulado 2.5D; no verifica la maquina.");
-                        }
                         let status = self.material.compact_status();
                         if status.contains("ERROR") || status.contains("Fresa o bruto modificado") {
                             ui.colored_label(egui::Color32::RED, status);
@@ -899,7 +901,11 @@ impl NcPlaybackUi {
             self.last_update = None;
             self.show_cutter = selected_progressive;
             let result = if let Some(program) = &self.batch_program {
-                self.material.prepare_batch_final(project, std::sync::Arc::clone(program))
+                if selected_progressive {
+                    self.material.prepare_batch_progressive(project, std::sync::Arc::clone(program))
+                } else {
+                    self.material.prepare_batch_final(project, std::sync::Arc::clone(program))
+                }
             } else {
                 match self.playback.as_ref() {
                     Some(pb) if selected_progressive => {
@@ -1401,6 +1407,24 @@ impl NcPlaybackUi {
         clippy::too_many_arguments,
         reason = "Contrato de proyeccion del visor 3D existente"
     )]
+    fn displayed_tool(&self) -> Option<&Tool> {
+        if let Some(program) = &self.batch_program {
+            if !self.compact_progressive || !self.material.progressive_ready() {
+                return None;
+            }
+            let cursor = self.material.visual_cursor(self.playhead);
+            let count = program.segments().len();
+            if count == 0 || !cursor.is_finite() || !(0.0..=count as f64).contains(&cursor) {
+                return None;
+            }
+            let movement = (cursor.floor() as usize).min(count - 1);
+            let interval = program.intervals().partition_point(|span| span.range.end <= movement);
+            self.batch_tools.get(interval)
+        } else {
+            self.material.simulated_tool()
+        }
+    }
+
     pub fn paint(
         &self,
         ui: &egui::Ui,
@@ -1478,7 +1502,7 @@ impl NcPlaybackUi {
                 self.material.visual_cursor(self.playhead),
             );
             if self.show_cutter
-                && let Some(tool) = self.material.simulated_tool()
+                && let Some(tool) = self.displayed_tool()
             {
                 scene.append_tool(project, tool, tip);
             }
@@ -1558,7 +1582,7 @@ impl NcPlaybackUi {
         }
         if !self.visible
             && !self.material.isolated_view_active()
-            && !(self.show_cutter && self.material.simulated_tool().is_some())
+            && !(self.show_cutter && self.displayed_tool().is_some())
         {
             return;
         }
@@ -1597,7 +1621,7 @@ impl NcPlaybackUi {
             self.material.visual_cursor(self.playhead),
         );
         if self.show_cutter
-            && let Some(tool) = self.material.simulated_tool()
+            && let Some(tool) = self.displayed_tool()
         {
             crate::nc_tool_overlay::paint(
                 ui,
