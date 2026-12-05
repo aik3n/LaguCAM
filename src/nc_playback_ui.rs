@@ -253,7 +253,7 @@ fn validate_source_file(path: &Path) -> Result<String, String> {
 
 /// Identidad de archivo de origen: ruta, metadatos y firma muestreada como CamProvenance.
 /// La firma se repite cada 5 segundos, no una vez por frame con STL gigantes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SourceStamp {
     requested_path: PathBuf,
     canonical_path: PathBuf,
@@ -732,6 +732,8 @@ impl NcPlaybackUi {
         source_path: Option<&Path>,
     ) {
         self.source_path = source_path.map(Path::to_path_buf);
+        self.deviation
+            .sync_target(project, source_path, self.material.spacing_mm());
         if self.playback.is_some() && !self.projection_current(project) {
             self.invalidate_derived(
                 "STL, transformacion, bruto, origen o NC modificados: vuelve a interpretar",
@@ -1230,6 +1232,7 @@ impl NcPlaybackUi {
                                 self.material.final_sparse_field(),
                                 project,
                                 self.playback.as_ref().map(|pb| &pb.identity.source),
+                                self.material.spacing_mm(),
                             );
                         }
                         let status = self.material.compact_status();

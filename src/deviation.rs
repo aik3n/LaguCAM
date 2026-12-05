@@ -69,8 +69,9 @@ impl DeviationStats {
 }
 
 /// Clasificacion visual de un byte por muestra, sin duplicar alturas.
-/// Codigos estables para la textura R8: 0 sin objetivo, 1 negativo,
-/// 2 tolerancia inclusiva, 3 positivo. Estadisticas de la misma lectura.
+/// Codigos estables para R8: 0 sin objetivo, 1..=127 negativo,
+/// 128 tolerancia inclusiva, 129..=255 positivo. Los extremos saturan.
+/// Estadisticas de la misma lectura, sin cuantizar las desviaciones.
 pub struct DeviationRaster {
     cells: [usize; 2],
     codes: Vec<u8>,
@@ -165,9 +166,13 @@ impl<'a> DeviationAnalysis<'a> {
     /// de la textura CPU; ninguna rejilla adicional de alturas.
     pub fn classify(
         &self,
+        range_mm: f64,
         budget_bytes: usize,
         cancel: &AtomicBool,
     ) -> Result<DeviationRaster, String> {
+        if !range_mm.is_finite() || range_mm <= self.tolerance_mm {
+            return Err("El rango de color debe ser mayor que la tolerancia".into());
+        }
         let cells = self.material.cells();
         let count = cells[0]
             .checked_mul(cells[1])
@@ -185,18 +190,19 @@ impl<'a> DeviationAnalysis<'a> {
         let stats = self.scan(cancel, |sample| {
             codes.push(match sample {
                 DeviationSample::NoTarget => 0,
-                DeviationSample::Covered {
-                    class: DeviationClass::Undercut,
-                    ..
-                } => 1,
-                DeviationSample::Covered {
-                    class: DeviationClass::WithinTolerance,
-                    ..
-                } => 2,
-                DeviationSample::Covered {
-                    class: DeviationClass::Excess,
-                    ..
-                } => 3,
+                DeviationSample::Covered { delta_mm, class } => {
+                    let level = || {
+                        let t = ((delta_mm.abs() - self.tolerance_mm)
+                            / (range_mm - self.tolerance_mm))
+                            .clamp(0.0, 1.0);
+                        (t * 126.0).round() as u8
+                    };
+                    match class {
+                        DeviationClass::Undercut => 127 - level(),
+                        DeviationClass::WithinTolerance => 128,
+                        DeviationClass::Excess => 129 + level(),
+                    }
+                }
             })
         })?;
         Ok(DeviationRaster {
@@ -440,14 +446,14 @@ mod tests {
         let t = target(&m, &plane(9., 11.), None);
         let a = DeviationAnalysis::new(&m, &t, 0.5).unwrap();
         let cancel = AtomicBool::new(false);
-        let raster = a.classify(25, &cancel).unwrap();
+        let raster = a.classify(1.0, 25, &cancel).unwrap();
         assert_eq!(raster.cells(), [5, 5]);
         for row in raster.codes().chunks_exact(5) {
-            assert_eq!(row, &[3, 2, 2, 2, 1]);
+            assert_eq!(row, &[255, 128, 128, 128, 1]);
         }
         assert_eq!(raster.stats(), a.summarize(&cancel).unwrap());
-        assert!(a.classify(24, &cancel).is_err());
-        assert!(a.classify(25, &AtomicBool::new(true)).is_err());
+        assert!(a.classify(1.0, 24, &cancel).is_err());
+        assert!(a.classify(1.0, 25, &AtomicBool::new(true)).is_err());
     }
 
     #[test]
@@ -456,11 +462,32 @@ mod tests {
         let t = target(&m, &[[[0., 0., 10.], [2., 0., 10.], [0., 2., 10.]]], None);
         let raster = DeviationAnalysis::new(&m, &t, 0.)
             .unwrap()
-            .classify(25, &AtomicBool::new(false))
+            .classify(1.0, 25, &AtomicBool::new(false))
             .unwrap();
         assert_eq!(raster.codes().iter().filter(|&&c| c == 0).count(), 19);
-        assert_eq!(raster.codes().iter().filter(|&&c| c == 2).count(), 6);
+        assert_eq!(raster.codes().iter().filter(|&&c| c == 128).count(), 6);
         assert_eq!(raster.stats().covered(), 6);
+    }
+
+    #[test]
+    fn gradient_range_changes_codes_not_statistics() {
+        let m = stock();
+        let t = target(&m, &plane(8., 12.), None);
+        let a = DeviationAnalysis::new(&m, &t, 0.25).unwrap();
+        let cancel = AtomicBool::new(false);
+        let wide = a.classify(2.0, 25, &cancel).unwrap();
+        let narrow = a.classify(0.5, 25, &cancel).unwrap();
+        for row in wide.codes().chunks_exact(5) {
+            assert_eq!(row, &[255, 183, 128, 73, 1]);
+        }
+        for row in narrow.codes().chunks_exact(5) {
+            assert_eq!(row, &[255, 255, 128, 1, 1]);
+        }
+        assert_eq!(wide.stats(), narrow.stats());
+        assert_eq!(wide.stats(), a.summarize(&cancel).unwrap());
+        for bad in [0.25, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(a.classify(bad, 25, &cancel).is_err());
+        }
     }
 
     #[test]

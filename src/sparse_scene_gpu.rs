@@ -264,13 +264,21 @@ void main(){
     vec3 color = v_wall > 0.5 ? vec3(0.32,0.39,0.43)
         : mix(wood, cut, clamp(v_cut, 0.0, 1.0));
     // La clasificacion se muestrea por fragmento incluso en tiles planos.
-    // No interpolar clases ni colorear paredes o previsualizacion de entrada.
+    // No interpolar codigos entre muestras ni colorear paredes/entrada.
     if (u_show_deviation && v_wall < 0.5 && u_input_color.a < 0.0) {
         ivec2 ij = clamp(ivec2(floor(v_sample + vec2(0.5))), ivec2(0), u_grid - ivec2(1));
         int code = int(floor(texelFetch(u_deviation, ij, 0).r * 255.0 + 0.5));
-        color = code == 1 ? vec3(66.0,133.0,237.0)/255.0
-             : (code == 2 ? vec3(85.0,185.0,119.0)/255.0
-             : (code == 3 ? vec3(232.0,173.0,53.0)/255.0 : vec3(0.55)));
+        if (code == 0) {
+            color = vec3(0.55);
+        } else if (code < 128) {
+            color = mix(vec3(16, 32, 180), vec3(40, 220, 235),
+                        float(code - 1) / 126.0) / 255.0;
+        } else if (code == 128) {
+            color = vec3(85,185,119) / 255.0;
+        } else {
+            color = mix(vec3(255,235,0), vec3(230,25,20),
+                        float(code - 129) / 126.0) / 255.0;
+        }
         fragColor = vec4(color * (0.70 + 0.30*light),1.0);
         return;
     }
