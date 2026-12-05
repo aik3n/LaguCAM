@@ -214,7 +214,7 @@ impl App {
         icons::install(&cc.egui_ctx);
         let gl = cc.gl.as_ref().ok_or("Se necesita OpenGL")?;
         let mut mesh_renderer = render::Render3d::new(gl)?;
-        let stock_renderer = match stock_render::StockRenderer::new(gl) {
+        let mut stock_renderer = match stock_render::StockRenderer::new(gl) {
             Ok(renderer) => renderer,
             Err(error) => {
                 mesh_renderer.destroy(gl);
@@ -1023,14 +1023,25 @@ impl App {
                     && self.project.operations.items[..index]
                         .iter()
                         .any(|op| op.active);
-                if accumulated {
-                    let input = cam_combined_nc::NcBatchExportUi::simulation_input_until(
+                // First active operation participates in the same cache whenever
+                // it has a batch-compatible NC. Custom individual post blocks retain
+                // their existing independent interpretation.
+                let input = if self.project.operations.items[index].active {
+                    match cam_combined_nc::NcBatchExportUi::simulation_input_until(
                         &self.project,
                         &self.test_parallel,
                         &self.tool_library,
                         &self.post_ui,
                         index,
-                    )?;
+                    ) {
+                        Ok(input) => Some(input),
+                        Err(error) if accumulated => return Err(error),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(input) = input {
                     self.nc_playback_ui
                         .load_generated_operation(input, &self.project, index)?;
                 } else {
@@ -1645,7 +1656,15 @@ impl App {
         let renderer = Arc::clone(&self.renderer);
         let stock_renderer = Arc::clone(&self.stock_renderer);
         let cam_marker_renderer = Arc::clone(&self.cam_marker_renderer);
-        let stock_geometry = stock_render::StockGeometry::from_project(&self.project);
+        let (input_status, input_surface) = self.nc_playback_ui.operation_input_preview(
+            &self.project,
+            &self.test_parallel,
+            &self.tool_library,
+            &self.post_ui,
+            ui.ctx(),
+        );
+        let stock_geometry = stock_render::StockGeometry::from_project(&self.project)
+            .map(|geometry| geometry.with_input_status(input_status));
         let marker_instances = self.project.model.as_ref().map_or_else(Vec::new, |model| {
             self.test_parallel.marker_instances_3d(model, &self.project)
         });
@@ -1735,6 +1754,7 @@ impl App {
                 stock_renderer.lock().paint(
                     painter.gl(),
                     stock_geometry.as_ref(),
+                    input_surface.as_deref(),
                     stock_render::Camera {
                         yaw,
                         pitch,

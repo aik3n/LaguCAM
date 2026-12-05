@@ -127,6 +127,8 @@ pub struct CutterInterval {
 pub struct MaterialProgram {
     segments: Vec<CutSegment>,
     intervals: Vec<CutterInterval>,
+    // Generated CAM: incoming link + own path. Cutter intervals remain independent.
+    operation_ranges: Vec<std::ops::Range<usize>>,
 }
 
 impl MaterialProgram {
@@ -135,6 +137,22 @@ impl MaterialProgram {
     }
     pub fn intervals(&self) -> &[CutterInterval] {
         &self.intervals
+    }
+    /// Generated CAM operations own their incoming link, not their outgoing link.
+    /// External NC has no CAM operation provenance: use its cutter intervals.
+    pub fn operation_range(&self, index: usize) -> Option<std::ops::Range<usize>> {
+        if self.operation_ranges.is_empty() {
+            self.intervals.get(index).map(|span| span.range.clone())
+        } else {
+            self.operation_ranges.get(index).cloned()
+        }
+    }
+    pub fn operation_count(&self) -> usize {
+        if self.operation_ranges.is_empty() {
+            self.intervals.len()
+        } else {
+            self.operation_ranges.len()
+        }
     }
     pub fn into_parts(self) -> (Vec<CutSegment>, Vec<CutterInterval>) {
         (self.segments, self.intervals)
@@ -215,6 +233,11 @@ pub fn material_program_from_generated_batch(
     let mut program = convert_material_trace(&trace, to_model, None, true)?;
     let mut cursor = 0usize;
     let mut previous_end = 0usize;
+    let mut operation_start = 0usize;
+    program
+        .operation_ranges
+        .try_reserve_exact(spans.len())
+        .map_err(|_| "Memoria insuficiente para limites de operaciones CAM")?;
     program
         .intervals
         .try_reserve_exact(spans.len())
@@ -238,6 +261,17 @@ pub fn material_program_from_generated_batch(
         if movements.iter().any(|m| !span.lines.contains(&m.nc_line)) {
             return Err("Movimientos NC fuera de su operacion de origen".into());
         }
+        let own_end = cursor
+            .checked_add(span.own_motion_count)
+            .ok_or("Limite de operacion NC fuera de rango")?;
+        if span.own_motion_count == 0
+            || own_end > end
+            || (index + 1 == spans.len() && own_end != end)
+        {
+            return Err("Limite de mecanizado NC invalido".into());
+        }
+        program.operation_ranges.push(operation_start..own_end);
+        operation_start = own_end;
         program.intervals.push(CutterInterval {
             range: cursor..end,
             number: None,
@@ -368,6 +402,7 @@ fn convert_material_trace(
     Ok(MaterialProgram {
         segments,
         intervals,
+        operation_ranges: Vec::new(),
     })
 }
 
@@ -1120,6 +1155,10 @@ mod tests {
         assert_eq!(a.intervals(), b.intervals());
         assert_eq!(a.intervals()[0].range, 0..3);
         assert_eq!(a.intervals()[1].range, 3..5);
+        assert_eq!(a.operation_range(0), Some(0..2));
+        assert_eq!(a.operation_range(1), Some(2..5));
+        assert_eq!(a.operation_range(0), b.operation_range(0));
+        assert_eq!(a.operation_range(1), b.operation_range(1));
         assert_eq!(a.intervals()[0].cutter, cutters[0]);
         assert_eq!(a.intervals()[1].cutter, cutters[1]);
         for (x, y) in a.segments().iter().zip(b.segments()) {

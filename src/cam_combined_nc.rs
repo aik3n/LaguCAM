@@ -71,7 +71,7 @@ impl BatchSimulationStamp {
             operations.push(BatchOperationStamp {
                 index,
                 kind: operation.kind.clone(),
-                toolpath_id: operation.toolpath_id,
+                toolpath_id: panel.nc_result_id(index),
                 signature,
                 tool_number: operation.tool_number,
             });
@@ -84,6 +84,34 @@ impl BatchSimulationStamp {
             limit,
             operations,
         })
+    }
+
+    /// Compare only complete preceding operations. The selected operation and
+    /// its incoming link have not been executed at this material boundary.
+    pub(crate) fn covers_prefix(&self, other: &Self) -> bool {
+        self.profile == other.profile && self.operations.starts_with(&other.operations)
+    }
+    /// Solo metadatos: no se genera NC ni se recorre la trayectoria.
+    pub(crate) fn input_boundary(
+        &self,
+        project: &Project,
+        panel: &TestParallelPanel,
+        library: &ToolLibrary,
+        post: &PostUi,
+        index: usize,
+    ) -> Option<usize> {
+        let profiles = post.profiles_for_export();
+        let profile = profiles.first()?;
+        if profile != &self.profile {
+            return None;
+        }
+        let previous = index.checked_sub(1)?;
+        let current = Self::capture(project, panel, library, profile, Some(previous)).ok()?;
+        if current.operations.iter().any(|op| op.toolpath_id.is_none()) {
+            return None;
+        }
+        self.covers_prefix(&current)
+            .then_some(current.operations.len())
     }
 
     pub(crate) fn is_current(

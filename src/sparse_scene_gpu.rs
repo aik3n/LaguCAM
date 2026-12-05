@@ -113,6 +113,7 @@ pub struct GpuSurface {
     u_scale_z: glow::UniformLocation,
     u_top_rel: glow::UniformLocation,
     u_mode: glow::UniformLocation,
+    u_input_color: glow::UniformLocation,
     uploaded_id: u64,
     tile_grid: [usize; 2],
     detail_tiles: Vec<u8>,
@@ -168,7 +169,7 @@ void main(){
         pixel = min(pixel, u_grid - ivec2(1));
         z = texelFetch(u_heights, pixel, 0).r;
     } else {
-        // Paredes laterales continuas del bruto.
+        // Paredes laterales y contorno real del material de entrada.
         int nx = u_grid.x - 1;
         int ny = u_grid.y - 1;
         int edge = gl_InstanceID;
@@ -183,13 +184,21 @@ void main(){
         } else {
             a = ivec2(0, edge - (2 * nx + ny)); b = a + ivec2(0, 1);
         }
-        pixel = (vid == 1 || vid == 2 || vid == 4) ? b : a;
-        z = (vid == 2 || vid == 4 || vid == 5)
-            ? 0.0 : texelFetch(u_heights, pixel, 0).r;
+        if (u_mode == 2) {
+            pixel = (vid == 1 || vid == 2 || vid == 4) ? b : a;
+            z = (vid == 2 || vid == 4 || vid == 5)
+                ? 0.0 : texelFetch(u_heights, pixel, 0).r;
+        } else if (u_mode == 5) {
+            pixel = ivec2((gl_InstanceID % 2)*nx, (gl_InstanceID / 2)*ny);
+            z = gl_VertexID == 0 ? 0.0 : texelFetch(u_heights, pixel, 0).r;
+        } else {
+            pixel = gl_VertexID == 0 ? a : b;
+            z = u_mode == 4 ? 0.0 : texelFetch(u_heights, pixel, 0).r;
+        }
     }
     v_pos = vec3(u_origin_xy + vec2(pixel)*u_step_xy,
                  u_base_z + z*u_scale_z);
-    v_wall = u_mode == 2 ? 1.0 : 0.0;
+    v_wall = u_mode >= 3 ? 2.0 : (u_mode == 2 ? 1.0 : 0.0);
     v_cut = z < u_top_rel - 0.000001 ? 1.0 : 0.0;
     gl_Position = u_mvp * vec4(v_pos, 1.0);
 }"#,
@@ -200,8 +209,13 @@ void main(){
 in vec3 v_pos;
 in float v_cut;
 in float v_wall;
+uniform vec4 u_input_color;
 out vec4 fragColor;
 void main(){
+    if (u_input_color.a >= 0.0 && v_wall > 1.5) {
+        fragColor = u_input_color;
+        return;
+    }
     vec3 cross_normal = cross(dFdx(v_pos), dFdy(v_pos));
     float len = length(cross_normal);
     vec3 normal = len > 1.e-12 ? cross_normal / len : vec3(0.0,0.0,1.0);
@@ -211,7 +225,9 @@ void main(){
     vec3 cut = vec3(0.20,0.65,0.83);
     vec3 color = v_wall > 0.5 ? vec3(0.32,0.39,0.43)
         : mix(wood, cut, clamp(v_cut, 0.0, 1.0));
-    fragColor = vec4(color * (0.45 + 0.55*light),1.0);
+    fragColor = u_input_color.a >= 0.0
+        ? vec4(u_input_color.rgb * (0.65 + 0.35*light), u_input_color.a)
+        : vec4(color * (0.45 + 0.55*light),1.0);
 }"#,
             );
             gl.compile_shader(vs);
@@ -253,6 +269,7 @@ void main(){
             let u_scale_z = uniform("u_scale_z")?;
             let u_top_rel = uniform("u_top_rel")?;
             let u_mode = uniform("u_mode")?;
+            let u_input_color = uniform("u_input_color")?;
             let vao = gl.create_vertex_array()?;
             let ebo = gl.create_buffer()?;
             let heights = gl.create_texture()?;
@@ -321,6 +338,7 @@ void main(){
                 u_scale_z,
                 u_top_rel,
                 u_mode,
+                u_input_color,
                 uploaded_id: 0,
                 tile_grid: [0, 0],
                 detail_tiles: Vec::new(),
@@ -329,6 +347,47 @@ void main(){
     }
 
     pub fn paint(&mut self, gl: &glow::Context, surface: &Surface, mvp: &glam::Mat4) {
+        self.paint_impl(gl, surface, mvp, None);
+    }
+
+    pub(crate) fn paint_input(
+        &mut self,
+        gl: &glow::Context,
+        surface: &Surface,
+        mvp: &glam::Mat4,
+        rgb: [f32; 3],
+        display: crate::project::display::StockDisplay,
+    ) -> bool {
+        unsafe {
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LEQUAL);
+            gl.depth_mask(false);
+            gl.disable(glow::CULL_FACE);
+            gl.enable(glow::BLEND);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        let ok = self.paint_impl(gl, surface, mvp, Some((rgb, display)));
+        unsafe {
+            gl.depth_mask(true);
+            gl.disable(glow::DEPTH_TEST);
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            );
+        }
+        ok
+    }
+
+    fn paint_impl(
+        &mut self,
+        gl: &glow::Context,
+        surface: &Surface,
+        mvp: &glam::Mat4,
+        input: Option<([f32; 3], crate::project::display::StockDisplay)>,
+    ) -> bool {
         unsafe {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.active_texture(glow::TEXTURE0);
@@ -337,7 +396,8 @@ void main(){
                 let max_tex = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE);
                 if surface.cells[0] as i32 > max_tex || surface.cells[1] as i32 > max_tex {
                     eprintln!("LaguCAM: alturas exceden limite de textura OpenGL {max_tex}");
-                    return;
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    return false;
                 }
                 let initial = vec![surface.top_rel; surface.cells[0] * surface.cells[1]];
                 gl.tex_image_2d(
@@ -459,41 +519,55 @@ void main(){
             gl.bind_texture(glow::TEXTURE_2D, Some(self.mask));
             gl.bind_vertex_array(Some(self.vao));
 
-            gl.uniform_1_i32(Some(&self.u_mode), 0);
-            gl.draw_arrays_instanced(
-                glow::TRIANGLES,
-                0,
-                6,
-                (self.tile_grid[0] * self.tile_grid[1]) as i32,
-            );
+            let (rgb, alpha) = input.map_or(([0.0; 3], -1.0), |(rgb, d)| (rgb, d.opacity()));
+            gl.uniform_4_f32(Some(&self.u_input_color), rgb[0], rgb[1], rgb[2], alpha);
+            if input.is_none_or(|(_, d)| d.mode.has_faces() && d.opacity_percent > 0) {
+                gl.uniform_1_i32(Some(&self.u_mode), 0);
+                gl.draw_arrays_instanced(
+                    glow::TRIANGLES,
+                    0,
+                    6,
+                    (self.tile_grid[0] * self.tile_grid[1]) as i32,
+                );
 
-            gl.uniform_1_i32(Some(&self.u_mode), 1);
-            for ty in 0..self.tile_grid[1] {
-                for tx in 0..self.tile_grid[0] {
-                    if self.detail_tiles[ty * self.tile_grid[0] + tx] == 0 {
-                        continue;
+                gl.uniform_1_i32(Some(&self.u_mode), 1);
+                for ty in 0..self.tile_grid[1] {
+                    for tx in 0..self.tile_grid[0] {
+                        if self.detail_tiles[ty * self.tile_grid[0] + tx] == 0 {
+                            continue;
+                        }
+                        gl.uniform_2_i32(
+                            Some(&self.u_tile_origin),
+                            (tx * TILE) as i32,
+                            (ty * TILE) as i32,
+                        );
+                        gl.draw_elements(
+                            glow::TRIANGLES,
+                            (TILE * TILE * 6) as i32,
+                            glow::UNSIGNED_INT,
+                            0,
+                        );
                     }
-                    gl.uniform_2_i32(
-                        Some(&self.u_tile_origin),
-                        (tx * TILE) as i32,
-                        (ty * TILE) as i32,
-                    );
-                    gl.draw_elements(
-                        glow::TRIANGLES,
-                        (TILE * TILE * 6) as i32,
-                        glow::UNSIGNED_INT,
-                        0,
-                    );
                 }
-            }
 
-            gl.uniform_1_i32(Some(&self.u_mode), 2);
-            gl.draw_arrays_instanced(
-                glow::TRIANGLES,
-                0,
-                6,
-                (2 * ((surface.cells[0] - 1) + (surface.cells[1] - 1))) as i32,
-            );
+                gl.uniform_1_i32(Some(&self.u_mode), 2);
+                gl.draw_arrays_instanced(
+                    glow::TRIANGLES,
+                    0,
+                    6,
+                    (2 * ((surface.cells[0] - 1) + (surface.cells[1] - 1))) as i32,
+                );
+            }
+            if input.is_some_and(|(_, d)| d.mode.has_edges()) {
+                gl.uniform_4_f32(Some(&self.u_input_color), rgb[0], rgb[1], rgb[2], 1.0);
+                let edges = (2 * ((surface.cells[0] - 1) + (surface.cells[1] - 1))) as i32;
+                for mode in [3, 4] {
+                    gl.uniform_1_i32(Some(&self.u_mode), mode);
+                    gl.draw_arrays_instanced(glow::LINES, 0, 2, edges);
+                }
+                gl.uniform_1_i32(Some(&self.u_mode), 5);
+                gl.draw_arrays_instanced(glow::LINES, 0, 2, 4);
+            }
             gl.bind_vertex_array(None);
             gl.use_program(None);
             gl.active_texture(glow::TEXTURE1);
@@ -501,6 +575,7 @@ void main(){
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
+        true
     }
 
     pub fn destroy(self, gl: &glow::Context) {

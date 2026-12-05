@@ -2,6 +2,10 @@
 //! comparación de profundidad y sin escribir sobre el depth buffer del STL.
 //! No modifica los VBO de la malla ni las coordenadas reales de proyecto.
 use crate::project::{Project, display::StockDisplay};
+use crate::sparse_scene_gpu::{GpuSurface, Surface};
+
+const INPUT_GREEN: [f32; 3] = [0.26, 0.72, 0.38];
+const INPUT_YELLOW: [f32; 3] = [0.94, 0.80, 0.18];
 use eframe::glow;
 use glam::Vec3;
 use glow::HasContext as _;
@@ -12,6 +16,7 @@ pub struct StockGeometry {
     faces: [f32; 108], // 12 triángulos, 3 vértices, 3 coordenadas
     edges: [f32; 72],  // 12 aristas, 2 vértices, 3 coordenadas
     display: StockDisplay,
+    input_status: Option<bool>,
 }
 
 impl StockGeometry {
@@ -84,7 +89,12 @@ impl StockGeometry {
             faces,
             edges,
             display: project.stock_display,
+            input_status: None,
         })
+    }
+    pub(crate) fn with_input_status(mut self, status: Option<bool>) -> Self {
+        self.input_status = status;
+        self
     }
 }
 
@@ -106,6 +116,7 @@ pub struct StockRenderer {
     vbo: glow::Buffer,
     u_mvp: glow::UniformLocation,
     u_color: glow::UniformLocation,
+    input_gpu: Option<Result<GpuSurface, String>>,
 }
 
 impl StockRenderer {
@@ -197,12 +208,19 @@ void main() { out_color = u_color; }
                 vbo,
                 u_mvp,
                 u_color,
+                input_gpu: None,
             })
         }
     }
 
     /// El render de malla ya ha escrito su profundidad; no la limpiamos ni la reemplazamos.
-    pub fn paint(&mut self, gl: &glow::Context, geometry: Option<&StockGeometry>, camera: Camera) {
+    pub fn paint(
+        &mut self,
+        gl: &glow::Context,
+        geometry: Option<&StockGeometry>,
+        input: Option<&Surface>,
+        camera: Camera,
+    ) {
         let Some(geometry) = geometry else {
             return;
         };
@@ -214,7 +232,21 @@ void main() { out_color = u_color; }
             camera.pan,
             camera.projection,
         );
-        let rgb = geometry.display.color.rgb();
+        let mut rgb = match geometry.input_status {
+            Some(true) => INPUT_GREEN,
+            Some(false) => INPUT_YELLOW,
+            None => geometry.display.color.rgb(),
+        };
+        if let Some(surface) = input {
+            let gpu = self.input_gpu.get_or_insert_with(|| GpuSurface::new(gl));
+            if let Ok(gpu) = gpu {
+                if gpu.paint_input(gl, surface, &mvp, INPUT_GREEN, geometry.display) {
+                    return;
+                }
+            }
+            // Si el render no soporta la rejilla, nunca mostrar un bruto verde falso.
+            rgb = INPUT_YELLOW;
+        }
         unsafe {
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
@@ -277,7 +309,10 @@ void main() { out_color = u_color; }
         }
     }
 
-    pub fn destroy(&self, gl: &glow::Context) {
+    pub fn destroy(&mut self, gl: &glow::Context) {
+        if let Some(Ok(gpu)) = self.input_gpu.take() {
+            gpu.destroy(gl);
+        }
         unsafe {
             gl.delete_buffer(self.vbo);
             gl.delete_vertex_array(self.vao);

@@ -173,11 +173,8 @@ impl ValidatedPlaybackProgram {
             .map(|i| self.0.intervals()[i].cutter)
     }
 
-    pub fn interval_len(&self, operation: usize) -> Option<usize> {
-        self.0
-            .intervals()
-            .get(operation)
-            .map(|span| span.range.len())
+    pub fn operation_len(&self, operation: usize) -> Option<usize> {
+        self.0.operation_range(operation).map(|range| range.len())
     }
 }
 
@@ -708,7 +705,7 @@ pub enum MaterialCacheDomain {
 }
 
 /// The caller fingerprints the immutable setup and the exact operation inputs.
-/// In NC mode this includes the interpreted motions and their outgoing links;
+/// In NC mode this includes the interpreted motions and their incoming links;
 /// in CAM mode it includes neutral planned motions. Never use a tree index,
 /// name, visibility flag or T/M6 alone as an identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -801,6 +798,55 @@ impl MaterialPrefixCache {
         self.config = config;
         self.context = context;
         Ok(common)
+    }
+
+    /// Read a verified shorter view without dropping the longer ordered cache.
+    pub fn matches_nc_prefix(
+        &self,
+        config: SparseConfig,
+        context: MaterialCacheContext,
+        keys: &[MaterialOperationKey],
+    ) -> bool {
+        self.context == context
+            && context.domain == MaterialCacheDomain::Nc
+            && self.config.stock == config.stock
+            && self.config.spacing_mm == config.spacing_mm
+            && self.config.cutter == config.cutter
+            && self.config.checkpoint_every == config.checkpoint_every
+            && self.config.max_checkpoints == config.max_checkpoints
+            && self.config.height_budget_mib == config.height_budget_mib
+            && self.keys.starts_with(keys)
+    }
+
+    /// Publish only a complete local playback of the synchronized operation.
+    /// The caller verifies the exact immutable NC program and its provenance.
+    pub fn publish_completed_playback(
+        &mut self,
+        completed: usize,
+        key: MaterialOperationKey,
+        move_count: usize,
+        field: &SparseMaterial,
+    ) -> bool {
+        if self.context.domain != MaterialCacheDomain::Nc
+            || completed == 0
+            || self.keys.get(completed - 1) != Some(&key)
+            || move_count == 0
+            || field.cursor != move_count as f64
+            || field.operation_mode
+            || field.playback_base.is_none()
+            || field.config.stock != self.config.stock
+            || field.config.spacing_mm != self.config.spacing_mm
+        {
+            return false;
+        }
+        if self
+            .prefixes
+            .iter()
+            .any(|entry| entry.completed == completed)
+        {
+            return true;
+        }
+        self.retain_boundary(completed, field)
     }
 
     pub fn retained_height_bytes(&self) -> usize {
@@ -902,8 +948,8 @@ impl MaterialPrefixCache {
         let spans = program.intervals();
         let segments = program.segments();
         if self.context.domain != MaterialCacheDomain::Nc
-            || spans.len() != self.keys.len()
-            || completed > spans.len()
+            || program.operation_count() > self.keys.len()
+            || completed > program.operation_count()
         {
             return Err("Programa incompatible con la cache NC sincronizada".into());
         }
@@ -923,33 +969,43 @@ impl MaterialPrefixCache {
         }
         let start = self.nearest_prefix(completed).ok_or("Limite NC invalido")?;
         let mut field = self.restore(start)?.ok_or("Prefijo NC no disponible")?;
-        let total = if completed == 0 {
-            0
-        } else {
-            spans[completed - 1].range.end
-        };
-        let offset = if start == 0 {
-            0
-        } else {
-            spans[start - 1].range.end
-        };
-        progress.store(offset, Ordering::Relaxed);
-        for (index, span) in spans.iter().enumerate().take(completed).skip(start) {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Operacion cancelada".into());
+        let boundary = |n: usize| -> Result<usize, String> {
+            if n == 0 {
+                Ok(0)
+            } else {
+                program
+                    .operation_range(n - 1)
+                    .map(|range| range.end)
+                    .ok_or_else(|| "Limite NC fuera de rango".into())
             }
-            let local = AtomicUsize::new(0);
-            field.apply_operation_with_cutter(
-                span.cutter,
-                &segments[span.range.clone()],
-                cancel,
-                &local,
-            )?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Operacion cancelada".into());
+        };
+        let total = boundary(completed)?;
+        progress.store(boundary(start)?, Ordering::Relaxed);
+        for index in start..completed {
+            let range = program
+                .operation_range(index)
+                .ok_or("Operacion NC fuera de rango")?;
+            // The incoming transition can belong to the previous cutter.
+            // Publish only after every cutter subrange of this operation succeeds.
+            let mut cursor = range.start;
+            for span in spans {
+                let a = range.start.max(span.range.start);
+                let b = range.end.min(span.range.end);
+                if a >= b {
+                    continue;
+                }
+                if a != cursor || cancel.load(Ordering::Relaxed) {
+                    return Err("Intervalo NC incompleto o cancelado".into());
+                }
+                let local = AtomicUsize::new(0);
+                field.apply_operation_with_cutter(span.cutter, &segments[a..b], cancel, &local)?;
+                cursor = b;
+                progress.store(b, Ordering::Relaxed);
+            }
+            if cursor != range.end || cancel.load(Ordering::Relaxed) {
+                return Err("Operacion NC incompleta o cancelada".into());
             }
             self.retain_boundary(index + 1, &field);
-            progress.store(span.range.end, Ordering::Relaxed);
         }
         progress.store(total, Ordering::Relaxed);
         Ok(field)
@@ -3342,22 +3398,21 @@ impl SparseMaterial {
     /// Local cursor zero is the selected operation's input boundary, not the
     /// beginning of the combined NC. The program and its cutter provenance
     /// remain shared; no large movement vector is copied.
-    pub fn seek_program_interval(
+    pub fn seek_program_operation(
         &mut self,
         program: &ValidatedPlaybackProgram,
         operation: usize,
         target: f64,
     ) -> Result<(), String> {
-        let span = program
+        let range = program
             .0
-            .intervals()
-            .get(operation)
+            .operation_range(operation)
             .ok_or("Operacion NC fuera de rango")?;
         self.seek_impl(
-            &program.0.segments()[span.range.clone()],
+            &program.0.segments()[range.clone()],
             target,
             false,
-            Some((program, span.range.start)),
+            Some((program, range.start)),
         )
     }
 
@@ -5352,6 +5407,14 @@ mod tests {
 
     // Build the same internal CAM program with or without CNC tool requests.
     fn playback_cam_program(with_m6: bool, cutters: &[CutterSpec]) -> Arc<MaterialProgram> {
+        playback_cam_program_at_clearance(with_m6, cutters, 8.0)
+    }
+
+    fn playback_cam_program_at_clearance(
+        with_m6: bool,
+        cutters: &[CutterSpec],
+        clearance: f64,
+    ) -> Arc<MaterialProgram> {
         use crate::cam_contract::ConfiguredCuttingConditions;
         use crate::nc_post::{
             PostBatchOperation, PostMove, PostProcessorProfile, PostToolChange,
@@ -5362,7 +5425,7 @@ mod tests {
             [
                 PostMove {
                     kind: PlannedMoveKind::Approach,
-                    from_work_mm: [2., y, 8.],
+                    from_work_mm: [2., y, clearance],
                     to_work_mm: [2., y, z],
                     pass_index: 0,
                 },
@@ -5375,7 +5438,7 @@ mod tests {
                 PostMove {
                     kind: PlannedMoveKind::Retract,
                     from_work_mm: [18., y, z],
-                    to_work_mm: [18., y, 8.],
+                    to_work_mm: [18., y, clearance],
                     pass_index: 0,
                 },
             ]
@@ -5397,13 +5460,13 @@ mod tests {
                     moves_work_mm: &a,
                     conditions,
                     tool_number: with_m6.then_some(1),
-                    clearance_z_work_mm: 8.,
+                    clearance_z_work_mm: clearance,
                 },
                 PostBatchOperation {
                     moves_work_mm: &b,
                     conditions,
                     tool_number: with_m6.then_some(2),
-                    clearance_z_work_mm: 8.,
+                    clearance_z_work_mm: clearance,
                 },
             ],
         )
@@ -5548,10 +5611,12 @@ mod tests {
                 .unwrap();
             let mut local = entry.into_playback_base(ball).unwrap();
             let validated = ValidatedPlaybackProgram::new(Arc::clone(&program)).unwrap();
-            let start = program.intervals()[1].range.start as f64;
-            let length = validated.interval_len(1).unwrap() as f64;
+            let start = program.operation_range(1).unwrap().start as f64;
+            let length = validated.operation_len(1).unwrap() as f64;
+            assert!(start < program.intervals()[1].range.start as f64);
+            assert!(!cache.publish_completed_playback(2, [2; 32], length as usize, &local));
             for target in [0.0, 1.5, length, 0.0, length / 2.0, length] {
-                local.seek_program_interval(&validated, 1, target).unwrap();
+                local.seek_program_operation(&validated, 1, target).unwrap();
                 let mut reference = SparseMaterial::new(cfg).unwrap();
                 reference.seek_program(&validated, start + target).unwrap();
                 for y in 0..local.cells[1] {
@@ -5567,10 +5632,90 @@ mod tests {
             }
             assert!(
                 local
-                    .seek_program_interval(&validated, 1, length + 1.0)
+                    .seek_program_operation(&validated, 1, length + 1.0)
                     .is_err()
             );
             assert!(cache.restore(1).unwrap().is_some());
+            assert!(cache.publish_completed_playback(2, [2; 32], length as usize, &local));
+            let published = cache.restore(2).unwrap().unwrap();
+            let mut direct = SparseMaterial::new(cfg).unwrap();
+            direct
+                .calculate_final_program(&program, &cancel, &progress)
+                .unwrap();
+            for y in 0..local.cells[1] {
+                for x in 0..local.cells[0] {
+                    assert!(
+                        (published.height_at(x, y).unwrap() - direct.height_at(x, y).unwrap())
+                            .abs()
+                            <= 1e-5
+                    );
+                }
+            }
+            assert!(cache.matches_nc_prefix(cfg, context, &[[1; 32]]));
+            assert!(!cache.matches_nc_prefix(cfg, context, &[[9; 32]]));
+        }
+    }
+
+    #[test]
+    fn incoming_nc_link_changes_destination_not_preceding_boundary() {
+        let cfg = config(CutterShape::Flat, 0.125);
+        let ball = CutterSpec {
+            shape: CutterShape::Ball,
+            diameter_mm: 1.0,
+            ..cfg.cutter
+        };
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let context = prefix_context(MaterialCacheDomain::Nc);
+        for with_m6 in [false, true] {
+            let program = playback_cam_program_at_clearance(with_m6, &[cfg.cutter, ball], 6.0);
+            let validated = ValidatedPlaybackProgram::new(Arc::clone(&program)).unwrap();
+            let range = program.operation_range(1).unwrap();
+            assert_eq!(program.operation_range(0).unwrap().end, range.start);
+            assert!(range.start < program.intervals()[1].range.start);
+            assert_eq!(validated.cutter_at(range.start as f64), Some(cfg.cutter));
+            let mut cache = MaterialPrefixCache::new(cfg, context, 16, 8).unwrap();
+            cache
+                .synchronize(cfg, context, &[[1; 32], [2; 32]])
+                .unwrap();
+            let previous = cache
+                .resolve_nc_prefix(&program, 1, &cancel, &progress)
+                .unwrap();
+            // XY=(10,8.25), 0.72 mm from the diagonal incoming link: within
+            // the flat radius 1 mm, outside the new ball radius 0.5 mm.
+            let (ix, iy) = (80, 66);
+            assert_eq!(previous.height_at(ix, iy), Some(8.0));
+            let mut local = previous.into_playback_base(ball).unwrap();
+            let length = range.len();
+            local.seek_program_operation(&validated, 1, 1.0).unwrap();
+            assert_eq!(local.height_at(ix, iy), Some(6.0));
+            assert!(!cache.publish_completed_playback(2, [2; 32], length, &local));
+            local
+                .seek_program_operation(&validated, 1, length as f64)
+                .unwrap();
+            assert!(!cache.publish_completed_playback(2, [9; 32], length, &local));
+            assert!(cache.publish_completed_playback(2, [2; 32], length, &local));
+            let published = cache.restore(2).unwrap().unwrap();
+            assert_eq!(published.height_at(ix, iy), Some(6.0));
+            assert_eq!(
+                cache.restore(1).unwrap().unwrap().height_at(ix, iy),
+                Some(8.0)
+            );
+            local.seek_program_operation(&validated, 1, 0.0).unwrap();
+            assert_eq!(local.height_at(ix, iy), Some(8.0));
+            let mut direct = SparseMaterial::new(cfg).unwrap();
+            direct
+                .calculate_final_program(&program, &cancel, &progress)
+                .unwrap();
+            for y in 0..direct.cells[1] {
+                for x in 0..direct.cells[0] {
+                    assert!(
+                        (published.height_at(x, y).unwrap() - direct.height_at(x, y).unwrap())
+                            .abs()
+                            <= 1e-5
+                    );
+                }
+            }
         }
     }
 

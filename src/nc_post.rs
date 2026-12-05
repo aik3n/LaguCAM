@@ -232,6 +232,8 @@ pub struct NcOperationSpan {
     pub operation_index: usize,
     pub lines: std::ops::Range<usize>,
     pub motion_count: usize,
+    /// Number of this operation's own motions, excluding the outgoing link.
+    pub own_motion_count: usize,
 }
 
 /// The text and provenance are produced together by the same emitter.
@@ -693,6 +695,7 @@ fn emit_plan(
                 operation_index: i,
                 lines: first_motion_line..output.physical_lines + 1,
                 motion_count: operation.moves_work_mm.len(),
+                own_motion_count: operation.moves_work_mm.len(),
             });
         }
     }

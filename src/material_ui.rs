@@ -32,11 +32,24 @@ use std::{
     time::Duration,
 };
 
+/// La procedencia se publica bajo el mismo bloqueo que los prefijos NC.
+pub(crate) struct NcPrefixState {
+    pub cache: MaterialPrefixCache,
+    pub stamp: Arc<crate::cam_combined_nc::BatchSimulationStamp>,
+    pub context: MaterialCacheContext,
+    pub spacing_mm: f64,
+}
+
 enum MaterialResult {
     Dense(MaterialHeightfield),
     Sparse(SparseMaterial, Vec<CutSegment>),
     BatchProgressive(SparseMaterial, Arc<MaterialProgram>),
-    LocalProgressive(SparseMaterial, Arc<MaterialProgram>, usize),
+    LocalProgressive(
+        SparseMaterial,
+        Arc<MaterialProgram>,
+        usize,
+        crate::sparse_runtime::CompletedPlayback,
+    ),
 }
 
 struct MaterialJob {
@@ -158,29 +171,11 @@ impl MaterialUi {
         self.start_impl(project, library, trace, true)
     }
 
-    /// Final accumulated NC: the program already owns resolved cutter intervals.
-    /// No single-tool snapshot is used; the parent session owns all dependencies.
-    pub(crate) fn prepare_batch_final(
-        &mut self,
-        project: &Project,
-        program: Arc<MaterialProgram>,
-    ) -> Result<(), String> {
-        self.prepare_batch(project, program, true)
-    }
-
+    /// Progressive playback of the full batch, from the original stock.
     pub(crate) fn prepare_batch_progressive(
         &mut self,
         project: &Project,
         program: Arc<MaterialProgram>,
-    ) -> Result<(), String> {
-        self.prepare_batch(project, program, false)
-    }
-
-    fn prepare_batch(
-        &mut self,
-        project: &Project,
-        program: Arc<MaterialProgram>,
-        final_only: bool,
     ) -> Result<(), String> {
         self.clear();
         let stock = project.stock.as_ref().ok_or("Define un bruto")?;
@@ -201,18 +196,17 @@ impl MaterialUi {
         self.selected_tool_id = None;
         self.use_sparse = true;
         self.visible = true;
-        self.final_only = final_only;
+        self.final_only = false;
         let spacing_mm = self.spacing_mm;
         let budget_mib = self.history_budget_mib;
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicUsize::new(0));
         let worker_cancel = Arc::clone(&cancel);
-        let worker_progress = Arc::clone(&progress);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new().name("lagucam-heightfield-batch".into())
             .spawn(move || {
                 let result = (|| -> Result<MaterialResult, String> {
-                    let mut field = SparseMaterial::new(SparseConfig {
+                    let field = SparseMaterial::new(SparseConfig {
                         stock: stock_spec, cutter, spacing_mm, checkpoint_every: 25,
                         max_checkpoints: 4, height_budget_mib: budget_mib,
                     })?;
@@ -224,12 +218,7 @@ impl MaterialUi {
                     if worker_cancel.load(Ordering::Relaxed) {
                         return Err("Calculo cancelado".into());
                     }
-                    if final_only {
-                        field.calculate_final_program(&program, &worker_cancel, &worker_progress)?;
-                        Ok(MaterialResult::Sparse(field, Vec::new()))
-                    } else {
-                        Ok(MaterialResult::BatchProgressive(field, program))
-                    }
+                    Ok(MaterialResult::BatchProgressive(field, program))
                 })();
                 let _ = tx.send(result);
             }).map_err(|error| format!("No se pudo iniciar simulacion: {error}"))?;
@@ -239,12 +228,7 @@ impl MaterialUi {
             progress,
             total,
         });
-        self.message = if final_only {
-            "Calculando material acumulado desde el NC definitivo"
-        } else {
-            "Preparando reproduccion multiherramienta"
-        }
-        .into();
+        self.message = "Preparando reproduccion multiherramienta".into();
         Ok(())
     }
 
@@ -256,7 +240,8 @@ impl MaterialUi {
         project: &Project,
         program: Arc<MaterialProgram>,
         operation: usize,
-        cache: Arc<std::sync::Mutex<Option<MaterialPrefixCache>>>,
+        cache: Arc<std::sync::Mutex<Option<NcPrefixState>>>,
+        stamp: crate::cam_combined_nc::BatchSimulationStamp,
         context: MaterialCacheContext,
         keys: Vec<MaterialOperationKey>,
         final_only: bool,
@@ -265,15 +250,14 @@ impl MaterialUi {
             .intervals()
             .get(operation)
             .ok_or("Operacion NC fuera de rango")?;
-        if keys.len() != program.intervals().len() {
+        if keys.len() != program.operation_count() {
             return Err("Procedencia NC incompleta".into());
         }
         let cutter = span.cutter;
-        let total = if final_only {
-            span.range.end
-        } else {
-            span.range.start
-        };
+        let range = program
+            .operation_range(operation)
+            .ok_or("Operacion NC fuera de rango")?;
+        let total = if final_only { range.end } else { range.start };
         let stock = project.stock.as_ref().ok_or("Define un bruto")?;
         let stock_spec = StockBox {
             min_mm: stock.min,
@@ -317,18 +301,32 @@ impl MaterialUi {
                         return Err("Calculo cancelado".into());
                     }
                     let mut guard = cache.lock().map_err(|_| "Cache de material bloqueada")?;
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return Err("Calculo cancelado".into());
+                    }
                     if guard.is_none() {
-                        *guard = Some(MaterialPrefixCache::new(
-                            config,
+                        let mut initial =
+                            MaterialPrefixCache::new(config, context, retention_mib, 32)?;
+                        initial.synchronize(config, context, &keys)?;
+                        *guard = Some(NcPrefixState {
+                            cache: initial,
+                            stamp: Arc::new(stamp.clone()),
                             context,
-                            retention_mib,
-                            32,
-                        )?);
+                            spacing_mm: config.spacing_mm,
+                        });
+                    } else if let Some(state) = guard.as_mut() {
+                        if !state.stamp.covers_prefix(&stamp)
+                            || !state.cache.matches_nc_prefix(config, context, &keys)
+                        {
+                            state.cache.synchronize(config, context, &keys)?;
+                            state.stamp = Arc::new(stamp);
+                            state.context = context;
+                            state.spacing_mm = config.spacing_mm;
+                        }
                     }
                     let current = guard.as_mut().ok_or("Cache NC ausente")?;
-                    current.synchronize(config, context, &keys)?;
                     let boundary = if final_only { operation + 1 } else { operation };
-                    let field = current.resolve_nc_prefix(
+                    let field = current.cache.resolve_nc_prefix(
                         &program,
                         boundary,
                         &worker_cancel,
@@ -340,10 +338,29 @@ impl MaterialUi {
                     if final_only {
                         Ok(MaterialResult::Sparse(field, Vec::new()))
                     } else {
+                        let expected_stamp = Arc::clone(&current.stamp);
+                        let publication_cache = Arc::clone(&cache);
+                        let key = keys[operation];
+                        let length = range.len();
+                        let publish: crate::sparse_runtime::CompletedPlayback =
+                            Box::new(move |field| {
+                                if let Ok(mut guard) = publication_cache.lock()
+                                    && let Some(state) = guard.as_mut()
+                                    && Arc::ptr_eq(&state.stamp, &expected_stamp)
+                                {
+                                    state.cache.publish_completed_playback(
+                                        operation + 1,
+                                        key,
+                                        length,
+                                        field,
+                                    );
+                                }
+                            });
                         Ok(MaterialResult::LocalProgressive(
                             field.into_playback_base(cutter)?,
                             program,
                             operation,
+                            publish,
                         ))
                     }
                 })();
@@ -529,6 +546,10 @@ impl MaterialUi {
         Ok(Some(built))
     }
 
+    pub(crate) fn spacing_mm(&self) -> f64 {
+        self.spacing_mm
+    }
+
     /// Shared resolution control for both NC interfaces; callers rebuild material.
     pub fn spacing_selector(&mut self, ui: &mut egui::Ui) -> bool {
         let previous = self.spacing_mm;
@@ -697,13 +718,17 @@ impl MaterialUi {
                 self.message = "Simulacion 2.5D preparada (motor anterior).".into();
                 ctx.request_repaint();
             }
-            Some(Ok(Ok(MaterialResult::LocalProgressive(field, program, operation)))) => {
+            Some(Ok(Ok(MaterialResult::LocalProgressive(field, program, operation, publish)))) => {
                 self.job = None;
                 match field.fresh_playback_base().and_then(|initial| {
-                    SparseRuntime::new_batch_interval(field, program, operation)
+                    SparseRuntime::new_batch_operation(field, program, operation, publish)
                         .map(|runtime| (initial, runtime))
                 }) {
-                    Ok((initial, runtime)) => {
+                    Ok((mut initial, runtime)) => {
+                        // La GPU empieza con el bruto plano: publicar el estado de
+                        // entrada antes del primer movimiento, incluso en pausa.
+                        *self.sparse_pending.borrow_mut() = initial.take_dirty_regions();
+                        *self.sparse_cache.borrow_mut() = None;
                         self.sparse_field = Some(initial);
                         self.sparse_runtime = Some(runtime);
                         self.message = "Reproduccion desde material acumulado preparada".into();

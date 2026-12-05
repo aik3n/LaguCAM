@@ -408,6 +408,8 @@ impl NamedCamReport {
 
 #[derive(Debug)]
 struct Outcome {
+    // Identidad transitoria; no se persiste ni modifica el proyecto guardado.
+    result_id: u64,
     calculation_report: Option<CamCalculationReport>,
     toolpath: Toolpath,
     linked: PlannedToolpath,
@@ -1016,6 +1018,7 @@ fn finish_contact_path(
     let validation_secs = validation_start.elapsed().as_secs_f64();
     Ok((
         Outcome {
+            result_id: 0,
             calculation_report: None,
             toolpath,
             linked,
@@ -1428,6 +1431,11 @@ impl TestParallelPanel {
         }
         Some((&outcome.linked, outcome.conditions))
     }
+    pub(crate) fn nc_result_id(&self, index: usize) -> Option<u64> {
+        self.nc_result(index)?;
+        let id = self.results.get(&index)?.result_id;
+        (id != 0).then_some(id)
+    }
     /// Identidad exacta de la herramienta del calculo vigente.
     pub fn nc_tool_signature(&self, index: usize) -> Option<ToolSignature> {
         self.nc_result(index)?;
@@ -1776,6 +1784,9 @@ impl TestParallelPanel {
                         self.report_open = true;
                         self.report_copied = false;
                     }
+                    static NEXT_PATH_ID: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    outcome.result_id = NEXT_PATH_ID.fetch_add(1, Ordering::Relaxed);
                     self.results.insert(index, outcome);
                     self.result_provenances
                         .insert(index, job.provenance.clone());
@@ -3117,6 +3128,7 @@ mod library_sync_tests {
         panel.results.insert(
             index,
             Outcome {
+                result_id: 0,
                 calculation_report: None,
                 toolpath: Toolpath::default(),
                 linked: PlannedToolpath::default(),
@@ -3864,6 +3876,7 @@ mod validation_integration_tests {
         let linked = PlannedToolpath::from_toolpath(&toolpath, 4.0, 2.0, 10.0).unwrap();
         let validation = validate_planned_toolpath(&linked);
         Outcome {
+            result_id: 0,
             calculation_report: None,
             toolpath,
             linked,

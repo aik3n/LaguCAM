@@ -42,6 +42,8 @@ pub struct MaterialFrame {
     pub regions: Vec<MaterialRegion>,
 }
 
+pub(crate) type CompletedPlayback = Box<dyn FnOnce(&SparseMaterial) + Send + 'static>;
+
 pub struct SparseRuntime {
     desired: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
@@ -51,13 +53,13 @@ pub struct SparseRuntime {
 enum PlaybackInput {
     Single(Vec<CutSegment>),
     Batch(Arc<MaterialProgram>),
-    BatchInterval(Arc<MaterialProgram>, usize),
+    BatchOperation(Arc<MaterialProgram>, usize),
 }
 
 enum ValidatedInput {
     Single(ValidatedPlaybackSegments),
     Batch(ValidatedPlaybackProgram),
-    BatchInterval(ValidatedPlaybackProgram, usize),
+    BatchOperation(ValidatedPlaybackProgram, usize),
 }
 
 impl ValidatedInput {
@@ -65,12 +67,12 @@ impl ValidatedInput {
         match input {
             PlaybackInput::Single(s) => ValidatedPlaybackSegments::new(s).map(Self::Single),
             PlaybackInput::Batch(p) => ValidatedPlaybackProgram::new(p).map(Self::Batch),
-            PlaybackInput::BatchInterval(p, operation) => {
+            PlaybackInput::BatchOperation(p, operation) => {
                 let validated = ValidatedPlaybackProgram::new(p)?;
-                if validated.interval_len(operation).is_none() {
+                if validated.operation_len(operation).is_none() {
                     return Err("Operacion NC fuera de rango".into());
                 }
-                Ok(Self::BatchInterval(validated, operation))
+                Ok(Self::BatchOperation(validated, operation))
             }
         }
     }
@@ -78,38 +80,55 @@ impl ValidatedInput {
         match self {
             Self::Single(s) => s.contains_cursor(cursor),
             Self::Batch(p) => p.contains_cursor(cursor),
-            Self::BatchInterval(p, i) => p
-                .interval_len(*i)
+            Self::BatchOperation(p, i) => p
+                .operation_len(*i)
                 .is_some_and(|len| cursor.is_finite() && (0.0..=len as f64).contains(&cursor)),
+        }
+    }
+    fn local_complete(&self, cursor: f64) -> bool {
+        match self {
+            Self::BatchOperation(p, i) => {
+                p.operation_len(*i).is_some_and(|len| cursor == len as f64)
+            }
+            _ => false,
         }
     }
     fn seek(&self, field: &mut SparseMaterial, cursor: f64) -> Result<(), String> {
         match self {
             Self::Single(s) => field.seek_validated(s, cursor),
             Self::Batch(p) => field.seek_program(p, cursor),
-            Self::BatchInterval(p, i) => field.seek_program_interval(p, *i, cursor),
+            Self::BatchOperation(p, i) => field.seek_program_operation(p, *i, cursor),
         }
     }
 }
 
 impl SparseRuntime {
     pub fn new(field: SparseMaterial, segments: Vec<CutSegment>) -> Result<Self, String> {
-        Self::spawn(field, PlaybackInput::Single(segments))
+        Self::spawn(field, PlaybackInput::Single(segments), None)
     }
 
     pub fn new_batch(field: SparseMaterial, program: Arc<MaterialProgram>) -> Result<Self, String> {
-        Self::spawn(field, PlaybackInput::Batch(program))
+        Self::spawn(field, PlaybackInput::Batch(program), None)
     }
 
-    pub fn new_batch_interval(
+    pub(crate) fn new_batch_operation(
         field: SparseMaterial,
         program: Arc<MaterialProgram>,
         operation: usize,
+        completion: CompletedPlayback,
     ) -> Result<Self, String> {
-        Self::spawn(field, PlaybackInput::BatchInterval(program, operation))
+        Self::spawn(
+            field,
+            PlaybackInput::BatchOperation(program, operation),
+            Some(completion),
+        )
     }
 
-    fn spawn(mut field: SparseMaterial, input: PlaybackInput) -> Result<Self, String> {
+    fn spawn(
+        mut field: SparseMaterial,
+        input: PlaybackInput,
+        mut completion: Option<CompletedPlayback>,
+    ) -> Result<Self, String> {
         let desired = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel(2);
@@ -146,6 +165,9 @@ impl SparseRuntime {
                                 let forward = target > previous;
                                 let full_batch = forward && target == previous.floor() + batch as f64;
                                 previous = target;
+                                if segments.local_complete(target) && !stop.load(Ordering::Relaxed) {
+                                    if let Some(publish) = completion.take() { publish(&field); }
+                                }
                                 let regions = field.take_dirty_regions();
                                 let elapsed = tick.elapsed();
                                 // Do not inflate batch size on tiny requests or tune it on rewinds.

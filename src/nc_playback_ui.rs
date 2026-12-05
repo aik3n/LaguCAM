@@ -25,9 +25,7 @@ use cam_libre_visor::{
         NcTrace, NcUnits,
     },
     nc_interpreter::interpret_program,
-    sparse_material::{
-        MaterialCacheContext, MaterialCacheDomain, MaterialOperationKey, MaterialPrefixCache,
-    },
+    sparse_material::{MaterialCacheContext, MaterialCacheDomain, MaterialOperationKey},
 };
 use eframe::egui;
 use sha2::{Digest, Sha256};
@@ -39,10 +37,7 @@ use std::{
 
 /// NC-only cache identity. Tool requests (T/M6), operation names and path
 /// visibility are intentionally excluded: interpreted geometry is authoritative.
-fn material_cache_keys(
-    project: &Project,
-    program: &MaterialProgram,
-) -> (MaterialCacheContext, Vec<MaterialOperationKey>) {
+fn material_cache_context(project: &Project) -> MaterialCacheContext {
     let mut setup = Sha256::new();
     setup.update(
         format!(
@@ -62,29 +57,45 @@ fn material_cache_keys(
             setup.update(value.to_bits().to_le_bytes());
         }
     }
-    let mut keys = Vec::with_capacity(program.intervals().len());
-    for interval in program.intervals() {
+    MaterialCacheContext {
+        domain: MaterialCacheDomain::Nc,
+        setup: setup.finalize().into(),
+    }
+}
+
+fn material_cache_keys(
+    project: &Project,
+    program: &MaterialProgram,
+) -> (MaterialCacheContext, Vec<MaterialOperationKey>) {
+    let mut keys = Vec::with_capacity(program.operation_count());
+    for index in 0..program.operation_count() {
+        let range = program
+            .operation_range(index)
+            .expect("Procedencia NC validada");
         let mut hash = Sha256::new();
-        hash.update(format!("{:?}", interval.cutter).as_bytes());
-        for movement in &program.segments()[interval.range.clone()] {
-            for value in movement
-                .from_model_mm
-                .into_iter()
-                .chain(movement.to_model_mm)
-            {
-                hash.update(value.to_bits().to_le_bytes());
+        // Fingerprint incoming link + own path with actual cutter of each subrange.
+        for interval in program.intervals() {
+            let start = range.start.max(interval.range.start);
+            let end = range.end.min(interval.range.end);
+            if start >= end {
+                continue;
             }
-            hash.update([u8::from(movement.rapid), u8::from(movement.spindle_on)]);
+            hash.update(format!("{:?}", interval.cutter).as_bytes());
+            hash.update(((end - start) as u64).to_le_bytes());
+            for movement in &program.segments()[start..end] {
+                for value in movement
+                    .from_model_mm
+                    .into_iter()
+                    .chain(movement.to_model_mm)
+                {
+                    hash.update(value.to_bits().to_le_bytes());
+                }
+                hash.update([u8::from(movement.rapid), u8::from(movement.spindle_on)]);
+            }
         }
         keys.push(hash.finalize().into());
     }
-    (
-        MaterialCacheContext {
-            domain: MaterialCacheDomain::Nc,
-            setup: setup.finalize().into(),
-        },
-        keys,
-    )
+    (material_cache_context(project), keys)
 }
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -505,7 +516,13 @@ pub struct NcPlaybackUi {
     compact_progressive: bool,
     batch_program: Option<std::sync::Arc<MaterialProgram>>,
     batch_operation: Option<usize>,
-    prefix_cache: std::sync::Arc<std::sync::Mutex<Option<MaterialPrefixCache>>>,
+    prefix_cache: std::sync::Arc<std::sync::Mutex<Option<crate::material_ui::NcPrefixState>>>,
+    // Solo una superficie de entrada visual; no una segunda cache de mecanizado.
+    input_preview: Option<(
+        std::sync::Arc<BatchSimulationStamp>,
+        usize,
+        Option<std::sync::Arc<crate::sparse_scene_gpu::Surface>>,
+    )>,
     batch_stamp: Option<BatchSimulationStamp>,
     batch_tools: Vec<Tool>,
     /// Se incrementa en cada carga de texto NC; el texto no es editable directamente.
@@ -545,6 +562,7 @@ impl Default for NcPlaybackUi {
             batch_program: None,
             batch_operation: None,
             prefix_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            input_preview: None,
             batch_stamp: None,
             batch_tools: Vec::new(),
             nc_text_version: 0,
@@ -576,6 +594,87 @@ impl Default for NcPlaybackUi {
 }
 
 impl NcPlaybackUi {
+    /// (None = visual normal, Some(true) = entrada vigente, Some(false) = provisional).
+    /// Una seleccion nunca lanza un barrido, interpreta NC ni espera al trabajador.
+    pub(crate) fn operation_input_preview(
+        &mut self,
+        project: &Project,
+        panel: &crate::test_parallel::TestParallelPanel,
+        library: &ToolLibrary,
+        post: &crate::post_ui::PostUi,
+        ctx: &egui::Context,
+    ) -> (
+        Option<bool>,
+        Option<std::sync::Arc<crate::sparse_scene_gpu::Surface>>,
+    ) {
+        use crate::project::selection::Selection;
+        let Selection::Operation(index) = project.selection else {
+            self.input_preview = None;
+            return (None, None);
+        };
+        if self.compact_active()
+            || !project.stock.as_ref().is_some_and(|s| s.visible)
+            || !project
+                .operations
+                .items
+                .get(index)
+                .is_some_and(|o| o.active)
+        {
+            self.input_preview = None;
+            return (None, None);
+        }
+        if !project.operations.items[..index].iter().any(|o| o.active) {
+            self.input_preview = None;
+            return (Some(true), None);
+        }
+        let Ok(guard) = self.prefix_cache.try_lock() else {
+            self.input_preview = None;
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return (Some(false), None);
+        };
+        let Some(state) = guard.as_ref() else {
+            self.input_preview = None;
+            return (Some(false), None);
+        };
+        let boundary = if state.context == material_cache_context(project)
+            && state.spacing_mm == self.material.spacing_mm()
+        {
+            state
+                .stamp
+                .input_boundary(project, panel, library, post, index)
+        } else {
+            None
+        };
+        let Some(boundary) = boundary else {
+            self.input_preview = None;
+            return (Some(false), None);
+        };
+        if state.cache.nearest_prefix(boundary) != Some(boundary) {
+            self.input_preview = None;
+            return (Some(false), None);
+        }
+        if self.input_preview.as_ref().is_none_or(|(stamp, at, _)| {
+            !std::sync::Arc::ptr_eq(stamp, &state.stamp) || *at != boundary
+        }) {
+            let surface = state
+                .cache
+                .restore(boundary)
+                .ok()
+                .flatten()
+                .and_then(|mut field| {
+                    let surface = crate::sparse_scene_gpu::Surface::build(project, &field).ok()?;
+                    surface.queue_regions(field.take_dirty_regions());
+                    Some(std::sync::Arc::new(surface))
+                });
+            self.input_preview = Some((std::sync::Arc::clone(&state.stamp), boundary, surface));
+        }
+        let surface = self
+            .input_preview
+            .as_ref()
+            .and_then(|(_, _, surface)| surface.clone());
+        (Some(surface.is_some()), surface)
+    }
+
     /// Solo una sesion compacta realmente preparada bloquea Simular.
     /// La ventana tecnica con texto NC cargado puede ser reemplazada.
     pub fn simulation_open(&self) -> bool {
@@ -821,9 +920,7 @@ impl NcPlaybackUi {
         let range = selected
             .map(|i| {
                 program
-                    .intervals()
-                    .get(i)
-                    .map(|interval| interval.range.clone())
+                    .operation_range(i)
                     .ok_or("Operacion NC fuera de rango")
             })
             .transpose()?
@@ -831,8 +928,8 @@ impl NcPlaybackUi {
         let stops = program_stops(&trace)
             .into_iter()
             .filter_map(|(position, line)| {
-                (position > range.start && position <= range.end)
-                    .then_some((position - range.start, line))
+                (selected.is_none() || (position > range.start && position <= range.end))
+                    .then(|| (position - range.start, line))
             })
             .collect();
         let moves: Vec<_> = all_moves
@@ -858,6 +955,7 @@ impl NcPlaybackUi {
                 std::sync::Arc::clone(&program),
                 operation,
                 std::sync::Arc::clone(&self.prefix_cache),
+                stamp.clone(),
                 context,
                 keys,
                 false,
@@ -1154,6 +1252,9 @@ impl NcPlaybackUi {
                     std::sync::Arc::clone(program),
                     operation,
                     std::sync::Arc::clone(&self.prefix_cache),
+                    self.batch_stamp
+                        .clone()
+                        .expect("Procedencia NC de sesion local"),
                     context,
                     keys,
                     !selected_progressive,
@@ -1163,8 +1264,16 @@ impl NcPlaybackUi {
                     self.material
                         .prepare_batch_progressive(project, std::sync::Arc::clone(program))
                 } else {
-                    self.material
-                        .prepare_batch_final(project, std::sync::Arc::clone(program))
+                    self.material.prepare_local(
+                        project,
+                        std::sync::Arc::clone(program),
+                        program.operation_count() - 1,
+                        std::sync::Arc::clone(&self.prefix_cache),
+                        self.batch_stamp.clone().expect("Procedencia NC conjunta"),
+                        material_cache_context(project),
+                        material_cache_keys(project, program).1,
+                        true,
+                    )
                 }
             } else {
                 match self.playback.as_ref() {
@@ -1688,10 +1797,18 @@ impl NcPlaybackUi {
             if !self.compact_progressive || !self.material.progressive_ready() {
                 return None;
             }
-            if let Some(operation) = self.batch_operation {
-                return self.batch_tools.get(operation);
-            }
-            let cursor = self.material.visual_cursor(self.playhead);
+            let local_cursor = self.material.visual_cursor(self.playhead);
+            let cursor = if let Some(operation) = self.batch_operation {
+                let range = program.operation_range(operation)?;
+                if !local_cursor.is_finite() || !(0.0..=range.len() as f64).contains(&local_cursor)
+                {
+                    return None;
+                }
+                // At the local final boundary do not switch to a following operation.
+                (range.start as f64 + local_cursor).min((range.end - 1) as f64)
+            } else {
+                local_cursor
+            };
             let count = program.segments().len();
             if count == 0 || !cursor.is_finite() || !(0.0..=count as f64).contains(&cursor) {
                 return None;
