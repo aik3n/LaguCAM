@@ -10,6 +10,7 @@ pub mod nc_post;
 pub mod nc_verify;
 pub mod sparse_material;
 pub mod sparse_nc;
+pub mod target_heightfield;
 pub mod toolpath;
 pub mod toolpath_links;
 pub mod toolpath_validation;

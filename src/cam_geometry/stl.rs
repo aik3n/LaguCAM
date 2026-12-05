@@ -53,7 +53,7 @@ const G15_RECORDS_PER_BLOCK: usize = 1024;
 const G15_BLOCK_BYTES: usize = G15_RECORDS_PER_BLOCK * 50;
 const G15_MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-fn open_read_protected(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_read_protected(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -286,7 +286,7 @@ fn stl_triangle_f64(record: &[u8; 50]) -> Result<[Vec3; 3], StlBvhError> {
     }))
 }
 
-fn stl_triangle_affine(
+pub(crate) fn stl_triangle_affine(
     record: &[u8; 50],
     affine: Option<GeometryAffine>,
 ) -> Result<[Vec3; 3], StlBvhError> {
