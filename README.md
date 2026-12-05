@@ -16,7 +16,7 @@ Después, consultar el **código del commit o de la copia local** antes de modif
 
 ## Estado funcional resumido
 
-El código incluye visor STL, proyectos `.lagucam`, bruto y origen, biblioteca global de fresas, acabado paralelo experimental, planificación de operaciones, generación e interpretación NC, verificación parcial y simulación orientativa Heightfield. La simulación dispone de **resultado final** y **reproducción progresiva** sobre un mismo motor 2,5D.
+El código incluye visor STL, proyectos `.lagucam`, bruto y origen, biblioteca global de fresas, acabado paralelo experimental, planificación de operaciones, generación e interpretación NC, verificación parcial y simulación orientativa Heightfield. La simulación dispone de **resultado final** y **reproducción progresiva** sobre un mismo motor 2,5D, con seis perfiles nominales de herramienta y selección automática del algoritmo y trabajadores para el resultado final. Actualmente admite una herramienta por simulación.
 
 **No está certificado para mecanizado real:** la simulación y las verificaciones actuales no acreditan ausencia de colisiones ni seguridad física de la CNC.
 
