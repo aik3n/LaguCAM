@@ -155,9 +155,40 @@ fn hf_classify_passes(segments: &[CutSegment], cancel: &AtomicBool) -> Result<Hf
     Ok(stats)
 }
 
-// Experimental hybrid sweep. The ordering property is mathematical;
-// floating-point contact bounds and disk tangencies can break numerical order.
-// Verification is the default experimental mode; hybrid-only is opt-in.
+// Conservative initial profitability heuristic, not a geometric guarantee.
+// Local run detection and all existing row/tangency fallbacks remain active.
+const HF_MIN_AUTO_MOVES: usize = 64;
+
+fn hf_select_monotone(shape: CutterShape, segments: &[CutSegment],
+    cancel: &AtomicBool, mode: &str) -> Result<(bool,bool),String> {
+    if cancel.load(Ordering::Relaxed) { return Err("Analisis de pasadas cancelado".into()); }
+    if !matches!(shape,CutterShape::Profile(_)) { return Ok((false,false)); }
+    match mode {
+        "0" | "bvh" => Ok((false,false)),
+        "1" | "verify" => Ok((true,true)),
+        "hybrid" => Ok((true,false)),
+        _ => {
+            if segments.len()<HF_MIN_AUTO_MOVES {return Ok((false,false));}
+            let stats=hf_classify_passes(segments,cancel)?;
+            let compatible=stats.moves[0]+stats.moves[1];
+            Ok((compatible>=HF_MIN_AUTO_MOVES && compatible>=segments.len().div_ceil(2),false))
+        }
+    }
+}
+
+fn hf_index_resource_limit(error: &str) -> bool {
+    matches!(error,
+        "Demasiados tiles en indice NC experimental" |
+        "Indice NC supera 128 MiB de referencias" |
+        "Memoria insuficiente para indice NC" |
+        "Memoria insuficiente para referencias NC" |
+        "Indice NC demasiado grande" |
+        "Presupuesto de alturas insuficiente para calculo por tiles")
+}
+
+// Hybrid sweep. The ordering property is mathematical; floating-point contact
+// bounds and disk tangencies can break numerical order. Verification is retained
+// as an explicit development mode.
 #[derive(Default)]
 struct HfMonotoneStats {
     runs: usize,
@@ -468,9 +499,35 @@ impl SparseMaterial {
                 s.passes[0], s.passes[1], s.moves[0], s.moves[1], s.reverse_passes[0], s.reverse_passes[1],
                 s.longest[0], s.longest[1], s.short_moves, s.other_moves, s.rapid_moves, compatible);
         }
-        if std::env::var_os("LAGUCAM_HEIGHTFIELD_TILED").is_some_and(|v| v == "1") {
-            return self.calculate_final_tiled(segments, cancel, progress);
+        // Tiled calculation is the normal path; explicit 0 retains the
+        // chronological reference. Small programs avoid index construction.
+        let tiled_mode = std::env::var("LAGUCAM_HEIGHTFIELD_TILED").unwrap_or_default();
+        let automatic = tiled_mode != "0" && tiled_mode != "1";
+        if tiled_mode == "1" || (automatic && segments.len() >= HF_MIN_AUTO_MOVES) {
+            match self.calculate_final_tiled(segments, cancel, progress) {
+                Ok(()) => return Ok(()),
+                // The indexed candidate is private until success. Only known
+                // resource limits may select the chronological fallback.
+                Err(error) if automatic && hf_index_resource_limit(&error) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Calculo final cancelado".into());
+                    }
+                    eprintln!("[HF SELECT] algorithm=sequential reason={error}");
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            eprintln!("[HF SELECT] algorithm=sequential reason=small_or_explicit moves={}", segments.len());
         }
+        // Also keep the chronological path transactional on failure.
+        let mut candidate = Self::new(self.config)?;
+        candidate.calculate_final_sequential(segments, cancel, progress)?;
+        *self = candidate;
+        Ok(())
+    }
+
+    fn calculate_final_sequential(&mut self, segments: &[CutSegment],
+        cancel: &AtomicBool, progress: &AtomicUsize) -> Result<(), String> {
         let enabled = std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1");
         let mut diag = enabled.then(FinalDiagnostics::default);
         let prune = !std::env::var_os("LAGUCAM_HEIGHTFIELD_NO_PRUNE").is_some_and(|v| v == "1");
@@ -516,13 +573,13 @@ impl SparseMaterial {
         }
         Ok(())
     }
-    /// Experimental: index by tile, preserving the chronological order inside
-    /// every tile. Same sweep and global sample coordinates as the reference.
+    /// Index by tile. The same sweep and global sample coordinates are used
+    /// by the general and monotone paths.
     fn calculate_final_tiled(
         &mut self, segments: &[CutSegment], cancel: &AtomicBool,
         progress: &AtomicUsize,
     ) -> Result<(), String> {
-        let hierarchical = std::env::var_os("LAGUCAM_HEIGHTFIELD_HIERARCHY").is_some_and(|v| v == "1");
+        let hierarchical = !std::env::var_os("LAGUCAM_HEIGHTFIELD_HIERARCHY").is_some_and(|v| v == "0");
         self.calculate_final_tiled_impl(segments,cancel,progress,hierarchical)
     }
 
@@ -530,17 +587,19 @@ impl SparseMaterial {
         &mut self, segments: &[CutSegment], cancel: &AtomicBool,
         progress: &AtomicUsize, hierarchical: bool,
     ) -> Result<(), String> {
-        // Experimental opt-in; the existing single-thread path is the default.
         let workers = std::env::var("LAGUCAM_HEIGHTFIELD_THREADS").ok()
-            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1,8);
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .clamp(1,8);
         let mode=std::env::var("LAGUCAM_HEIGHTFIELD_MONOTONE").unwrap_or_default();
-        let experimental=matches!(mode.as_str(),"1"|"verify"|"hybrid");
-        if experimental && matches!(self.config.cutter.shape,CutterShape::Profile(_)) {
-            // Unverified hybrid is explicitly experimental; default remains BVH.
-            return self.calculate_final_tiled_experiment(segments,cancel,progress,hierarchical,workers,true,mode!="hybrid");
+        let (hybrid,verify)=hf_select_monotone(self.config.cutter.shape,segments,cancel,&mode)?;
+        eprintln!("[HF SELECT] algorithm={} moves={} requested_workers={workers} hierarchical={hierarchical} verify={verify}",
+            if hybrid {"hybrid"} else if hierarchical {"bvh"} else {"tiled"}, segments.len());
+        if hybrid {
+            self.calculate_final_tiled_experiment(segments,cancel,progress,hierarchical,workers,true,verify)
+        } else {
+            self.calculate_final_tiled_workers(segments,cancel,progress,hierarchical,workers)
         }
-        if experimental {eprintln!("[HF MONOTONE] unsupported_profile=true; using reference");}
-        self.calculate_final_tiled_workers(segments,cancel,progress,hierarchical,workers)
     }
 
     fn calculate_final_tiled_workers(
@@ -1793,6 +1852,37 @@ impl SparseMaterial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_heightfield_selection_and_overrides() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        let shape=CutterShape::Profile(CutterGeometry::ConicalBall{
+            diameter_model:2.0,tip_sphere_radius_model:0.1,included_angle_deg:9.0});
+        let cancel=AtomicBool::new(false);
+        let mut moves=Vec::new();
+        for i in 0..128 {
+            let x=i as f64*0.125;
+            moves.push(CutSegment{from_model_mm:[x,2.,3.],to_model_mm:[x+0.125,2.,3.],
+                spindle_on:true,rapid:false,nc_line:i+1});
+        }
+        assert_eq!(hf_select_monotone(shape,&moves,&cancel,"auto").unwrap(),(true,false));
+        assert_eq!(hf_select_monotone(shape,&moves[..63],&cancel,"").unwrap(),(false,false));
+        assert_eq!(hf_select_monotone(CutterShape::Flat,&moves,&cancel,"hybrid").unwrap(),(false,false));
+        assert_eq!(hf_select_monotone(CutterShape::Ball,&moves,&cancel,"").unwrap(),(false,false));
+        assert_eq!(hf_select_monotone(shape,&moves,&cancel,"0").unwrap(),(false,false));
+        assert_eq!(hf_select_monotone(shape,&moves,&cancel,"verify").unwrap(),(true,true));
+        assert_eq!(hf_select_monotone(shape,&moves,&cancel,"hybrid").unwrap(),(true,false));
+        for i in 0..129 {
+            moves.push(CutSegment{from_model_mm:[0.,0.,3.],to_model_mm:[1.,1.,3.],
+                spindle_on:true,rapid:false,nc_line:129+i});
+        }
+        assert_eq!(hf_select_monotone(shape,&moves,&cancel,"").unwrap(),(false,false));
+        cancel.store(true,Ordering::Relaxed);
+        assert!(hf_select_monotone(shape,&moves,&cancel,"").is_err());
+        assert!(hf_index_resource_limit("Indice NC supera 128 MiB de referencias"));
+        assert!(!hf_index_resource_limit("Calculo final cancelado"));
+        assert!(!hf_index_resource_limit("Linea 1: movimiento NC no finito"));
+    }
 
     #[test]
     fn pass_classification_exact_axes_and_fallback() {
