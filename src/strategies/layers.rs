@@ -1,14 +1,14 @@
 //! Niveles horizontales de desbaste, en mm y coordenadas modelo.
 //! Sin geometria STL, herramienta, movimientos, interfaz ni simulacion.
 
-/// Limite defensivo de recursos, no una restriccion tecnologica de corte.
-const MAX_LEVELS: usize = 1_000_000;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LayerError {
     InvalidInput,
     TooManyLevels,
     ArithmeticRange,
+    Cancelled,
 }
 
 /// Plan inmutable de cotas descendentes, sin almacenamiento por nivel.
@@ -24,7 +24,19 @@ pub(crate) struct LevelPlan {
 }
 
 impl LevelPlan {
-    pub(crate) fn new(top_z: f64, bottom_z: f64, stepdown: f64) -> Result<Self, LayerError> {
+    /// max_levels deriva del presupuesto de movimientos y filas del trabajo.
+    /// El indice tambien debe conservar su representacion exacta en f64.
+    pub(crate) fn new(
+        top_z: f64,
+        bottom_z: f64,
+        stepdown: f64,
+        max_levels: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, LayerError> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(LayerError::Cancelled);
+        }
+        let limit = max_levels.min(usize::try_from((1_u64 << 53) - 1).unwrap_or(usize::MAX));
         if !top_z.is_finite()
             || !bottom_z.is_finite()
             || !stepdown.is_finite()
@@ -48,13 +60,16 @@ impl LevelPlan {
             return Err(LayerError::ArithmeticRange);
         }
         let estimate = (span / stepdown).ceil().max(1.0);
-        if !estimate.is_finite() || estimate > MAX_LEVELS as f64 {
+        if !estimate.is_finite() || estimate > limit as f64 {
             return Err(LayerError::TooManyLevels);
         }
         // No usar ceil como longitud exacta: el redondeo puede adelantar o
         // retrasar la ultima cota. Comprobar la misma secuencia que antes.
         let mut previous = top_z;
-        for i in 1..=MAX_LEVELS {
+        for i in 1..=limit {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(LayerError::Cancelled);
+            }
             let z = plan.z_at(i);
             if !z.is_finite() || z >= previous {
                 return Err(LayerError::ArithmeticRange);
@@ -104,7 +119,8 @@ mod tests {
     use super::*;
 
     fn descending_levels(top: f64, bottom: f64, step: f64) -> Result<Vec<f64>, LayerError> {
-        LevelPlan::new(top, bottom, step).map(|p| p.iter().collect())
+        LevelPlan::new(top, bottom, step, 1_000_000, &AtomicBool::new(false))
+            .map(|p| p.iter().collect())
     }
 
     #[test]
@@ -120,13 +136,14 @@ mod tests {
             (10.0, 9.0, 0.3333333333333333),
         ];
         for (top, bottom, step) in cases {
-            let plan = LevelPlan::new(top, bottom, step).unwrap();
+            let plan =
+                LevelPlan::new(top, bottom, step, 1_000_000, &AtomicBool::new(false)).unwrap();
             assert!(plan.matches(top, bottom, step));
             assert!(!plan.matches(top, bottom, step * 2.0));
             let mut reference = Vec::new();
             if top != bottom {
                 let span = top - bottom;
-                for i in 1..=MAX_LEVELS {
+                for i in 1..=1_000_000 {
                     let distance = i as f64 * step;
                     let z = if distance >= span {
                         bottom
@@ -224,6 +241,27 @@ mod tests {
         assert_eq!(
             descending_levels(1e16, 1e16 - 4.0, 0.5),
             Err(LayerError::ArithmeticRange)
+        );
+    }
+    #[test]
+    fn levels_use_supplied_budget_and_cancel_without_allocating() {
+        let cancel = AtomicBool::new(false);
+        let plan = LevelPlan::new(0., -1_000_001., 1., 1_000_001, &cancel).unwrap();
+        assert_eq!(plan.len(), 1_000_001);
+        assert_eq!(plan.iter().last(), Some(-1_000_001.));
+        assert_eq!(
+            LevelPlan::new(0., -1_000_001., 1., 1_000_000, &cancel),
+            Err(LayerError::TooManyLevels)
+        );
+        assert_eq!(LevelPlan::new(0., 0., 1., 0, &cancel).unwrap().len(), 0);
+        assert_eq!(
+            LevelPlan::new(0., -1., 1., 0, &cancel),
+            Err(LayerError::TooManyLevels)
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            LevelPlan::new(0., -1., 1., 1, &cancel),
+            Err(LayerError::Cancelled)
         );
     }
 }

@@ -79,8 +79,7 @@ pub(crate) fn start(
     };
     let triangles = model.triangles as usize;
     let size = model.size_bytes;
-    let work = RoughingWorkPlan::new(p)?;
-    let budget = work.geometry_budget(cam.memory().budget_bytes()?)?;
+    let total_budget = cam.memory().budget_bytes()?;
     cam.prepare_geometry_cache(&provenance);
     let path = path.to_path_buf();
     let repaint = ctx.clone();
@@ -93,6 +92,10 @@ pub(crate) fn start(
         cam.take_geometry_cache(),
         move |stamp, cache, cancel, _, phases| {
             let t = Instant::now();
+            // Validar el plan de recursos antes de reservar geometria. Con
+            // memoria sin limite, el recuento Z puede ser grande: fuera de UI.
+            let work = RoughingWorkPlan::new(p, total_budget, cancel)?;
+            let budget = work.geometry_budget(total_budget)?;
             let result = calculate(
                 &path,
                 size,

@@ -152,7 +152,16 @@ mod tests {
         })
         .unwrap();
         assert_eq!(values.next(), None);
-        let levels: Vec<_> = LevelPlan::new(0., -15., 5.).unwrap().iter().collect();
+        let levels: Vec<_> = LevelPlan::new(
+            0.,
+            -15.,
+            5.,
+            100,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap()
+        .iter()
+        .collect();
         assert_eq!(row.spans_at(levels[0]).unwrap(), vec![[0., 5.]]);
         assert_eq!(
             row.spans_at(levels[1]).unwrap(),
@@ -353,6 +362,52 @@ mod lateral_tests {
     }
 }
 
+// Dos tramos accesibles por fila y nivel, hasta seis plazas por tramo.
+pub(crate) const MOVES_PER_ROW_LEVEL: usize = 12;
+
+pub(crate) fn movement_capacity(rows: usize, levels: usize) -> Result<usize, String> {
+    rows.checked_mul(levels)
+        .and_then(|n| n.checked_mul(MOVES_PER_ROW_LEVEL))
+        .and_then(|n| n.checked_add(1))
+        .filter(|n| {
+            *n <= isize::MAX as usize
+                / std::mem::size_of::<cam_libre_visor::toolpath_links::PlannedMove>()
+        })
+        .ok_or_else(|| "Capacidad de movimientos de desbaste fuera de rango".into())
+}
+
+/// Reserva geometrica y falible; nunca solicita una capacidad superior al
+/// maximo presupuestado. El presupuesto incluye el buffer viejo y el nuevo.
+fn reserve_moves(
+    moves: &mut Vec<cam_libre_visor::toolpath_links::PlannedMove>,
+    additional: usize,
+    limit: usize,
+) -> Result<(), String> {
+    let required = moves
+        .len()
+        .checked_add(additional)
+        .filter(|n| *n <= limit)
+        .ok_or("Capacidad presupuestada de movimientos excedida")?;
+    if moves.capacity() > limit {
+        return Err("Capacidad presupuestada de movimientos excedida".into());
+    }
+    if required > moves.capacity() {
+        let next = moves
+            .capacity()
+            .checked_mul(2)
+            .unwrap_or(limit)
+            .max(required)
+            .min(limit);
+        moves
+            .try_reserve_exact(next - moves.len())
+            .map_err(|e| e.to_string())?;
+        if moves.capacity() > limit {
+            return Err("Capacidad asignada de movimientos excede el presupuesto".into());
+        }
+    }
+    Ok(())
+}
+
 /// Resultado provisional: movimientos neutrales y numero de tramos sin acceso.
 #[derive(Debug)]
 pub(crate) struct LateralPlan {
@@ -409,6 +464,7 @@ pub(crate) fn plan_lateral(
     if !clearance_z.is_finite() || !(reference_z < approach_z && approach_z < clearance_z) {
         return Err("Alturas del plan lateral fuera de rango".into());
     }
+    let move_limit = movement_capacity(rows.len(), levels.len())?;
     let mut moves = Vec::<PlannedMove>::new();
     let mut skipped_interior = 0usize;
     let mut pass_index = 0usize;
@@ -437,11 +493,7 @@ pub(crate) fn plan_lateral(
                 // Solo retirar verticalmente en un extremo exterior certificado.
                 let exit = if b <= left || b >= right { end } else { start };
                 let exit_above = [exit[0], exit[1], approach_z];
-                // Limite defensivo del resultado provisional, no tecnologico.
-                if moves.len() > 5_000_000 - 6 {
-                    return Err("Limite de movimientos de desbaste".into());
-                }
-                moves.try_reserve(6).map_err(|e| e.to_string())?;
+                reserve_moves(&mut moves, 6, move_limit)?;
                 let previous = moves.last().map(|m| m.to);
                 let mut push = |kind, from, to| {
                     if from != to {
@@ -468,7 +520,7 @@ pub(crate) fn plan_lateral(
         }
     }
     if let Some(last) = moves.last().copied() {
-        moves.try_reserve(1).map_err(|e| e.to_string())?;
+        reserve_moves(&mut moves, 1, move_limit)?;
         moves.push(PlannedMove {
             kind: K::Retract,
             from: last.to,
@@ -500,7 +552,14 @@ mod lateral_plan_tests {
     const MIN: [f64; 3] = [0., 0., -10.];
     const MAX: [f64; 3] = [10., 10., 0.];
     fn plan(rows: &[RowBounds<'_>], bottom: f64, zigzag: bool) -> LateralPlan {
-        let levels = super::super::layers::LevelPlan::new(MAX[2], bottom, 5.).unwrap();
+        let levels = super::super::layers::LevelPlan::new(
+            MAX[2],
+            bottom,
+            5.,
+            100,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         plan_lateral(rows, MIN, MAX, 0., levels, 1., 2., 5., zigzag).unwrap()
     }
     #[test]
@@ -584,10 +643,45 @@ mod lateral_plan_tests {
         assert!(p.validation.issues.iter().any(|issue| issue.code
             == cam_libre_visor::toolpath_validation::IssueCode::EmptyOperation
             && issue.severity == cam_libre_visor::toolpath_validation::Severity::Warning));
-        let levels = super::super::layers::LevelPlan::new(MAX[2], -5., 5.).unwrap();
+        let levels = super::super::layers::LevelPlan::new(
+            MAX[2],
+            -5.,
+            5.,
+            100,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(plan_lateral(&[], MIN, MAX, 0., levels, 1., 2., 5., false).is_err());
-        let mismatched = super::super::layers::LevelPlan::new(1., -5., 5.).unwrap();
+        let mismatched = super::super::layers::LevelPlan::new(
+            1.,
+            -5.,
+            5.,
+            100,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         let row = build_flat_row(&[-3., 13.], 5., true, 2., 0., |_| Ok(None)).unwrap();
         assert!(plan_lateral(&[row], MIN, MAX, 0., mismatched, 1., 2., 5., false).is_err());
+    }
+    #[test]
+    fn movement_growth_stays_within_budget() {
+        use cam_libre_visor::toolpath_links::PlannedMove;
+        let mut moves = Vec::new();
+        let limit = movement_capacity(1, 1).unwrap();
+        assert_eq!(limit, 13);
+        let m = PlannedMove {
+            kind: K::Cutting,
+            from: [0.; 3],
+            to: [1., 0., 0.],
+            pass_index: 0,
+        };
+        for _ in 0..limit {
+            reserve_moves(&mut moves, 1, limit).unwrap();
+            moves.push(m);
+            assert!(moves.capacity() <= limit);
+        }
+        assert!(reserve_moves(&mut moves, 1, limit).is_err());
+        assert_eq!(moves.len(), limit);
+        assert!(movement_capacity(usize::MAX, 2).is_err());
     }
 }

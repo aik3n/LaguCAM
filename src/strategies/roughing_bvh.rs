@@ -2,7 +2,9 @@
 //! Sin UI, cache de proyecto, postprocesado ni simulacion.
 use super::{
     layers::LevelPlan,
-    roughing_spans::{LateralPlan, build_flat_row, plan_lateral},
+    roughing_spans::{
+        LateralPlan, MOVES_PER_ROW_LEVEL, build_flat_row, movement_capacity, plan_lateral,
+    },
 };
 use cam_libre_visor::cam_geometry::contact_solver::{ContactQuery, ContactSolver, CutterGeometry};
 use cam_libre_visor::cam_geometry::zgrid::{Grid, PhaseBank};
@@ -26,8 +28,11 @@ pub(crate) struct RoughingBvhParams {
     pub(crate) zigzag: bool,
 }
 
-// Se conserva el limite provisional de filas por nivel hasta D2 siguiente.
-const MAX_ROW_LEVELS: usize = 5_000_000;
+const MIN_GEOMETRY_BYTES: usize = 32 * 1024 * 1024;
+const WORKSPACE_MARGIN_BYTES: usize = 64 * 1024 * 1024;
+// Contabilizar los dos buffers de movimientos durante el crecimiento.
+const MOVE_SLOT_BYTES: usize =
+    2 * std::mem::size_of::<cam_libre_visor::toolpath_links::PlannedMove>();
 
 fn intervals(lo: f64, hi: f64, step: f64) -> Result<usize, String> {
     let n = ((hi - lo) / step).ceil().max(1.0);
@@ -85,7 +90,12 @@ pub(crate) struct RoughingWorkPlan {
 }
 
 impl RoughingWorkPlan {
-    pub(crate) fn new(p: RoughingBvhParams) -> Result<Self, String> {
+    pub(crate) fn new(
+        p: RoughingBvhParams,
+        total: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, String> {
+        check_cancelled(cancelled)?;
         let axis = if p.along_x { 0 } else { 1 };
         let across = 1 - axis;
         let margin = (p.diameter * 0.5 + p.gap).next_up();
@@ -95,21 +105,9 @@ impl RoughingWorkPlan {
         let ny = intervals(p.stock_min[across], p.stock_max[across], p.lateral_step)?;
         let x_points = nx.checked_add(1).ok_or("Coordenadas X/Y fuera de rango")?;
         let row_count = ny.checked_add(1).ok_or("Numero de filas fuera de rango")?;
-        let levels = LevelPlan::new(p.stock_max[2], p.bottom_z, p.stepdown)
-            .map_err(|e| format!("Niveles de desbaste: {e:?}"))?;
         let queries = nx
             .checked_mul(row_count)
             .ok_or("Consultas de desbaste fuera de rango")?;
-        let row_levels = row_count
-            .checked_mul(levels.len())
-            .filter(|n| *n <= MAX_ROW_LEVELS)
-            .ok_or("Limite de niveles de desbaste")?;
-        // Se mantiene el limite de movimientos de la version anterior (D2 siguiente).
-        let moves = row_levels
-            .checked_mul(12)
-            .and_then(|n| n.checked_add(1))
-            .ok_or("Movimientos de desbaste fuera de rango")?
-            .min(5_000_000);
         let coord_bytes = x_points
             .checked_add(row_count)
             .and_then(|n| n.checked_mul(std::mem::size_of::<f64>()))
@@ -128,17 +126,52 @@ impl RoughingWorkPlan {
             .and_then(|n| n.checked_add(2))
             .and_then(|n| n.checked_mul(std::mem::size_of::<[f64; 2]>()))
             .ok_or("Memoria de clasificacion fuera de rango")?;
-        let move_bytes = moves
-            .checked_mul(2 * std::mem::size_of::<cam_libre_visor::toolpath_links::PlannedMove>())
-            .ok_or("Memoria de movimientos fuera de rango")?;
-        let workspace_bytes = coord_bytes
+        let base_bytes = coord_bytes
             .checked_add(contact_bytes)
             .and_then(|n| n.checked_add(row_bytes))
             .and_then(|n| n.checked_add(scratch_bytes))
-            .and_then(|n| n.checked_add(move_bytes))
-            .and_then(|n| n.checked_add(64 * 1024 * 1024))
+            .and_then(|n| n.checked_add(WORKSPACE_MARGIN_BYTES))
+            .ok_or("Memoria de desbaste fuera de rango")?;
+        let available_moves = total
+            .min(isize::MAX as usize)
+            .checked_sub(base_bytes)
+            .and_then(|n| n.checked_sub(MIN_GEOMETRY_BYTES))
+            .ok_or("Presupuesto insuficiente para filas y geometria de desbaste")?;
+        // Como maximo dos tramos por fila/nivel, seis plazas por tramo
+        // (incluidos enlaces), mas la retirada final. No se asigna aqui.
+        let per_level = row_count
+            .checked_mul(MOVES_PER_ROW_LEVEL)
+            .ok_or("Movimientos por nivel fuera de rango")?;
+        let slots = available_moves / MOVE_SLOT_BYTES;
+        let max_levels = slots
+            .checked_sub(1)
+            .ok_or("Presupuesto insuficiente para movimientos de desbaste")?
+            / per_level;
+        let levels = LevelPlan::new(
+            p.stock_max[2],
+            p.bottom_z,
+            p.stepdown,
+            max_levels,
+            cancelled,
+        )
+        .map_err(|e| match e {
+            super::layers::LayerError::TooManyLevels => {
+                "Presupuesto o rango numerico insuficiente para los niveles de desbaste".to_owned()
+            }
+            super::layers::LayerError::Cancelled => "Calculo cancelado".to_owned(),
+            _ => format!("Niveles de desbaste: {e:?}"),
+        })?;
+        let moves = movement_capacity(row_count, levels.len())?;
+        let move_bytes = moves
+            .checked_mul(MOVE_SLOT_BYTES)
+            .ok_or("Memoria de movimientos fuera de rango")?;
+        let workspace_bytes = base_bytes
+            .checked_add(move_bytes)
             .filter(|n| *n <= isize::MAX as usize)
             .ok_or("Memoria de desbaste fuera de rango")?;
+        if workspace_bytes > total.min(isize::MAX as usize) - MIN_GEOMETRY_BYTES {
+            return Err("Presupuesto insuficiente para movimientos de desbaste".into());
+        }
         Ok(Self {
             params: p,
             levels,
@@ -155,7 +188,7 @@ impl RoughingWorkPlan {
         let budget = total
             .checked_sub(self.workspace_bytes)
             .ok_or("Presupuesto insuficiente para las trayectorias de desbaste")?;
-        if budget < 32 * 1024 * 1024 {
+        if budget < MIN_GEOMETRY_BYTES {
             return Err("Presupuesto insuficiente para la geometria de desbaste".into());
         }
         Ok(budget)
@@ -367,10 +400,11 @@ mod tests {
         };
         let (mut solver, _) = ContactSolver::open_stl(&file.0, limits, &cancel).unwrap();
         let p = params();
-        let work = RoughingWorkPlan::new(p).unwrap();
+        let work = RoughingWorkPlan::new(p, isize::MAX as usize, &cancel).unwrap();
         let result = compute_bvh(&mut solver, &work, &cancel).unwrap();
         let mut wrong = work;
-        wrong.levels = LevelPlan::new(p.stock_max[2], p.bottom_z, p.stepdown * 2.0).unwrap();
+        wrong.levels =
+            LevelPlan::new(p.stock_max[2], p.bottom_z, p.stepdown * 2.0, 100, &cancel).unwrap();
         assert!(compute_bvh(&mut solver, &wrong, &cancel).is_err());
         let cuts: Vec<_> = result
             .path
@@ -395,7 +429,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let source = GridSource::open(&file.0, 0.25, 16 * 1024 * 1024, None, &cancel).unwrap();
         let p = params();
-        let work = RoughingWorkPlan::new(p).unwrap();
+        let work = RoughingWorkPlan::new(p, isize::MAX as usize, &cancel).unwrap();
         let result = compute_zgrid(source.grid(), &work, 32 * 1024 * 1024, &cancel).unwrap();
         let cuts: Vec<_> = result
             .path
@@ -445,7 +479,7 @@ mod tests {
     fn workspace_uses_resource_budget_instead_of_fixed_query_limit() {
         let mut p = params();
         p.longitudinal_step = 0.00001;
-        let work = RoughingWorkPlan::new(p).unwrap();
+        let work = RoughingWorkPlan::new(p, isize::MAX as usize, &AtomicBool::new(false)).unwrap();
         assert!(work.nx > 1_000_000);
         assert!(work.nx.checked_mul(work.ny + 1).unwrap() > 5_000_000);
         assert!(work.geometry_budget(1).is_err());
@@ -463,12 +497,46 @@ mod tests {
     }
 
     #[test]
-    fn workspace_rejects_overflow_and_keeps_row_level_limit() {
+    fn workspace_rejects_overflow_and_insufficient_budget() {
+        let cancel = AtomicBool::new(false);
         let mut p = params();
         p.longitudinal_step = 1e-30;
-        assert!(RoughingWorkPlan::new(p).is_err());
+        assert!(RoughingWorkPlan::new(p, isize::MAX as usize, &cancel).is_err());
         let mut p = params();
         p.lateral_step = 0.000001;
-        assert!(RoughingWorkPlan::new(p).is_err());
+        assert!(RoughingWorkPlan::new(p, 128 * 1024 * 1024, &cancel).is_err());
+    }
+
+    #[test]
+    fn movement_budget_is_checked_before_allocations() {
+        let cancel = AtomicBool::new(false);
+        let mut p = params();
+        p.stepdown = 0.0001;
+        let work = RoughingWorkPlan::new(p, isize::MAX as usize, &cancel).unwrap();
+        assert!(movement_capacity(work.ny + 1, work.levels.len()).unwrap() > 5_000_000);
+        let exact = work.workspace_bytes + MIN_GEOMETRY_BYTES;
+        assert!(RoughingWorkPlan::new(p, exact - 1, &cancel).is_err());
+        assert_eq!(
+            RoughingWorkPlan::new(p, exact, &cancel)
+                .unwrap()
+                .geometry_budget(exact)
+                .unwrap(),
+            MIN_GEOMETRY_BYTES
+        );
+        assert!(movement_capacity(usize::MAX, 2).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(RoughingWorkPlan::new(p, exact, &cancel).is_err());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn row_levels_can_exceed_old_limit_when_budget_permits() {
+        let cancel = AtomicBool::new(false);
+        let mut p = params();
+        p.stepdown = 0.00002;
+        let work = RoughingWorkPlan::new(p, isize::MAX as usize, &cancel).unwrap();
+        assert!((work.ny + 1) * work.levels.len() > 5_000_000);
+        assert!(RoughingWorkPlan::new(p, 128 * 1024 * 1024, &cancel).is_err());
+        // Solo preflight, no reservar los vectores gigantes para esta prueba.
     }
 }
