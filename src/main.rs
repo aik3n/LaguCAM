@@ -2222,7 +2222,8 @@ impl eframe::App for App {
             .map(|name| name.to_string_lossy());
         let dirty = self.is_dirty();
         let title = format!(
-            "LaguCAM - {}{}",
+            "{} - {}{}",
+            APP_WINDOW_TITLE,
             if dirty { "* " } else { "" },
             name.as_deref().unwrap_or("Sin título")
         );
@@ -2261,13 +2262,15 @@ impl eframe::App for App {
     }
 }
 
+const APP_WINDOW_TITLE: &str = concat!("LaguCAM v", env!("CARGO_PKG_VERSION"));
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         depth_buffer: 24,
         multisampling: 4,
         viewport: egui::ViewportBuilder::default()
-            .with_title("LaguCAM")
+            .with_title(APP_WINDOW_TITLE)
             .with_inner_size([1280.0, 800.0])
             .with_maximized(true),
         ..Default::default()
