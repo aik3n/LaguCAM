@@ -123,44 +123,112 @@ struct DisplayMotion {
     line: usize,
 }
 
-fn motion_list(trace: &NcTrace) -> Vec<DisplayMotion> {
-    trace
-        .events
-        .iter()
-        .filter_map(|event| {
-            if let NcEventKind::Motion(motion) = event.kind {
-                Some(DisplayMotion {
-                    motion,
-                    line: event.source_line,
-                })
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-// For an individual operation, do not allocate display moves for its preceding prefix.
-fn motion_list_range(
-    trace: &NcTrace,
-    range: std::ops::Range<usize>,
-) -> (Vec<DisplayMotion>, usize) {
-    let mut moves = Vec::with_capacity(range.len());
-    let mut count = 0;
-    for event in &trace.events {
-        if let NcEventKind::Motion(motion) = event.kind {
-            if range.contains(&count) {
-                moves.push(DisplayMotion {
-                    motion,
-                    line: event.source_line,
-                });
-            }
-            count += 1;
-        }
-    }
-    (moves, count)
+/// El FROM de cada movimiento es el TO anterior; conservarlo una sola vez.
+/// No se cuantizan coordenadas ni avances del NC interpretado.
+#[derive(Clone, Copy, Debug)]
+struct StoredDisplayMotion {
+    to_work_mm: [f64; 3],
+    effective_feed_mm_min: Option<f64>,
+    kind: NcMotionKind,
+    line: usize,
 }
 
-fn position_at(initial: [f64; 3], motions: &[DisplayMotion], playhead: f64) -> [f64; 3] {
+/// Una posicion inicial por buffer, y vistas con indices absolutos compartidos.
+#[derive(Clone, Debug)]
+struct DisplayPath {
+    initial_work_mm: [f64; 3],
+    points: SharedSlice<StoredDisplayMotion>,
+}
+
+impl DisplayPath {
+    fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    fn capacity(&self) -> usize {
+        self.points.capacity()
+    }
+
+    fn view(&self, range: std::ops::Range<usize>) -> Result<Self, String> {
+        Ok(Self {
+            initial_work_mm: self.initial_work_mm,
+            points: self.points.view(range)?,
+        })
+    }
+
+    fn get(&self, index: usize) -> Option<DisplayMotion> {
+        let point = self.points.get(index)?;
+        let absolute = self.points.range.start + index;
+        let from_work_mm = if absolute == 0 {
+            self.initial_work_mm
+        } else {
+            self.points.data[absolute - 1].to_work_mm
+        };
+        Some(DisplayMotion {
+            motion: NcMotion {
+                kind: point.kind,
+                from_work_mm,
+                to_work_mm: point.to_work_mm,
+                effective_feed_mm_min: point.effective_feed_mm_min,
+            },
+            line: point.line,
+        })
+    }
+
+    fn first(&self) -> Option<DisplayMotion> {
+        self.get(0)
+    }
+
+    fn last(&self) -> Option<DisplayMotion> {
+        self.len().checked_sub(1).and_then(|i| self.get(i))
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = DisplayMotion> + '_ {
+        (0..self.len()).map(move |i| self.get(i).expect("Indice de reproduccion valido"))
+    }
+}
+
+fn motion_list(trace: &NcTrace) -> Result<DisplayPath, String> {
+    let count = trace
+        .events
+        .iter()
+        .filter(|event| matches!(event.kind, NcEventKind::Motion(_)))
+        .count();
+    let mut points = Vec::new();
+    points
+        .try_reserve_exact(count)
+        .map_err(|_| "Memoria insuficiente para reproduccion NC")?;
+    let mut previous = trace.initial.position_work_mm;
+    for event in &trace.events {
+        if let NcEventKind::Motion(motion) = event.kind {
+            // El interprete mantiene tambien la identidad binaria del endpoint.
+            // Rechazar una traza ajena que no admita esta compactacion exacta.
+            if motion.from_work_mm.map(f64::to_bits) != previous.map(f64::to_bits) {
+                return Err(format!(
+                    "Linea {}: movimiento NC discontinuo",
+                    event.source_line
+                ));
+            }
+            points.push(StoredDisplayMotion {
+                to_work_mm: motion.to_work_mm,
+                effective_feed_mm_min: motion.effective_feed_mm_min,
+                kind: motion.kind,
+                line: event.source_line,
+            });
+            previous = motion.to_work_mm;
+        }
+    }
+    Ok(DisplayPath {
+        initial_work_mm: trace.initial.position_work_mm,
+        points: SharedSlice::new(points),
+    })
+}
+
+fn position_at(initial: [f64; 3], motions: &DisplayPath, playhead: f64) -> [f64; 3] {
     if motions.is_empty() || playhead <= 0.0 {
         return initial;
     }
@@ -169,7 +237,7 @@ fn position_at(initial: [f64; 3], motions: &[DisplayMotion], playhead: f64) -> [
     }
     let i = playhead.floor() as usize;
     let f = playhead - i as f64;
-    let m = motions[i].motion;
+    let m = motions.get(i).expect("cursor NC valido").motion;
     std::array::from_fn(|axis| {
         m.from_work_mm[axis] + (m.to_work_mm[axis] - m.from_work_mm[axis]) * f
     })
@@ -222,10 +290,10 @@ struct MotionTimeline {
 }
 
 impl MotionTimeline {
-    fn from_motions(motions: &[DisplayMotion]) -> Result<Self, String> {
+    fn from_motions(motions: &DisplayPath) -> Result<Self, String> {
         let mut cumulative_secs = Vec::with_capacity(motions.len() + 1);
         cumulative_secs.push(0.0);
-        for item in motions {
+        for item in motions.iter() {
             let motion = item.motion;
             let delta: [f64; 3] =
                 std::array::from_fn(|axis| motion.to_work_mm[axis] - motion.from_work_mm[axis]);
@@ -622,7 +690,7 @@ impl ProgramStops {
 struct Playback {
     stops: Arc<Vec<(usize, usize)>>,
     source: PlaybackSource,
-    moves: SharedSlice<DisplayMotion>,
+    moves: DisplayPath,
     timeline: Arc<MotionTimeline>,
     frame: WorkFrame,
     identity: PlaybackSession,
@@ -786,7 +854,7 @@ impl PreparedSimulation {
                     .trace()
                     .map_or(0, |trace| vec_bytes(&trace.events)),
             )
-            .saturating_add(vec_bytes(&pb.moves.data))
+            .saturating_add(vec_bytes(&pb.moves.points.data))
             .saturating_add(self.stops_bytes())
             .saturating_add(vec_bytes(&pb.timeline.cumulative_secs.data))
             .saturating_add(16 * 1024); // margen para procedencia y metadatos
@@ -810,7 +878,7 @@ impl PreparedSimulation {
             .source
             .trace()
             .map_or(0, |trace| vec_bytes(&trace.events));
-        let display_bytes = vec_bytes(&pb.moves.data);
+        let display_bytes = vec_bytes(&pb.moves.points.data);
         let timeline_bytes = vec_bytes(&pb.timeline.cumulative_secs.data);
         let stops_bytes = self.stops_bytes();
         let (
@@ -2135,7 +2203,7 @@ impl NcPlaybackUi {
         drop(interpretation_span);
         work.advance(2)?;
         let _span = crate::diagnostics::Span::event("Worker preparar reproducción NC individual");
-        let moves = motion_list(&trace);
+        let moves = motion_list(&trace)?;
         let timeline = MotionTimeline::from_motions(&moves)?;
         let stops = program_stops(&trace);
         let final_identity = FinalIdentity {
@@ -2153,7 +2221,7 @@ impl NcPlaybackUi {
             playback: Playback {
                 stops: Arc::new(stops),
                 source: PlaybackSource::Full(Arc::new(trace)),
-                moves: SharedSlice::new(moves),
+                moves,
                 timeline: Arc::new(timeline),
                 frame,
                 identity,
@@ -2206,8 +2274,8 @@ impl NcPlaybackUi {
         };
         // Retener una sola reproduccion por lote logico. Cualquier operacion
         // anterior puede tomar una vista sin volver a generar su prefijo.
-        let (moves, motion_count) = motion_list_range(&trace, 0..program.segments().len());
-        if motion_count != program.segments().len() || tools.len() != program.intervals().len() {
+        let moves = motion_list(&trace)?;
+        if moves.len() != program.segments().len() || tools.len() != program.intervals().len() {
             return Err("Reproduccion NC y procedencia CAM no coinciden".into());
         }
         let stops = Arc::new(program_stops(&trace));
@@ -2232,7 +2300,7 @@ impl NcPlaybackUi {
             playback: Playback {
                 stops,
                 source,
-                moves: SharedSlice::new(moves),
+                moves,
                 timeline: Arc::new(timeline),
                 frame,
                 identity,
@@ -2976,7 +3044,7 @@ impl NcPlaybackUi {
         let frame = Self::frame(project)?;
         let trace =
             interpret_program(&self.nc_text, self.initial_state()).map_err(|e| e.to_string())?;
-        let moves = motion_list(&trace);
+        let moves = motion_list(&trace)?;
         let timeline = MotionTimeline::from_motions(&moves)?;
         let identity =
             PlaybackSession::capture(project, self.source_path.as_deref(), self.nc_text_version)?;
@@ -2984,7 +3052,7 @@ impl NcPlaybackUi {
         self.playback = Some(Playback {
             stops: Arc::new(program_stops(&trace)),
             source: PlaybackSource::Full(Arc::new(trace)),
-            moves: SharedSlice::new(moves),
+            moves,
             timeline: Arc::new(timeline),
             frame,
             identity,
@@ -3819,8 +3887,8 @@ mod tests {
             prepared.playback.source.trace().unwrap()
         ));
         assert!(Arc::ptr_eq(
-            &hit.playback.moves.data,
-            &prepared.playback.moves.data
+            &hit.playback.moves.points.data,
+            &prepared.playback.moves.points.data
         ));
         assert!(Arc::ptr_eq(
             &hit.playback.timeline,
@@ -3945,24 +4013,30 @@ mod tests {
 
     #[test]
     fn shared_batch_views_reuse_allocations_and_rebase_clock_and_stops() {
-        let all = SharedSlice::new(motion_list(&simple()));
+        let all = motion_list(&simple()).unwrap();
         let clock = MotionTimeline::from_motions(&all).unwrap();
         let local = all.view(1..2).unwrap();
         let local_clock = clock.view(1..2).unwrap();
-        assert!(Arc::ptr_eq(&all.data, &local.data));
+        assert!(Arc::ptr_eq(&all.points.data, &local.points.data));
         assert!(Arc::ptr_eq(
             &clock.cumulative_secs.data,
             &local_clock.cumulative_secs.data
         ));
-        assert_eq!(&*local, &all[1..]);
+        assert_eq!(
+            local.iter().collect::<Vec<_>>(),
+            all.iter().skip(1).collect::<Vec<_>>()
+        );
         assert_eq!(local_clock.seconds_at(0.0), 0.0);
         assert!((local_clock.total() - 0.5).abs() < 1e-12);
         assert!((local_clock.seconds_at(0.5) - 0.25).abs() < 1e-12);
         assert!((local_clock.playhead_at(0.25) - 0.5).abs() < 1e-12);
         let back = local.view(0..2).unwrap();
         let back_clock = local_clock.view(0..2).unwrap();
-        assert!(Arc::ptr_eq(&all.data, &back.data));
-        assert_eq!(&*all, &*back);
+        assert!(Arc::ptr_eq(&all.points.data, &back.points.data));
+        assert_eq!(
+            all.iter().collect::<Vec<_>>(),
+            back.iter().collect::<Vec<_>>()
+        );
         assert_eq!(clock.total(), back_clock.total());
         assert!(all.view(0..3).is_err());
         assert!(clock.view(0..3).is_err());
@@ -3975,25 +4049,77 @@ mod tests {
     #[test]
     fn selected_motion_interval_matches_original_display_sequence() {
         let trace = simple();
-        let all = motion_list(&trace);
-        let (moves, count) = motion_list_range(&trace, 1..all.len());
-        assert_eq!(count, all.len());
-        assert_eq!(moves.as_slice(), &all[1..]);
+        let all = motion_list(&trace).unwrap();
+        let moves = all.view(1..all.len()).unwrap();
+        let original: Vec<_> = trace
+            .events
+            .iter()
+            .filter_map(|event| match event.kind {
+                NcEventKind::Motion(motion) => Some(DisplayMotion {
+                    motion,
+                    line: event.source_line,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(all.iter().collect::<Vec<_>>(), original);
+        assert_eq!(moves.iter().collect::<Vec<_>>(), original[1..]);
+        assert!(Arc::ptr_eq(&all.points.data, &moves.points.data));
+        for (actual, expected) in all.iter().zip(&original) {
+            assert_eq!(
+                actual.motion.from_work_mm.map(f64::to_bits),
+                expected.motion.from_work_mm.map(f64::to_bits)
+            );
+            assert_eq!(
+                actual.motion.to_work_mm.map(f64::to_bits),
+                expected.motion.to_work_mm.map(f64::to_bits)
+            );
+            assert_eq!(
+                actual.motion.effective_feed_mm_min.map(f64::to_bits),
+                expected.motion.effective_feed_mm_min.map(f64::to_bits)
+            );
+        }
+        assert!(all.get(all.len()).is_none());
+        let empty = all.view(1..1).unwrap();
+        assert!(empty.is_empty());
+        assert!(empty.first().is_none() && empty.last().is_none());
+        assert_eq!(empty.iter().count(), 0);
+        assert_eq!(
+            std::mem::size_of::<DisplayMotion>() - std::mem::size_of::<StoredDisplayMotion>(),
+            24
+        );
+    }
+
+    #[test]
+    fn compact_display_rejects_discontinuous_trace() {
+        let mut trace = simple();
+        let event = trace
+            .events
+            .iter_mut()
+            .find(|event| matches!(event.kind, NcEventKind::Motion(_)))
+            .unwrap();
+        if let NcEventKind::Motion(ref mut motion) = event.kind {
+            motion.from_work_mm[0] += 1.0;
+        }
+        assert!(motion_list(&trace).is_err());
     }
 
     #[test]
     fn motion_list_comes_from_nc_events_and_retains_source_lines() {
-        let list = motion_list(&simple());
+        let list = motion_list(&simple()).unwrap();
         assert_eq!(list.len(), 2);
-        assert_eq!([list[0].line, list[1].line], [5, 6]);
-        assert_eq!(list[0].motion.kind, NcMotionKind::Rapid);
-        assert_eq!(list[1].motion.kind, NcMotionKind::LinearFeed);
+        assert_eq!(
+            [list.get(0).unwrap().line, list.get(1).unwrap().line],
+            [5, 6]
+        );
+        assert_eq!(list.get(0).unwrap().motion.kind, NcMotionKind::Rapid);
+        assert_eq!(list.get(1).unwrap().motion.kind, NcMotionKind::LinearFeed);
     }
 
     #[test]
     fn cursor_interpolates_nc_and_never_invents_an_initial_move() {
         let trace = simple();
-        let list = motion_list(&trace);
+        let list = motion_list(&trace).unwrap();
         assert_eq!(
             position_at(trace.initial.position_work_mm, &list, 0.0),
             [0.0, 0.0, 5.0]
@@ -4014,7 +4140,7 @@ mod tests {
 
     #[test]
     fn playback_time_uses_nc_feed_and_rapid_reference() {
-        let motions = motion_list(&simple());
+        let motions = motion_list(&simple()).unwrap();
         let timeline = MotionTimeline::from_motions(&motions).unwrap();
         // G0 10 mm a 6000 mm/min = 0.1 s.
         // G1 5 mm a F600 mm/min = 0.5 s.
@@ -4041,7 +4167,7 @@ mod tests {
             },
         )
         .unwrap();
-        let timing = MotionTimeline::from_motions(&motion_list(&trace)).unwrap();
+        let timing = MotionTimeline::from_motions(&motion_list(&trace).unwrap()).unwrap();
         assert!((timing.total() - 11.0).abs() < 1e-9);
         assert!((timing.playhead_at(1.0) - 1.0).abs() < 1e-9);
         assert!((timing.playhead_at(6.0) - 1.5).abs() < 1e-9);
