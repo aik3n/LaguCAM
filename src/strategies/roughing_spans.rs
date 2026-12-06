@@ -4,8 +4,8 @@
 use cam_libre_visor::cam_geometry::contact_solver::{ContactQuery, CutterGeometry};
 
 #[derive(Debug, PartialEq)]
-pub(crate) struct RowBounds {
-    positions: Vec<f64>,
+pub(crate) struct RowBounds<'a> {
+    positions: &'a [f64],
     upper: Vec<Option<f64>>,
     diameter: f64,
     transverse: f64,
@@ -18,14 +18,14 @@ pub(crate) struct RowBounds {
 /// exclusivamente si no hay geometria bajo el disco. Los errores se propagan.
 /// La envolvente se calcula una sola vez, independientemente de los niveles.
 #[allow(dead_code, reason = "Pendiente de integrar en el desbaste")]
-pub(crate) fn build_flat_row(
-    positions: &[f64],
+pub(crate) fn build_flat_row<'a>(
+    positions: &'a [f64],
     transverse: f64,
     along_x: bool,
     diameter: f64,
     allowance: f64,
     mut query: impl FnMut(ContactQuery) -> Result<Option<f64>, String>,
-) -> Result<RowBounds, String> {
+) -> Result<RowBounds<'a>, String> {
     if positions.len() < 2
         || !transverse.is_finite()
         || !diameter.is_finite()
@@ -41,11 +41,6 @@ pub(crate) fn build_flat_row(
     upper
         .try_reserve_exact(positions.len() - 1)
         .map_err(|e| e.to_string())?;
-    let mut owned = Vec::new();
-    owned
-        .try_reserve_exact(positions.len())
-        .map_err(|e| e.to_string())?;
-    owned.extend_from_slice(positions);
     for p in positions.windows(2) {
         let mid = p[0].midpoint(p[1]);
         let half = (mid - p[0]).max(p[1] - mid).next_up();
@@ -73,7 +68,7 @@ pub(crate) fn build_flat_row(
         upper.push(bound);
     }
     Ok(RowBounds {
-        positions: owned,
+        positions,
         upper,
         diameter,
         transverse,
@@ -81,7 +76,7 @@ pub(crate) fn build_flat_row(
     })
 }
 
-impl RowBounds {
+impl RowBounds<'_> {
     /// Une intervalos consecutivos admitidos, sin interpolar ni cruzar huecos.
     /// None significa ausencia de geometria objetivo, no ausencia de bruto.
     #[allow(dead_code, reason = "Pendiente de integrar en el desbaste")]
@@ -90,18 +85,38 @@ impl RowBounds {
             return Err("Nivel Z invalido".into());
         }
         let mut spans = Vec::new();
+        let max_spans = self.upper.len().div_ceil(2);
+        // Crecimiento acotado y falible; la estimacion incluye ambos buffers
+        // durante una reasignacion. No reservar el maximo en cada fila/nivel.
+        let mut push = |span| -> Result<(), String> {
+            if spans.len() == spans.capacity() {
+                let next = spans
+                    .capacity()
+                    .checked_mul(2)
+                    .unwrap_or(max_spans)
+                    .max(1)
+                    .min(max_spans);
+                let additional = next
+                    .checked_sub(spans.len())
+                    .filter(|n| *n > 0)
+                    .ok_or("Limite de tramos incoherente")?;
+                spans
+                    .try_reserve_exact(additional)
+                    .map_err(|e| e.to_string())?;
+            }
+            spans.push(span);
+            Ok(())
+        };
         let mut start = None;
         for (i, bound) in self.upper.iter().enumerate() {
             if bound.is_none_or(|h| h <= z) {
                 start.get_or_insert(i);
             } else if let Some(first) = start.take() {
-                spans.try_reserve(1).map_err(|e| e.to_string())?;
-                spans.push([self.positions[first], self.positions[i]]);
+                push([self.positions[first], self.positions[i]])?;
             }
         }
         if let Some(first) = start {
-            spans.try_reserve(1).map_err(|e| e.to_string())?;
-            spans.push([self.positions[first], self.positions[self.upper.len()]]);
+            push([self.positions[first], self.positions[self.upper.len()]])?;
         }
         Ok(spans)
     }
@@ -111,6 +126,23 @@ impl RowBounds {
 mod tests {
     use super::*;
     use crate::strategies::layers::LevelPlan;
+
+    #[test]
+    fn rows_share_longitudinal_coordinates_and_keep_independent_contacts() {
+        let positions = vec![0., 1., 2., 3., 4.];
+        let a = build_flat_row(&positions, 0., true, 2., 0., |_| Ok(None)).unwrap();
+        let b = build_flat_row(&positions, 1., true, 2., 0., |_| Ok(Some(1.))).unwrap();
+        assert_eq!(a.positions.as_ptr(), positions.as_ptr());
+        assert_eq!(b.positions.as_ptr(), positions.as_ptr());
+        assert_eq!(a.spans_at(0.).unwrap(), vec![[0., 4.]]);
+        assert!(b.spans_at(0.).unwrap().is_empty());
+        let mut heights = [None, Some(1.), None, Some(1.)].into_iter();
+        let c = build_flat_row(&positions, 2., true, 2., 0., |_| {
+            Ok(heights.next().unwrap())
+        })
+        .unwrap();
+        assert_eq!(c.spans_at(0.).unwrap(), vec![[0., 1.], [2., 3.]]);
+    }
 
     #[test]
     fn reuses_bounds_for_descending_levels_and_preserves_gaps() {
@@ -169,7 +201,7 @@ pub(crate) struct LateralSpans {
     pub(crate) skipped_interior: usize,
 }
 
-impl RowBounds {
+impl RowBounds<'_> {
     /// Exige una fila extendida a ambos lados del bruto por radio + holgura.
     /// Solo admite un tramo si su extremo de entrada esta completamente fuera
     /// del bruto inicial y el recorrido completo fue admitido por spans_at.
@@ -226,7 +258,7 @@ impl RowBounds {
         }
         let mut accessible = Vec::new();
         accessible
-            .try_reserve_exact(spans.len())
+            .try_reserve_exact(spans.len().min(2))
             .map_err(|e| e.to_string())?;
         let mut skipped_interior = 0;
         for [a, b] in spans {
@@ -338,7 +370,7 @@ pub(crate) struct LateralPlan {
     reason = "Pendiente de integrar en la estrategia de desbaste"
 )]
 pub(crate) fn plan_lateral(
-    rows: &[RowBounds],
+    rows: &[RowBounds<'_>],
     stock_min: [f64; 3],
     stock_max: [f64; 3],
     model_top: f64,
@@ -467,7 +499,7 @@ mod lateral_plan_tests {
     use cam_libre_visor::toolpath_links::PlannedMoveKind as K;
     const MIN: [f64; 3] = [0., 0., -10.];
     const MAX: [f64; 3] = [10., 10., 0.];
-    fn plan(rows: &[RowBounds], bottom: f64, zigzag: bool) -> LateralPlan {
+    fn plan(rows: &[RowBounds<'_>], bottom: f64, zigzag: bool) -> LateralPlan {
         let levels = super::super::layers::LevelPlan::new(MAX[2], bottom, 5.).unwrap();
         plan_lateral(rows, MIN, MAX, 0., levels, 1., 2., 5., zigzag).unwrap()
     }

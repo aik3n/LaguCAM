@@ -8,7 +8,7 @@ use cam_libre_visor::cam_geometry::contact_solver::{ContactQuery, ContactSolver,
 use cam_libre_visor::cam_geometry::zgrid::{Grid, PhaseBank};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[allow(dead_code, reason = "Pendiente de integrar en el trabajo CAM")]
+#[derive(Clone, Copy)]
 pub(crate) struct RoughingBvhParams {
     pub(crate) stock_min: [f64; 3],
     pub(crate) stock_max: [f64; 3],
@@ -26,9 +26,7 @@ pub(crate) struct RoughingBvhParams {
     pub(crate) zigzag: bool,
 }
 
-// Limites defensivos provisionales de trabajo, no parametros tecnologicos.
-const MAX_INTERVALS: usize = 1_000_000;
-const MAX_QUERIES: usize = 5_000_000;
+// Se conserva el limite provisional de filas por nivel hasta D2 siguiente.
 const MAX_ROW_LEVELS: usize = 5_000_000;
 
 fn intervals(lo: f64, hi: f64, step: f64) -> Result<usize, String> {
@@ -40,7 +38,10 @@ fn intervals(lo: f64, hi: f64, step: f64) -> Result<usize, String> {
         || step <= 0.0
         || !(hi - lo).is_finite()
         || !n.is_finite()
-        || n > MAX_INTERVALS as f64
+        // El indice y el denominador deben ser representables exactamente en f64.
+        // Ademas debe poder existir el Vec de n+1 coordenadas.
+        || n > ((1_u64 << 53) - 1) as f64
+        || n >= (isize::MAX as usize / std::mem::size_of::<f64>()) as f64
     {
         return Err("Dominio o resolucion de desbaste invalido".into());
     }
@@ -49,7 +50,11 @@ fn intervals(lo: f64, hi: f64, step: f64) -> Result<usize, String> {
 
 fn coordinates(lo: f64, hi: f64, n: usize) -> Result<Vec<f64>, String> {
     let mut result = Vec::new();
-    result.try_reserve_exact(n + 1).map_err(|e| e.to_string())?;
+    let count = n.checked_add(1).ok_or("Coordenadas fuera de rango")?;
+    if n == 0 {
+        return Err("Dominio sin intervalos".into());
+    }
+    result.try_reserve_exact(count).map_err(|e| e.to_string())?;
     for i in 0..=n {
         let x = if i == n {
             hi
@@ -64,45 +69,97 @@ fn coordinates(lo: f64, hi: f64, n: usize) -> Result<Vec<f64>, String> {
     Ok(result)
 }
 
-/// Estimacion defensiva de memoria de filas, niveles y movimientos.
-/// No es un limite RSS; se reserva antes de entregar presupuesto al motor.
-pub(crate) fn workspace_estimate(p: &RoughingBvhParams) -> Result<(usize, LevelPlan), String> {
-    let axis = if p.along_x { 0 } else { 1 };
-    let across = 1 - axis;
-    let margin = (p.diameter * 0.5 + p.gap).next_up();
-    let nx = intervals(
-        (p.stock_min[axis] - margin).next_down(),
-        (p.stock_max[axis] + margin).next_up(),
-        p.longitudinal_step,
-    )?;
-    let ny = intervals(p.stock_min[across], p.stock_max[across], p.lateral_step)? + 1;
-    let levels = LevelPlan::new(p.stock_max[2], p.bottom_z, p.stepdown)
-        .map_err(|e| format!("Niveles de desbaste: {e:?}"))?;
-    let queries = nx
-        .checked_mul(ny)
-        .filter(|n| *n <= MAX_QUERIES)
-        .ok_or("Limite de consultas de desbaste")?;
-    let row_levels = ny
-        .checked_mul(levels.len())
-        .filter(|n| *n <= MAX_ROW_LEVELS)
-        .ok_or("Limite de niveles de desbaste")?;
-    // Cada fila puede tener como maximo dos tramos accesibles desde los extremos.
-    let moves = row_levels
-        .saturating_mul(12)
-        .saturating_add(1)
-        .min(5_000_000);
-    let row_bytes = queries
-        .checked_mul(32)
-        .and_then(|v| v.checked_add(ny.checked_mul(128)?))
-        .ok_or("Memoria de filas fuera de rango")?;
-    let move_bytes = moves
-        .checked_mul(2 * std::mem::size_of::<cam_libre_visor::toolpath_links::PlannedMove>())
-        .ok_or("Memoria de movimientos fuera de rango")?;
-    let bytes = row_bytes
-        .checked_add(move_bytes)
-        .and_then(|v| v.checked_add(64 * 1024 * 1024))
-        .ok_or("Memoria de desbaste fuera de rango")?;
-    Ok((bytes, levels))
+/// Recuento y presupuesto del dominio, calculados una sola vez antes de reservar.
+/// Conserva los parametros junto con sus recuentos para impedir discrepancias.
+/// La estimacion contabiliza payload y temporales; no es una garantia de RSS.
+#[derive(Clone, Copy)]
+pub(crate) struct RoughingWorkPlan {
+    params: RoughingBvhParams,
+    levels: LevelPlan,
+    lo: f64,
+    hi: f64,
+    across: usize,
+    nx: usize,
+    ny: usize,
+    workspace_bytes: usize,
+}
+
+impl RoughingWorkPlan {
+    pub(crate) fn new(p: RoughingBvhParams) -> Result<Self, String> {
+        let axis = if p.along_x { 0 } else { 1 };
+        let across = 1 - axis;
+        let margin = (p.diameter * 0.5 + p.gap).next_up();
+        let lo = (p.stock_min[axis] - margin).next_down();
+        let hi = (p.stock_max[axis] + margin).next_up();
+        let nx = intervals(lo, hi, p.longitudinal_step)?;
+        let ny = intervals(p.stock_min[across], p.stock_max[across], p.lateral_step)?;
+        let x_points = nx.checked_add(1).ok_or("Coordenadas X/Y fuera de rango")?;
+        let row_count = ny.checked_add(1).ok_or("Numero de filas fuera de rango")?;
+        let levels = LevelPlan::new(p.stock_max[2], p.bottom_z, p.stepdown)
+            .map_err(|e| format!("Niveles de desbaste: {e:?}"))?;
+        let queries = nx
+            .checked_mul(row_count)
+            .ok_or("Consultas de desbaste fuera de rango")?;
+        let row_levels = row_count
+            .checked_mul(levels.len())
+            .filter(|n| *n <= MAX_ROW_LEVELS)
+            .ok_or("Limite de niveles de desbaste")?;
+        // Se mantiene el limite de movimientos de la version anterior (D2 siguiente).
+        let moves = row_levels
+            .checked_mul(12)
+            .and_then(|n| n.checked_add(1))
+            .ok_or("Movimientos de desbaste fuera de rango")?
+            .min(5_000_000);
+        let coord_bytes = x_points
+            .checked_add(row_count)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f64>()))
+            .ok_or("Memoria de coordenadas fuera de rango")?;
+        let contact_bytes = queries
+            .checked_mul(std::mem::size_of::<Option<f64>>())
+            .ok_or("Memoria de contactos fuera de rango")?;
+        let row_bytes = row_count
+            .checked_mul(std::mem::size_of::<super::roughing_spans::RowBounds<'_>>())
+            .ok_or("Memoria de filas fuera de rango")?;
+        // Una clasificacion a la vez: spans puede crecer geometricamente hasta
+        // ceil(nx/2). Contar simultaneamente buffer antiguo y nuevo, y 2 tramos accesibles.
+        let scratch_bytes = nx
+            .div_ceil(2)
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(2))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<[f64; 2]>()))
+            .ok_or("Memoria de clasificacion fuera de rango")?;
+        let move_bytes = moves
+            .checked_mul(2 * std::mem::size_of::<cam_libre_visor::toolpath_links::PlannedMove>())
+            .ok_or("Memoria de movimientos fuera de rango")?;
+        let workspace_bytes = coord_bytes
+            .checked_add(contact_bytes)
+            .and_then(|n| n.checked_add(row_bytes))
+            .and_then(|n| n.checked_add(scratch_bytes))
+            .and_then(|n| n.checked_add(move_bytes))
+            .and_then(|n| n.checked_add(64 * 1024 * 1024))
+            .filter(|n| *n <= isize::MAX as usize)
+            .ok_or("Memoria de desbaste fuera de rango")?;
+        Ok(Self {
+            params: p,
+            levels,
+            lo,
+            hi,
+            across,
+            nx,
+            ny,
+            workspace_bytes,
+        })
+    }
+
+    pub(crate) fn geometry_budget(&self, total: usize) -> Result<usize, String> {
+        let budget = total
+            .checked_sub(self.workspace_bytes)
+            .ok_or("Presupuesto insuficiente para las trayectorias de desbaste")?;
+        if budget < 32 * 1024 * 1024 {
+            return Err("Presupuesto insuficiente para la geometria de desbaste".into());
+        }
+        Ok(budget)
+    }
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
@@ -118,11 +175,10 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
 #[allow(dead_code, reason = "Pendiente de integrar en el trabajo CAM")]
 pub(crate) fn compute_bvh(
     solver: &mut ContactSolver,
-    p: &RoughingBvhParams,
-    levels: LevelPlan,
+    work: &RoughingWorkPlan,
     cancelled: &AtomicBool,
 ) -> Result<LateralPlan, String> {
-    compute_with_query(p, levels, cancelled, |q, _| {
+    compute_with_query(work, cancelled, |q, _| {
         solver
             .solve(q, cancelled)
             .map(|h| h.tip_z_model)
@@ -135,13 +191,13 @@ pub(crate) fn compute_bvh(
 #[allow(dead_code, reason = "Pendiente de integrar en el trabajo CAM")]
 pub(crate) fn compute_zgrid(
     grid: &Grid,
-    p: &RoughingBvhParams,
-    levels: LevelPlan,
+    work: &RoughingWorkPlan,
     kernel_budget: usize,
     cancelled: &AtomicBool,
 ) -> Result<LateralPlan, String> {
     let mut bank = None;
-    compute_with_query(p, levels, cancelled, |q, max_diameter| {
+    let p = &work.params;
+    compute_with_query(work, cancelled, |q, max_diameter| {
         check_cancelled(cancelled)?;
         let CutterGeometry::Flat { diameter_model } = q.cutter else {
             return Err("Envolvente no plana".into());
@@ -165,12 +221,13 @@ pub(crate) fn compute_zgrid(
 }
 
 fn compute_with_query(
-    p: &RoughingBvhParams,
-    levels: LevelPlan,
+    work: &RoughingWorkPlan,
     cancelled: &AtomicBool,
     mut query: impl FnMut(ContactQuery, f64) -> Result<Option<f64>, String>,
 ) -> Result<LateralPlan, String> {
     check_cancelled(cancelled)?;
+    let p = &work.params;
+    let levels = work.levels;
     if p.stock_min
         .iter()
         .zip(p.stock_max)
@@ -199,21 +256,7 @@ fn compute_with_query(
     if !levels.matches(p.stock_max[2], p.bottom_z, p.stepdown) {
         return Err("Plan de niveles incompatible con el desbaste".into());
     }
-    let axis = if p.along_x { 0 } else { 1 };
-    let across = 1 - axis;
-    let margin = (p.diameter * 0.5 + p.gap).next_up();
-    let lo = (p.stock_min[axis] - margin).next_down();
-    let hi = (p.stock_max[axis] + margin).next_up();
-    let nx = intervals(lo, hi, p.longitudinal_step)?;
-    let ny = intervals(p.stock_min[across], p.stock_max[across], p.lateral_step)?;
-    if nx.checked_mul(ny + 1).is_none_or(|n| n > MAX_QUERIES)
-        || (ny + 1)
-            .checked_mul(levels.len())
-            .is_none_or(|n| n > MAX_ROW_LEVELS)
-    {
-        return Err("Limite provisional de trabajo de desbaste".into());
-    }
-    let positions = coordinates(lo, hi, nx)?;
+    let positions = coordinates(work.lo, work.hi, work.nx)?;
     // Mismo redondeo hacia fuera que build_flat_row. El adaptador verifica
     // cada diametro solicitado contra este maximo antes de consultar el grid.
     let max_diameter = positions
@@ -227,7 +270,8 @@ fn compute_with_query(
     if !max_diameter.is_finite() || max_diameter <= 0.0 {
         return Err("Diametro de envolvente fuera de rango".into());
     }
-    let transverse = coordinates(p.stock_min[across], p.stock_max[across], ny)?;
+    let across = work.across;
+    let transverse = coordinates(p.stock_min[across], p.stock_max[across], work.ny)?;
     let mut rows = Vec::new();
     rows.try_reserve_exact(transverse.len())
         .map_err(|e| e.to_string())?;
@@ -323,10 +367,11 @@ mod tests {
         };
         let (mut solver, _) = ContactSolver::open_stl(&file.0, limits, &cancel).unwrap();
         let p = params();
-        let (_, levels) = workspace_estimate(&p).unwrap();
-        let result = compute_bvh(&mut solver, &p, levels, &cancel).unwrap();
-        let wrong = LevelPlan::new(p.stock_max[2], p.bottom_z, p.stepdown * 2.0).unwrap();
-        assert!(compute_bvh(&mut solver, &p, wrong, &cancel).is_err());
+        let work = RoughingWorkPlan::new(p).unwrap();
+        let result = compute_bvh(&mut solver, &work, &cancel).unwrap();
+        let mut wrong = work;
+        wrong.levels = LevelPlan::new(p.stock_max[2], p.bottom_z, p.stepdown * 2.0).unwrap();
+        assert!(compute_bvh(&mut solver, &wrong, &cancel).is_err());
         let cuts: Vec<_> = result
             .path
             .moves
@@ -341,7 +386,7 @@ mod tests {
             assert!(m.from[2] == -5. || m.from[2] == -10.);
         }
         cancel.store(true, Ordering::Relaxed);
-        assert!(compute_bvh(&mut solver, &p, levels, &cancel).is_err());
+        assert!(compute_bvh(&mut solver, &work, &cancel).is_err());
     }
     #[test]
     fn real_zgrid_strip_blocks_crossing_and_stays_within_bvh_cuts() {
@@ -350,8 +395,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let source = GridSource::open(&file.0, 0.25, 16 * 1024 * 1024, None, &cancel).unwrap();
         let p = params();
-        let (_, levels) = workspace_estimate(&p).unwrap();
-        let result = compute_zgrid(source.grid(), &p, levels, 32 * 1024 * 1024, &cancel).unwrap();
+        let work = RoughingWorkPlan::new(p).unwrap();
+        let result = compute_zgrid(source.grid(), &work, 32 * 1024 * 1024, &cancel).unwrap();
         let cuts: Vec<_> = result
             .path
             .moves
@@ -370,7 +415,7 @@ mod tests {
             cache_bytes: 50 * 1024,
         };
         let (mut solver, _) = ContactSolver::open_stl(&file.0, limits, &cancel).unwrap();
-        let reference = compute_bvh(&mut solver, &p, levels, &cancel).unwrap();
+        let reference = compute_bvh(&mut solver, &work, &cancel).unwrap();
         for m in cuts {
             assert!(reference.path.moves.iter().any(|r| {
                 r.kind == K::Cutting
@@ -380,9 +425,9 @@ mod tests {
                     && r.from[0].max(r.to[0]) >= m.from[0].max(m.to[0])
             }));
         }
-        assert!(compute_zgrid(source.grid(), &p, levels, 1, &cancel).is_err());
+        assert!(compute_zgrid(source.grid(), &work, 1, &cancel).is_err());
         cancel.store(true, Ordering::Relaxed);
-        assert!(compute_zgrid(source.grid(), &p, levels, 32 * 1024 * 1024, &cancel).is_err());
+        assert!(compute_zgrid(source.grid(), &work, 32 * 1024 * 1024, &cancel).is_err());
     }
 
     #[test]
@@ -393,6 +438,37 @@ mod tests {
         assert_eq!(points[n], 10.);
         assert!(points.windows(2).all(|p| p[1] - p[0] <= 3.));
         assert!(intervals(0., 10., 0.).is_err());
-        assert!(intervals(0., 10., 1e-9).is_err());
+        assert_eq!(intervals(0., 1_000_001., 1.).unwrap(), 1_000_001);
+        assert!(intervals(0., 10., 1e-30).is_err());
+    }
+    #[test]
+    fn workspace_uses_resource_budget_instead_of_fixed_query_limit() {
+        let mut p = params();
+        p.longitudinal_step = 0.00001;
+        let work = RoughingWorkPlan::new(p).unwrap();
+        assert!(work.nx > 1_000_000);
+        assert!(work.nx.checked_mul(work.ny + 1).unwrap() > 5_000_000);
+        assert!(work.geometry_budget(1).is_err());
+        assert!(
+            work.geometry_budget(work.workspace_bytes + 32 * 1024 * 1024 - 1)
+                .is_err()
+        );
+        assert_eq!(
+            work.geometry_budget(work.workspace_bytes + 32 * 1024 * 1024)
+                .unwrap(),
+            32 * 1024 * 1024
+        );
+        assert_eq!(work.ny, 10);
+        // No se reservan las filas para esta prueba de preflight.
+    }
+
+    #[test]
+    fn workspace_rejects_overflow_and_keeps_row_level_limit() {
+        let mut p = params();
+        p.longitudinal_step = 1e-30;
+        assert!(RoughingWorkPlan::new(p).is_err());
+        let mut p = params();
+        p.lateral_step = 0.000001;
+        assert!(RoughingWorkPlan::new(p).is_err());
     }
 }
