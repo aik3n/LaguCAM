@@ -1,6 +1,7 @@
 //! Estrategias CAM incorporadas.
 pub(crate) mod layers;
 pub(crate) mod parallel;
+pub(crate) mod roughing_bvh;
 pub(crate) mod roughing_spans;
 
 use crate::project::operations::OperationKind;

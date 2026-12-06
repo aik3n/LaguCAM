@@ -1,0 +1,248 @@
+//! Adaptador de desbaste plano sobre un solver BVH ya preparado.
+//! Sin UI, cache de proyecto, postprocesado ni simulacion.
+use super::roughing_spans::{LateralPlan, build_flat_row, plan_lateral};
+use cam_libre_visor::cam_geometry::contact_solver::ContactSolver;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[allow(dead_code, reason = "Pendiente de integrar en el trabajo CAM")]
+pub(crate) struct RoughingBvhParams {
+    pub(crate) stock_min: [f64; 3],
+    pub(crate) stock_max: [f64; 3],
+    pub(crate) model_top: f64,
+    pub(crate) bottom_z: f64,
+    pub(crate) diameter: f64,
+    pub(crate) allowance: f64,
+    pub(crate) longitudinal_step: f64,
+    pub(crate) lateral_step: f64,
+    pub(crate) stepdown: f64,
+    pub(crate) gap: f64,
+    pub(crate) approach_mm: f64,
+    pub(crate) clearance_mm: f64,
+    pub(crate) along_x: bool,
+    pub(crate) zigzag: bool,
+}
+
+// Limites defensivos provisionales de trabajo, no parametros tecnologicos.
+const MAX_INTERVALS: usize = 1_000_000;
+const MAX_QUERIES: usize = 5_000_000;
+const MAX_ROW_LEVELS: usize = 5_000_000;
+
+fn intervals(lo: f64, hi: f64, step: f64) -> Result<usize, String> {
+    let n = ((hi - lo) / step).ceil().max(1.0);
+    if !lo.is_finite()
+        || !hi.is_finite()
+        || lo >= hi
+        || !step.is_finite()
+        || step <= 0.0
+        || !(hi - lo).is_finite()
+        || !n.is_finite()
+        || n > MAX_INTERVALS as f64
+    {
+        return Err("Dominio o resolucion de desbaste invalido".into());
+    }
+    Ok(n as usize)
+}
+
+fn coordinates(lo: f64, hi: f64, n: usize) -> Result<Vec<f64>, String> {
+    let mut result = Vec::new();
+    result.try_reserve_exact(n + 1).map_err(|e| e.to_string())?;
+    for i in 0..=n {
+        let x = if i == n {
+            hi
+        } else {
+            lo + (hi - lo) * (i as f64 / n as f64)
+        };
+        if !x.is_finite() || result.last().is_some_and(|p| *p >= x) {
+            return Err("Resolucion de coordenadas insuficiente".into());
+        }
+        result.push(x);
+    }
+    Ok(result)
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Relaxed) {
+        Err("Calculo cancelado".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// El solver debe corresponder al STL original en coordenadas modelo.
+/// No crea otro indice ni usa la malla de visualizacion.
+#[allow(dead_code, reason = "Pendiente de integrar en el trabajo CAM")]
+pub(crate) fn compute_bvh(
+    solver: &mut ContactSolver,
+    p: &RoughingBvhParams,
+    cancelled: &AtomicBool,
+) -> Result<LateralPlan, String> {
+    check_cancelled(cancelled)?;
+    if p.stock_min
+        .iter()
+        .zip(p.stock_max)
+        .any(|(a, b)| !a.is_finite() || !b.is_finite() || *a >= b)
+        || !p.model_top.is_finite()
+        || !p.bottom_z.is_finite()
+        || p.bottom_z < p.stock_min[2]
+        || p.bottom_z > p.stock_max[2]
+        || !p.diameter.is_finite()
+        || p.diameter * 0.5 <= 0.0
+        || !p.allowance.is_finite()
+        || p.allowance < 0.0
+        || !p.gap.is_finite()
+        || p.gap <= 0.0
+        || !p.lateral_step.is_finite()
+        || p.lateral_step <= 0.0
+        || p.lateral_step > p.diameter
+        || !p.approach_mm.is_finite()
+        || p.approach_mm <= 0.0
+        || !p.clearance_mm.is_finite()
+        || p.clearance_mm <= p.approach_mm
+        || p.clearance_mm > 1_000_000.0
+    {
+        return Err("Parametros BVH de desbaste invalidos".into());
+    }
+    let levels = super::layers::descending_levels(p.stock_max[2], p.bottom_z, p.stepdown)
+        .map_err(|e| format!("Niveles de desbaste: {e:?}"))?;
+    let axis = if p.along_x { 0 } else { 1 };
+    let across = 1 - axis;
+    let margin = (p.diameter * 0.5 + p.gap).next_up();
+    let lo = (p.stock_min[axis] - margin).next_down();
+    let hi = (p.stock_max[axis] + margin).next_up();
+    let nx = intervals(lo, hi, p.longitudinal_step)?;
+    let ny = intervals(p.stock_min[across], p.stock_max[across], p.lateral_step)?;
+    if nx.checked_mul(ny + 1).is_none_or(|n| n > MAX_QUERIES)
+        || (ny + 1)
+            .checked_mul(levels.len())
+            .is_none_or(|n| n > MAX_ROW_LEVELS)
+    {
+        return Err("Limite provisional de trabajo de desbaste".into());
+    }
+    let positions = coordinates(lo, hi, nx)?;
+    let transverse = coordinates(p.stock_min[across], p.stock_max[across], ny)?;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(transverse.len())
+        .map_err(|e| e.to_string())?;
+    for t in transverse {
+        check_cancelled(cancelled)?;
+        rows.push(build_flat_row(
+            &positions,
+            t,
+            p.along_x,
+            p.diameter,
+            p.allowance,
+            |q| {
+                solver
+                    .solve(q, cancelled)
+                    .map(|h| h.tip_z_model)
+                    .map_err(|e| e.to_string())
+            },
+        )?);
+    }
+    check_cancelled(cancelled)?;
+    let result = plan_lateral(
+        &rows,
+        p.stock_min,
+        p.stock_max,
+        p.model_top,
+        p.bottom_z,
+        p.stepdown,
+        p.gap,
+        p.approach_mm,
+        p.clearance_mm,
+        p.zigzag,
+    )?;
+    check_cancelled(cancelled)?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_libre_visor::cam_geometry::service::ContactEngineLimits;
+    use cam_libre_visor::toolpath_links::PlannedMoveKind as K;
+    struct TempStl(std::path::PathBuf);
+    impl Drop for TempStl {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    fn strip() -> TempStl {
+        // Estrecha superficie horizontal en x=5..5.1, y=-2..12, z=0.
+        let a = [5.0_f32, -2., 0.];
+        let b = [5.1_f32, -2., 0.];
+        let c = [5.1_f32, 12., 0.];
+        let d = [5.0_f32, 12., 0.];
+        let mut bytes = vec![0u8; 80];
+        bytes.extend(2u32.to_le_bytes());
+        for tri in [[a, b, c], [a, c, d]] {
+            for v in [[0.0_f32, 0., 1.], tri[0], tri[1], tri[2]] {
+                for x in v {
+                    bytes.extend(x.to_le_bytes());
+                }
+            }
+            bytes.extend(0u16.to_le_bytes());
+        }
+        let file = TempStl(
+            std::env::temp_dir().join(format!("lagucam-roughing-{}.stl", uuid::Uuid::new_v4())),
+        );
+        std::fs::write(&file.0, bytes).unwrap();
+        file
+    }
+    fn params() -> RoughingBvhParams {
+        RoughingBvhParams {
+            stock_min: [0., 0., -10.],
+            stock_max: [10., 10., 0.],
+            model_top: 0.,
+            bottom_z: -10.,
+            diameter: 1.,
+            allowance: 0.,
+            longitudinal_step: 2.,
+            lateral_step: 1.,
+            stepdown: 5.,
+            gap: 0.5,
+            approach_mm: 2.,
+            clearance_mm: 5.,
+            along_x: true,
+            zigzag: true,
+        }
+    }
+    #[test]
+    fn real_bvh_strip_blocks_crossing_between_samples() {
+        let file = strip();
+        let cancel = AtomicBool::new(false);
+        let limits = ContactEngineLimits {
+            max_triangles: 100,
+            max_accounted_bytes: 2_000_000,
+            cache_bytes: 50 * 1024,
+        };
+        let (mut solver, _) = ContactSolver::open_stl(&file.0, limits, &cancel).unwrap();
+        let p = params();
+        let result = compute_bvh(&mut solver, &p, &cancel).unwrap();
+        let cuts: Vec<_> = result
+            .path
+            .moves
+            .iter()
+            .filter(|m| m.kind == K::Cutting)
+            .collect();
+        assert!(!cuts.is_empty());
+        assert!(cuts.iter().any(|m| m.from[0] < 0.));
+        assert!(cuts.iter().any(|m| m.from[0] > 10.));
+        for m in cuts {
+            assert!(m.from[0].max(m.to[0]) <= 4.5 || m.from[0].min(m.to[0]) >= 5.6);
+            assert!(m.from[2] == -5. || m.from[2] == -10.);
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert!(compute_bvh(&mut solver, &p, &cancel).is_err());
+    }
+    #[test]
+    fn grid_includes_both_edges_and_rejects_excessive_resolution() {
+        let n = intervals(-1., 10., 3.).unwrap();
+        let points = coordinates(-1., 10., n).unwrap();
+        assert_eq!(points[0], -1.);
+        assert_eq!(points[n], 10.);
+        assert!(points.windows(2).all(|p| p[1] - p[0] <= 3.));
+        assert!(intervals(0., 10., 0.).is_err());
+        assert!(intervals(0., 10., 1e-9).is_err());
+    }
+}
