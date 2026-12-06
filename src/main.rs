@@ -183,6 +183,7 @@ struct App {
     nc_export_ui: nc_export_ui::NcExportUi,
     nc_batch_export: cam_combined_nc::NcBatchExportUi,
     nc_playback_ui: nc_playback_ui::NcPlaybackUi,
+    cam: cam_session::CamSession,
     test_parallel: test_parallel::TestParallelPanel,
     pending_cam_command: Option<project_ui::OperationCommand>,
     batch_calculation: Option<cam_batch::BatchCalculation>,
@@ -262,6 +263,7 @@ impl App {
             nc_export_ui: nc_export_ui::NcExportUi::default(),
             nc_batch_export: cam_combined_nc::NcBatchExportUi::default(),
             nc_playback_ui: nc_playback_ui::NcPlaybackUi::default(),
+            cam: cam_session::CamSession::default(),
             test_parallel: test_parallel::TestParallelPanel::default(),
             pending_cam_command: None,
             batch_calculation: None,
@@ -297,12 +299,12 @@ impl App {
             panels: panel_layout::PanelLayout::load(),
             options: options::Options::load(&cc.egui_ctx),
         };
-        app.test_parallel.set_geometry(
+        app.cam.set_geometry(
             app.options.geometry_step_mm(),
             &mut app.project,
             &app.tool_library,
         );
-        app.test_parallel.set_memory(app.options.memory_settings());
+        app.cam.set_memory(app.options.memory_settings());
         if let Some(path) = std::env::args_os().nth(1) {
             app.open(PathBuf::from(path), cc.egui_ctx.clone());
         }
@@ -332,6 +334,7 @@ impl App {
         *self.pick_result.lock() = None;
         self.pivot_press = PivotPress::default();
         self.opening_project = opening;
+        self.cam.clear_source();
         self.test_parallel.clear_source();
         self.pending_cam_command = None;
         self.batch_calculation = None;
@@ -615,6 +618,7 @@ impl App {
     fn execute_action(&mut self, action: FileAction, ctx: egui::Context) {
         match action {
             FileAction::New => {
+                self.cam.clear_source();
                 self.test_parallel.clear_source();
                 self.pending_cam_command = None;
                 self.batch_calculation = None;
@@ -717,6 +721,7 @@ impl App {
             let doc = persistence::read_project(&path)?;
             let Some(mut stl_path) = doc.resolve_stl(&path) else {
                 let restored = doc.state.restore(String::new(), None)?;
+                self.cam.clear_source();
                 self.test_parallel.clear_source();
                 self.pending_cam_command = None;
                 self.batch_calculation = None;
@@ -990,13 +995,13 @@ impl App {
                 ui.separator();
                 if ui
                     .add_enabled(
-                        self.test_parallel.has_calculation_report()
+                        self.test_parallel.has_calculation_report(&self.cam)
                             && self.batch_calculation.is_none(),
                         egui::Button::new("Último resumen CAM…"),
                     )
                     .clicked()
                 {
-                    self.test_parallel.open_calculation_report();
+                    self.test_parallel.open_calculation_report(&self.cam);
                     ui.close();
                 }
                 ui.separator();
@@ -1028,7 +1033,7 @@ impl App {
             .get(index)
             .ok_or("La operacion solicitada ya no existe")?;
         if op.status != project::operations::OperationStatus::Ready
-            || self.test_parallel.results().nc_result(index).is_none()
+            || self.cam.results().nc_result(index).is_none()
         {
             return Err("La operacion no dispone de una trayectoria CAM valida".into());
         }
@@ -1052,7 +1057,7 @@ impl App {
     fn load_operation_material(&mut self, index: usize, calculate: bool) -> Result<(), String> {
         self.nc_playback_ui.start_preparation(
             &self.project,
-            self.test_parallel.results(),
+            self.cam.results(),
             &self.tool_library,
             &self.post_ui,
             self.current_stl_path.as_deref(),
@@ -1068,7 +1073,7 @@ impl App {
         self.nc_playback_ui.poll_preparation(
             ctx,
             &self.project,
-            self.test_parallel.results(),
+            self.cam.results(),
             &self.tool_library,
             &self.post_ui,
         );
@@ -1086,7 +1091,7 @@ impl App {
         }
         if !self.nc_playback_ui.cached_material_available(
             &self.project,
-            self.test_parallel.results(),
+            self.cam.results(),
             &self.tool_library,
             &self.post_ui,
         ) {
@@ -1108,7 +1113,7 @@ impl App {
         if command == OperationCommand::GenerateAllNc {
             if self.project.selection != project::selection::Selection::Operations {
                 self.message = "ERROR: Selecciona el nodo Operaciones".into();
-            } else if self.batch_calculation.is_some() || self.test_parallel.calculation_running() {
+            } else if self.batch_calculation.is_some() || self.cam.calculation_running() {
                 self.message = "ERROR: Espera a que termine el calculo CAM".into();
             } else {
                 self.nc_batch_export.open_for_batch();
@@ -1170,13 +1175,13 @@ impl App {
                 .any(|(i, op)| {
                     op.active
                         && (op.status != project::operations::OperationStatus::Ready
-                            || self.test_parallel.results().nc_result(i).is_none())
+                            || self.cam.results().nc_result(i).is_none())
                 })
         {
             self.start_individual_accumulated_calculation(index, ctx);
             return;
         }
-        if self.test_parallel.results().nc_result(index).is_some()
+        if self.cam.results().nc_result(index).is_some()
             && self
                 .project
                 .operations
@@ -1191,19 +1196,20 @@ impl App {
             }
             return;
         }
-        if self.test_parallel.is_calculating(index) {
+        if self.cam.is_calculating(index) {
             if !matches!(command, OperationCommand::Calculate(_)) {
                 self.pending_cam_command = Some(command);
                 self.message = "Calculo en curso; la accion continuara cuando termine".into();
             }
             return;
         }
-        if self.test_parallel.calculation_running() {
+        if self.cam.calculation_running() {
             self.message = "ERROR: Ya se esta calculando otra operacion".into();
             return;
         }
         self.test_parallel.begin_report_group();
-        match self.test_parallel.calculate_operation(
+        match test_parallel::TestParallelPanel::calculate_operation(
+            &mut self.cam,
             index,
             &mut self.project,
             self.current_stl_path.as_deref(),
@@ -1226,7 +1232,7 @@ impl App {
         let Some(command) = self.pending_cam_command else {
             return;
         };
-        if self.test_parallel.calculation_running() {
+        if self.cam.calculation_running() {
             return;
         }
         self.pending_cam_command = None;
@@ -1245,7 +1251,7 @@ impl App {
     fn start_batch_simulation(&mut self, calculate: bool) -> Result<(), String> {
         self.nc_playback_ui.start_preparation(
             &self.project,
-            self.test_parallel.results(),
+            self.cam.results(),
             &self.tool_library,
             &self.post_ui,
             self.current_stl_path.as_deref(),
@@ -1258,7 +1264,7 @@ impl App {
     fn start_batch_calculation(&mut self, ctx: &egui::Context, simulate_after: bool) {
         if self.busy()
             || self.batch_calculation.is_some()
-            || self.test_parallel.calculation_running()
+            || self.cam.calculation_running()
             || self.pending_cam_command.is_some()
         {
             self.message = "ERROR: Ya existe otra tarea CAM en curso".into();
@@ -1279,10 +1285,7 @@ impl App {
     }
 
     fn start_individual_accumulated_calculation(&mut self, index: usize, ctx: &egui::Context) {
-        if self.busy()
-            || self.test_parallel.calculation_running()
-            || self.batch_calculation.is_some()
-        {
+        if self.busy() || self.cam.calculation_running() || self.batch_calculation.is_some() {
             self.message = "ERROR: Ya existe una tarea CAM en curso".into();
             return;
         }
@@ -1303,7 +1306,7 @@ impl App {
         let Some(mut batch) = self.batch_calculation.take() else {
             return;
         };
-        if self.test_parallel.calculation_running() {
+        if self.cam.calculation_running() {
             self.batch_calculation = Some(batch);
             return;
         }
@@ -1314,7 +1317,7 @@ impl App {
                 .items
                 .get(index)
                 .is_some_and(|op| op.status == project::operations::OperationStatus::Ready)
-                && self.test_parallel.results().nc_result(index).is_some()
+                && self.cam.results().nc_result(index).is_some()
             {
                 batch.calculated += 1;
             } else {
@@ -1324,10 +1327,9 @@ impl App {
                     .items
                     .get(index)
                     .map_or_else(|| format!("Operacion {}", index + 1), |op| op.name.clone());
-                batch.errors.push(format!(
-                    "{name}: {}",
-                    self.test_parallel.calculation_message()
-                ));
+                batch
+                    .errors
+                    .push(format!("{name}: {}", self.cam.calculation_message()));
             }
         }
         while let Some(index) = batch.queued.pop_front() {
@@ -1343,12 +1345,13 @@ impl App {
                 continue;
             }
             if operation.status == project::operations::OperationStatus::Ready
-                && self.test_parallel.results().nc_result(index).is_some()
+                && self.cam.results().nc_result(index).is_some()
             {
                 batch.reused += 1;
                 continue;
             }
-            match self.test_parallel.calculate_operation(
+            match test_parallel::TestParallelPanel::calculate_operation(
+                &mut self.cam,
                 index,
                 &mut self.project,
                 self.current_stl_path.as_deref(),
@@ -1427,12 +1430,8 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_millis(80));
             } else if self.message.starts_with("ERROR") {
                 ui.colored_label(egui::Color32::RED, &self.message);
-            } else if self
-                .test_parallel
-                .calculation_message()
-                .starts_with("ERROR")
-            {
-                ui.colored_label(egui::Color32::RED, self.test_parallel.calculation_message());
+            } else if self.cam.calculation_message().starts_with("ERROR") {
+                ui.colored_label(egui::Color32::RED, self.cam.calculation_message());
             }
         });
     }
@@ -1470,8 +1469,8 @@ impl App {
     }
 
     fn show_processing(&mut self, ctx: &egui::Context) {
-        let cam = self.test_parallel.calculation_progress();
-        let phases = self.test_parallel.calculation_phases();
+        let cam = self.cam.calculation_progress();
+        let phases = self.cam.calculation_phases();
         if cam.is_some() || self.batch_calculation.is_some() {
             self.cam_progress_started.get_or_insert_with(Instant::now);
         } else {
@@ -1537,9 +1536,9 @@ impl App {
             egui::vec2(-16.0, 52.0),
             |ui| {
                 if let Some(phases) = &phases {
-                    let contacts = self.test_parallel.contact_phase_active(phases);
+                    let contacts = self.cam.contact_phase_active(phases);
                     phases.show(ui, if contacts { fraction } else { None }, cancelling);
-                    if contacts && let Some(eta) = self.test_parallel.calculation_eta_seconds() {
+                    if contacts && let Some(eta) = self.cam.calculation_eta_seconds() {
                         ui.weak(format!(
                             "ETA contactos: {:02}:{:02}:{:02}",
                             eta / 3600,
@@ -1556,7 +1555,7 @@ impl App {
             },
         );
         if cancel {
-            self.test_parallel.cancel_current_calculation();
+            self.cam.cancel_current_calculation();
             self.batch_calculation = None;
             self.pending_cam_command = None;
         }
@@ -1692,7 +1691,7 @@ impl App {
         let cam_marker_renderer = Arc::clone(&self.cam_marker_renderer);
         let (input_status, input_surface) = self.nc_playback_ui.operation_input_preview(
             &self.project,
-            self.test_parallel.results(),
+            self.cam.results(),
             &self.tool_library,
             &self.post_ui,
             ui.ctx(),
@@ -1700,7 +1699,11 @@ impl App {
         let stock_geometry = stock_render::StockGeometry::from_project(&self.project)
             .map(|geometry| geometry.with_input_status(input_status));
         let marker_instances = self.project.model.as_ref().map_or_else(Vec::new, |model| {
-            self.test_parallel.marker_instances_3d(model, &self.project)
+            test_parallel::TestParallelPanel::marker_instances_3d(
+                self.cam.results(),
+                model,
+                &self.project,
+            )
         });
         let lod_enabled = self.options.dynamic_lod();
         let picking = self.pending_pick.take();
@@ -1826,7 +1829,8 @@ impl App {
             sections.paint(ui, rect, model, yaw, pitch, distance, pan, projection);
         }
         if let Some(model) = &self.project.model {
-            self.test_parallel.paint(
+            test_parallel::TestParallelPanel::paint(
+                self.cam.results(),
                 ui,
                 rect,
                 model,
@@ -1850,7 +1854,7 @@ impl App {
             self.nc_playback_ui.set_simulator_panel_open(false);
         }
         let material_busy = self.busy()
-            || self.test_parallel.calculation_running()
+            || self.cam.calculation_running()
             || self.batch_calculation.is_some()
             || self.pending_cam_command.is_some();
         if let Some(command) =
@@ -2037,15 +2041,22 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let _frame_span = diagnostics::Span::slow("UI frame");
         self.poll(ui.ctx());
-        self.test_parallel
-            .sync_tools(&mut self.project, &self.tool_library);
-        self.test_parallel
-            .poll(ui.ctx(), &mut self.project, self.options.show_cam_report());
+        self.cam.sync_tools(&mut self.project, &self.tool_library);
+        if let Some(index) = self.cam.poll(&mut self.project) {
+            self.test_parallel.result_published(
+                &mut self.cam,
+                index,
+                &self.project,
+                self.options.show_cam_report(),
+            );
+        } else if self.cam.calculation_running() {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
         self.resume_pending_cam_command();
         self.continue_batch_calculation(ui.ctx());
         if self.nc_playback_ui.sync_batch_session(
             &self.project,
-            self.test_parallel.results(),
+            self.cam.results(),
             &self.tool_library,
             &self.post_ui,
         ) {
@@ -2086,6 +2097,7 @@ impl eframe::App for App {
             && to < self.project.operations.items.len()
         {
             use project::operations::remap_index_after_move;
+            self.cam.operation_moved(from, to);
             self.test_parallel.operation_moved(from, to);
             if let Some(batch) = self.batch_calculation.as_mut() {
                 batch.remap_after_move(from, to);
@@ -2106,8 +2118,7 @@ impl eframe::App for App {
             }
         }
         if self.project.clearance_mm != before_clearance {
-            self.test_parallel
-                .sync_tools(&mut self.project, &self.tool_library);
+            self.cam.sync_tools(&mut self.project, &self.tool_library);
             self.nc_batch_export.invalidate();
             self.message = "Z de seguridad global modificada: trayectorias CAM invalidadas".into();
         }
@@ -2115,17 +2126,16 @@ impl eframe::App for App {
             self.section_profiles = None;
             self.sample_profiles = None;
             self.sample_profile_job = None;
-            self.test_parallel
-                .sync_tools(&mut self.project, &self.tool_library);
+            self.cam.sync_tools(&mut self.project, &self.tool_library);
             self.message = "Transformacion STL aplicada: bruto reajustado y CAM invalidado; revisar setup y area de corte".into();
         }
         if let Some(command) = self.panels.take_operation_command() {
             self.request_cam_command(command, ui.ctx());
         }
         if let Some(index) = self.panels.take_report_operation() {
-            if let Err(error) = self
-                .test_parallel
-                .open_operation_report(index, &self.project)
+            if let Err(error) =
+                self.test_parallel
+                    .open_operation_report(&self.cam, index, &self.project)
             {
                 self.message = format!("ERROR: {error}");
             }
@@ -2134,6 +2144,7 @@ impl eframe::App for App {
             self.test_parallel.open_editor(index, &self.project);
         }
         self.test_parallel.show_editor(
+            &mut self.cam,
             ui.ctx(),
             &mut self.project,
             self.current_stl_path.as_deref(),
@@ -2161,12 +2172,11 @@ impl eframe::App for App {
             &mut self.tool_library,
             self.tool_library_path.as_deref(),
         );
-        self.test_parallel
-            .sync_tools(&mut self.project, &self.tool_library);
+        self.cam.sync_tools(&mut self.project, &self.tool_library);
         self.nc_export_ui.show(
             ui.ctx(),
             &self.project,
-            self.test_parallel.results(),
+            self.cam.results(),
             &self.tool_library,
             &self.post_ui,
             &self.machine_ui,
@@ -2174,7 +2184,7 @@ impl eframe::App for App {
         self.nc_batch_export.show(
             ui.ctx(),
             &self.project,
-            self.test_parallel.results(),
+            self.cam.results(),
             &self.tool_library,
             &self.post_ui,
             &self.machine_ui,
@@ -2194,14 +2204,13 @@ impl eframe::App for App {
         self.post_ui.show(ui.ctx());
         self.machine_ui.show(ui.ctx());
         let geometry_editable = !self.busy()
-            && !self.test_parallel.calculation_running()
+            && !self.cam.calculation_running()
             && self.batch_calculation.is_none()
             && self.pending_cam_command.is_none()
             && !self.nc_playback_ui.material_calculation_running();
         self.options.show(ui.ctx(), geometry_editable);
-        self.test_parallel
-            .set_memory(self.options.memory_settings());
-        if self.test_parallel.set_geometry(
+        self.cam.set_memory(self.options.memory_settings());
+        if self.cam.set_geometry(
             self.options.geometry_step_mm(),
             &mut self.project,
             &self.tool_library,
@@ -2245,7 +2254,8 @@ impl eframe::App for App {
             && self.pending_cam_command.is_none()
             && !self.ask_unsaved
         {
-            self.test_parallel.show_calculation_report(ui.ctx());
+            self.test_parallel
+                .show_calculation_report(&self.cam, ui.ctx());
         }
     }
 
