@@ -119,6 +119,39 @@ impl SavedParallelParameters {
     }
 }
 
+// Cambiar al modificar la semantica del muestreo o la planificacion de enlaces.
+pub(crate) const CALCULATION_VERSION: u32 = 4;
+
+/// Parametros que determinan el contacto y los movimientos en coordenadas modelo.
+/// No incluye F/S (tecnologia), nombre ni el diametro legado: la herramienta
+/// efectiva procede exclusivamente del UUID resuelto en la biblioteca.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ParallelCalculationInputs {
+    stepover: f64,
+    longitudinal: f64,
+    along_x: bool,
+    allowance_mm: f64,
+    offset_z_mm: f64,
+    pass_pattern: RasterPattern,
+    approach_mm: f64,
+    area_xy: Option<TestAreaXY>,
+}
+
+impl From<ParallelTestParameters> for ParallelCalculationInputs {
+    fn from(p: ParallelTestParameters) -> Self {
+        Self {
+            stepover: p.stepover,
+            longitudinal: p.longitudinal,
+            along_x: p.along_x,
+            allowance_mm: p.allowance_mm,
+            offset_z_mm: p.offset_z_mm,
+            pass_pattern: p.pass_pattern,
+            approach_mm: p.approach_mm,
+            area_xy: p.area_xy,
+        }
+    }
+}
+
 fn allowance_is_zero(value: &f64) -> bool {
     *value == 0.0
 }

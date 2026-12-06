@@ -1,56 +1,19 @@
-//! Procedencia e invalidacion de los resultados del acabado paralelo TEST.
+//! Procedencia comun e invalidacion de los resultados CAM.
 //!
 //! No almacena trayectorias en .lagucam ni certifica colisiones. Se conserva
 //! la hipotesis actual: una unidad STL equivale a un milimetro.
 
-use super::{
-    Project,
-    operations::{OperationKind, ParallelTestParameters, TestAreaXY},
-    persistence::sample_identity,
-};
+use super::{Project, persistence::sample_identity};
+use crate::strategies::StrategyCalculationInputs;
 use crate::tools::{
     cam_adapter::{ToolSignature, signature_current},
     model::ToolLibrary,
 };
-use cam_libre_visor::toolpath::RasterPattern;
 use std::{
     fs,
     path::{Path, PathBuf},
     time::SystemTime,
 };
-
-// Cambiar al modificar la semantica del muestreo o la planificacion de enlaces.
-const CALCULATION_VERSION: u32 = 4;
-
-/// Parametros que determinan el contacto y los movimientos en coordenadas modelo.
-/// No incluye F/S (tecnologia), nombre ni el diametro legado: la herramienta
-/// efectiva procede exclusivamente del UUID resuelto en la biblioteca.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct CalculationInputs {
-    stepover: f64,
-    longitudinal: f64,
-    along_x: bool,
-    allowance_mm: f64,
-    offset_z_mm: f64,
-    pass_pattern: RasterPattern,
-    approach_mm: f64,
-    area_xy: Option<TestAreaXY>,
-}
-
-impl From<ParallelTestParameters> for CalculationInputs {
-    fn from(p: ParallelTestParameters) -> Self {
-        Self {
-            stepover: p.stepover,
-            longitudinal: p.longitudinal,
-            along_x: p.along_x,
-            allowance_mm: p.allowance_mm,
-            offset_z_mm: p.offset_z_mm,
-            pass_pattern: p.pass_pattern,
-            approach_mm: p.approach_mm,
-            area_xy: p.area_xy,
-        }
-    }
-}
 
 /// Instantanea inmutable de los datos realmente usados por un calculo.
 /// El origen CNC no pertenece aqui: se reproyecta sin alterar contactos.
@@ -67,7 +30,7 @@ pub struct CamProvenance {
     stock_min: [f64; 3],
     stock_size: [f64; 3],
     tool: ToolSignature,
-    calculation: CalculationInputs,
+    calculation: StrategyCalculationInputs,
     clearance_mm: f64,
     geometry_step_mm: Option<f64>,
     version: u32,
@@ -95,10 +58,12 @@ impl CamProvenance {
             .items
             .get(operation_index)
             .ok_or("No existe la operacion CAM")?;
-        let OperationKind::ParallelTest(params) = &operation.kind else {
-            return Err("La operacion no es acabado paralelo TEST".into());
-        };
-        params.validate_with_clearance(project.clearance_mm)?;
+        let calculation = StrategyCalculationInputs::from_kind(&operation.kind)
+            .ok_or("La operacion no tiene una estrategia CAM")?;
+        operation
+            .kind
+            .validate_with_clearance(project.clearance_mm)?;
+        calculation.material_requirement().ensure_supported()?;
         if operation.tool_id.as_deref() != Some(tool.tool_id.as_str()) {
             return Err("La herramienta CAM no coincide con la operacion".into());
         }
@@ -129,10 +94,10 @@ impl CamProvenance {
             stock_min: stock.min,
             stock_size: stock.size,
             tool,
-            calculation: (*params).into(),
+            calculation,
             clearance_mm: project.clearance_mm,
             geometry_step_mm,
-            version: CALCULATION_VERSION,
+            version: calculation.version(),
         })
     }
 
@@ -155,10 +120,14 @@ impl CamProvenance {
         let Some(op) = project.operations.items.get(operation_index) else {
             return false;
         };
-        let OperationKind::ParallelTest(params) = &op.kind else {
+        let Some(calculation) = StrategyCalculationInputs::from_kind(&op.kind) else {
             return false;
         };
-        if self.version != CALCULATION_VERSION
+        if calculation
+            .material_requirement()
+            .ensure_supported()
+            .is_err()
+            || self.version != calculation.version()
             || self.geometry_step_mm != geometry_step_mm
             || model.size_bytes != self.source_len
             || model.triangles != self.source_triangles
@@ -168,7 +137,7 @@ impl CamProvenance {
             || stock.min != self.stock_min
             || stock.size != self.stock_size
             || self.clearance_mm != project.clearance_mm
-            || self.calculation != (*params).into()
+            || self.calculation != calculation
             || !signature_current(library, op.tool_id.as_deref(), &self.tool)
         {
             return false;
@@ -299,6 +268,40 @@ mod tests {
         assert!(!first.target_geometry_current(&project, Some(0.025)));
         let transformed = CamProvenance::capture(&project, 0, &path, tool, Some(0.025)).unwrap();
         assert!(!first.same_target_geometry(&transformed));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn independent_strategy_ignores_previous_operations_and_order() {
+        let (mut project, library, path, stamp) = sample_fixture();
+        let earlier = project.operations.add_parallel_test().unwrap();
+        assert!(project.operations.move_item(earlier, 0));
+        assert!(stamp.is_current(&project, 1, &library, None));
+        if let OperationKind::ParallelTest(p) = &mut project.operations.items[0].kind {
+            p.stepover += 0.25;
+        }
+        project.operations.items[0].active = false;
+        project.operations.items[0].visible = false;
+        assert!(stamp.is_current(&project, 1, &library, None));
+        project.operations.items[0].active = true;
+        project.operations.items[0].kind = OperationKind::Placeholder;
+        assert!(stamp.is_current(&project, 1, &library, None));
+        project.operations.items.remove(0);
+        assert!(stamp.is_current(&project, 0, &library, None));
+        project.stock.as_mut().unwrap().min[2] += 1.0;
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn placeholder_cannot_capture_or_reuse_cam_provenance() {
+        let (mut project, library, path, stamp) = sample_fixture();
+        project.operations.items[0].kind = OperationKind::Placeholder;
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        assert!(
+            CamProvenance::capture(&project, 0, &path, stamp.tool_signature().clone(), None,)
+                .is_err()
+        );
         fs::remove_file(path).unwrap();
     }
 
