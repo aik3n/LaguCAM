@@ -85,6 +85,8 @@ impl Project {
                 // La region XY anterior no identifica la misma zona de la pieza.
                 params.area_xy = None;
                 operation.status = operations::OperationStatus::NotCalculated;
+            } else if matches!(&operation.kind, operations::OperationKind::Roughing(_)) {
+                operation.status = operations::OperationStatus::NotCalculated;
             }
         }
         Ok(())

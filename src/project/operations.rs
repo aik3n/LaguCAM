@@ -1,5 +1,8 @@
 //! Operaciones CAM: definiciones persistentes, independientes del visor y de OpenGL.
-pub use crate::strategies::parallel::params::{ParallelTestParameters, TestAreaXY};
+pub use crate::strategies::parallel::params::ParallelTestParameters;
+#[cfg(test)]
+use crate::strategies::parallel::params::TestAreaXY;
+use crate::strategies::roughing_params::RoughingParameters;
 use crate::tools::model::ToolId;
 use cam_libre_visor::cam_contract::CuttingConditions;
 #[cfg(test)]
@@ -9,6 +12,7 @@ use cam_libre_visor::toolpath::RasterPattern;
 pub enum OperationKind {
     Placeholder,
     ParallelTest(ParallelTestParameters),
+    Roughing(RoughingParameters),
 }
 
 impl OperationKind {
@@ -16,6 +20,7 @@ impl OperationKind {
         match self {
             Self::Placeholder => Ok(()),
             Self::ParallelTest(params) => params.validate(),
+            Self::Roughing(params) => params.validate(),
         }
     }
 
@@ -23,6 +28,7 @@ impl OperationKind {
         match self {
             Self::Placeholder => Ok(()),
             Self::ParallelTest(params) => params.validate_with_clearance(clearance_mm),
+            Self::Roughing(params) => params.validate_with_clearance(clearance_mm),
         }
     }
 }

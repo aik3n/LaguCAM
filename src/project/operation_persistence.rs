@@ -2,6 +2,17 @@
 //! El formato JSON v3 se mantiene; el proyecto no conoce los detalles de cada conversion.
 use super::operations::{Operation, OperationKind, OperationStatus, nc_tool_number_valid};
 use crate::strategies::parallel::params::SavedParallelParameters;
+use crate::strategies::roughing_params::RoughingParameters;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedRoughing {
+    parameters: RoughingParameters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cutting_feed_mm_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spindle_rpm: Option<f64>,
+}
 use crate::tools::model::{ToolId, validate_tool_id};
 use cam_libre_visor::cam_contract::CuttingConditions;
 use serde::{Deserialize, Serialize};
@@ -37,15 +48,27 @@ pub struct SavedOperation {
     pub toolpath_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_test: Option<SavedParallelParameters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughing: Option<SavedRoughing>,
 }
 
 impl SavedOperation {
     pub(super) fn capture(op: &Operation) -> Self {
-        let (kind, parallel_test) = match &op.kind {
-            OperationKind::Placeholder => ("placeholder", None),
+        let (kind, parallel_test, roughing) = match &op.kind {
+            OperationKind::Placeholder => ("placeholder", None, None),
             OperationKind::ParallelTest(params) => (
                 "parallel_test",
                 Some(SavedParallelParameters::from_parts(*params, op.conditions)),
+                None,
+            ),
+            OperationKind::Roughing(params) => (
+                "roughing",
+                None,
+                Some(SavedRoughing {
+                    parameters: *params,
+                    cutting_feed_mm_min: op.conditions.feed_mm_min,
+                    spindle_rpm: op.conditions.spindle_rpm,
+                }),
             ),
         };
         let status = if matches!(&op.kind, OperationKind::Placeholder) {
@@ -67,23 +90,29 @@ impl SavedOperation {
             tool_number: op.tool_number,
             toolpath_id: op.toolpath_id,
             parallel_test,
+            roughing,
         }
     }
 
     // No deducir la estrategia por la mera presencia de un bloque de parametros.
     fn decoded_kind(&self) -> Result<OperationKind, String> {
-        match (self.kind.as_str(), self.parallel_test) {
-            ("placeholder", None) => Ok(OperationKind::Placeholder),
-            ("placeholder", Some(_)) => {
-                Err("Una operación antigua no puede incluir parámetros CAM".into())
+        match (self.kind.as_str(), self.parallel_test, self.roughing) {
+            ("placeholder", None, None) => Ok(OperationKind::Placeholder),
+            ("parallel_test", Some(params), None) => {
+                Ok(OperationKind::ParallelTest(params.parameters()))
             }
-            ("parallel_test", Some(params)) => Ok(OperationKind::ParallelTest(params.parameters())),
-            ("parallel_test", None) => Err("Faltan parámetros de acabado paralelo".into()),
-            _ => Err("Tipo o estado de operación incompatible".into()),
+            ("roughing", None, Some(params)) => Ok(OperationKind::Roughing(params.parameters)),
+            _ => Err("Tipo o parametros de operacion incompatibles".into()),
         }
     }
 
     fn decoded_conditions(&self) -> CuttingConditions {
+        if let Some(p) = self.roughing {
+            return CuttingConditions {
+                feed_mm_min: p.cutting_feed_mm_min,
+                spindle_rpm: p.spindle_rpm,
+            };
+        }
         self.parallel_test.map_or_else(
             CuttingConditions::default,
             SavedParallelParameters::conditions,
@@ -149,6 +178,34 @@ impl SavedOperation {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn roughing_roundtrip_and_reject_mixed_payload() {
+        let mut ops = crate::project::operations::Operations::default();
+        let i = ops.add_new().unwrap();
+        let op = &mut ops.items[i];
+        op.kind = OperationKind::Roughing(Default::default());
+        op.conditions.feed_mm_min = Some(1234.0);
+        op.status = OperationStatus::Ready;
+        let mut saved = SavedOperation::capture(op);
+        saved.validate(10.0).unwrap();
+        assert!(saved.validate(2.0).is_err());
+        let wire = serde_json::to_value(&saved).unwrap();
+        assert!(wire.get("parallel_test").is_none());
+        let decoded: SavedOperation = serde_json::from_value(wire).unwrap();
+        let restored = decoded.restore().unwrap();
+        assert_eq!(restored.kind, op.kind);
+        assert_eq!(restored.conditions, op.conditions);
+        assert_eq!(restored.status, OperationStatus::NotCalculated);
+        saved.parallel_test = Some(SavedParallelParameters::from_parts(
+            Default::default(),
+            Default::default(),
+        ));
+        assert!(saved.validate(10.0).is_err());
+        saved.parallel_test = None;
+        saved.roughing = None;
+        assert!(saved.restore().is_err());
+    }
 
     #[test]
     fn operation_v3_roundtrip_preserves_wire_and_optional_conditions() {

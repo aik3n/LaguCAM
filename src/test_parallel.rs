@@ -107,6 +107,9 @@ impl TestParallelPanel {
         let params = match &operation.kind {
             OperationKind::ParallelTest(params) => *params,
             OperationKind::Placeholder => return Err("Selecciona primero una estrategia".into()),
+            OperationKind::Roughing(_) => {
+                return Err("Calculo de desbaste pendiente de integrar".into());
+            }
         };
         params.validate()?;
         let conditions = operation.conditions;

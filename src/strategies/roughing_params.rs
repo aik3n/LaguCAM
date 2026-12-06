@@ -58,6 +58,15 @@ impl RoughingParameters {
         Ok(())
     }
 
+    pub(crate) fn validate_with_clearance(self, clearance_mm: f64) -> Result<(), String> {
+        self.validate()?;
+        crate::project::validate_clearance_mm(clearance_mm)?;
+        if self.approach_mm >= clearance_mm {
+            return Err("La aproximacion debe ser inferior al despeje global".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn to_geometry(
         self,
         stock_min: [f64; 3],

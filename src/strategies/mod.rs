@@ -40,6 +40,7 @@ impl MaterialRequirement {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum StrategyCalculationInputs {
     Parallel(parallel::params::ParallelCalculationInputs),
+    Roughing(roughing_params::RoughingParameters),
 }
 
 impl StrategyCalculationInputs {
@@ -47,18 +48,20 @@ impl StrategyCalculationInputs {
         match kind {
             OperationKind::Placeholder => None,
             OperationKind::ParallelTest(p) => Some(Self::Parallel((*p).into())),
+            OperationKind::Roughing(p) => Some(Self::Roughing(*p)),
         }
     }
 
     pub(crate) fn version(self) -> u32 {
         match self {
             Self::Parallel(_) => parallel::params::CALCULATION_VERSION,
+            Self::Roughing(_) => 1,
         }
     }
 
     pub(crate) fn material_requirement(self) -> MaterialRequirement {
         match self {
-            Self::Parallel(_) => MaterialRequirement::Independent,
+            Self::Parallel(_) | Self::Roughing(_) => MaterialRequirement::Independent,
         }
     }
 }
@@ -66,6 +69,21 @@ impl StrategyCalculationInputs {
 #[cfg(test)]
 mod material_requirement_tests {
     use super::*;
+
+    #[test]
+    fn roughing_identity_changes_with_depth() {
+        let p = roughing_params::RoughingParameters::default();
+        let a = StrategyCalculationInputs::from_kind(&OperationKind::Roughing(p)).unwrap();
+        let b = StrategyCalculationInputs::from_kind(&OperationKind::Roughing(
+            roughing_params::RoughingParameters {
+                depth_mm: p.depth_mm + 1.0,
+                ..p
+            },
+        ))
+        .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.material_requirement(), MaterialRequirement::Independent);
+    }
 
     #[test]
     fn material_contract_rejects_unimplemented_prefix() {

@@ -303,6 +303,9 @@ impl OperationEditor {
                             }
                             OperationEditorTab::Estrategia => {
                                 ui.heading("Estrategia de mecanizado");
+                                if matches!(&draft.kind, OperationKind::Roughing(_)) {
+                                    ui.label("Desbaste por niveles Z: editor pendiente de integrar.");
+                                } else {
                                 let was_parallel = matches!(&draft.kind, OperationKind::ParallelTest(_));
                                 let mut parallel = was_parallel;
                                 ui.add_enabled_ui(!running, |ui| {
@@ -336,6 +339,7 @@ impl OperationEditor {
                                     parallel_editor::show_strategy_fields(ui, p, units, running, cam.geometry_step_mm());
                                 } else {
                                     ui.small("Selecciona una estrategia para acceder a sus parametros.");
+                                }
                                 }
                             }
                             OperationEditorTab::Area => {
@@ -396,6 +400,7 @@ impl OperationEditor {
                     OperationKind::ParallelTest(p) => parallel_editor::show_estimate(
                         ui, p, project, draft.tool_id.as_deref(), tool_library, cam, validation.is_ok(),
                     ),
+                    OperationKind::Roughing(_) => { ui.small("Calculo de desbaste pendiente de integrar."); }
                     OperationKind::Placeholder => {
                         if validation.is_ok() {
                             ui.small("Una operacion sin estrategia no puede generar.");
