@@ -8,14 +8,18 @@ use self::params::ParallelTestParameters as Parameters;
 use self::params::TestAreaXY;
 use self::result::{ParallelCalculationReport, ParallelResultDetails, ParallelTimings};
 use crate::{
-    cam_results::CamResult, project::cam_provenance::CamProvenance, stl::Bounds,
-    strategies::StrategyResultDetails, task_progress::PhaseProgress,
+    cam_geometry_cache::{CachedSource, GeometryCache},
+    cam_results::CamResult,
+    project::cam_provenance::CamProvenance,
+    stl::Bounds,
+    strategies::StrategyResultDetails,
+    task_progress::PhaseProgress,
     tools::cam_adapter::ResolvedCutter,
 };
 use cam_libre_visor::cam_contract::CamOperationView;
 use cam_libre_visor::cam_geometry::{
     contact_solver::{ContactQuery, ContactSolver, CutterGeometry},
-    service::{ContactEngineLimits, ContactEngineOpenReport},
+    service::ContactEngineLimits,
     stl::{BuildControl, GeometryAffine},
     zgrid::{Grid, GridContactStats, GridSource, PhaseBank},
 };
@@ -37,6 +41,13 @@ use std::{
 const CAM_ESTIMATED_BYTES_PER_QUERY: usize = 384;
 const MIB: usize = 1024 * 1024;
 pub(crate) const GIB: f64 = 1073741824.0;
+pub(crate) const CAM_PHASES: &[&str] = &[
+    "Comprobando entradas",
+    "Preparando geometría",
+    "Contactos y ensamblado",
+    "Finalizando trayectoria",
+    "Validando trayectoria",
+];
 pub(crate) const CAM_CONTACT_PHASE: usize = 2;
 
 // Cache acotada para el BVH: politica de localidad, no limite de RAM del motor.
@@ -280,17 +291,6 @@ impl SamplingPlan {
     }
 }
 
-// Un solo indice por panel. El trabajo posee la cache durante el calculo;
-// solo un resultado aceptado puede devolverla al panel.
-enum CachedSource {
-    Grid(GridSource),
-    Bvh(ContactSolver, ContactEngineOpenReport),
-}
-pub(crate) struct CachedGrid {
-    pub(crate) provenance: CamProvenance,
-    source: CachedSource,
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "Contrato existente del nucleo CAM; no alterar calculo en una limpieza UI"
@@ -330,7 +330,7 @@ pub(crate) fn compute_cached(
     affine: Option<GeometryAffine>,
     cancelled: &AtomicBool,
     progress: &AtomicUsize,
-    cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
+    cache: Option<(&CamProvenance, &mut Option<GeometryCache>)>,
     phases: Option<&PhaseProgress>,
 ) -> Result<CamResult, String> {
     // Opt-in override for repeatable A/B benchmarks; no UI/config change.
@@ -398,7 +398,7 @@ fn compute_with_workers_cached(
     cancelled: &AtomicBool,
     progress: &AtomicUsize,
     requested: usize,
-    cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
+    cache: Option<(&CamProvenance, &mut Option<GeometryCache>)>,
     phases: Option<&PhaseProgress>,
 ) -> Result<CamResult, String> {
     let total_start = std::time::Instant::now();
@@ -694,7 +694,7 @@ fn compute_with_workers_cached(
         let mut engine = engines.pop().ok_or("Falta trabajador BVH")?;
         drop(engines);
         engine.release_read_cache();
-        *slot = Some(CachedGrid {
+        *slot = Some(GeometryCache {
             provenance: stamp.clone(),
             source: CachedSource::Bvh(engine, report),
         });
@@ -825,7 +825,7 @@ fn compute_zgrid(
     step: f64,
     total_start: std::time::Instant,
     requested: usize,
-    mut cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
+    mut cache: Option<(&CamProvenance, &mut Option<GeometryCache>)>,
     phases: Option<&PhaseProgress>,
 ) -> Result<CamResult, String> {
     plan.params.validate()?;
@@ -1064,7 +1064,7 @@ fn compute_zgrid(
     let diagnostics = format!("{preparation}\n{engine_diagnostics}\n{contact_diagnostics}");
     drop(bank);
     if let Some((stamp, slot)) = cache {
-        *slot = Some(CachedGrid {
+        *slot = Some(GeometryCache {
             provenance: stamp.clone(),
             source: CachedSource::Grid(source),
         });

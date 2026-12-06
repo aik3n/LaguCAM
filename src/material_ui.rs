@@ -242,6 +242,7 @@ impl MaterialUi {
         context: MaterialCacheContext,
         keys: Vec<MaterialOperationKey>,
         final_only: bool,
+        cache_only: bool,
     ) -> Result<(), String> {
         let span = program
             .intervals()
@@ -296,6 +297,17 @@ impl MaterialUi {
                     if nodes > 32_000_000 {
                         return Err(format!("El bruto requiere {nodes} alturas; el visor admite 32 millones. Aumenta el paso XY."));
                     }
+                    if cache_only && operation == 0 {
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            return Err("Calculo cancelado".into());
+                        }
+                        crate::diagnostics::record("[HF INPUT] bruto inicial");
+                        return Ok(MaterialResult::LocalProgressive(
+                            probe.into_playback_base(cutter)?,
+                            program,
+                            operation,
+                        ));
+                    }
                     drop(probe);
                     if worker_cancel.load(Ordering::Relaxed) {
                         return Err("Calculo cancelado".into());
@@ -303,6 +315,25 @@ impl MaterialUi {
                     let mut guard = cache.lock().map_err(|_| "Cache de material bloqueada")?;
                     if worker_cancel.load(Ordering::Relaxed) {
                         return Err("Calculo cancelado".into());
+                    }
+                    if cache_only {
+                        // La seleccion no sincroniza ni reconstruye prefijos ausentes.
+                        let state = guard.as_ref().filter(|state| {
+                            state.stamp.covers_prefix(&stamp)
+                                && state.cache.matches_nc_prefix(config, context, &keys)
+                        }).ok_or("Material de entrada no retenido; pulsa Calcular material")?;
+                        let field = state.cache.restore(operation)?
+                            .ok_or("Material de entrada no retenido; pulsa Calcular material")?;
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            return Err("Calculo cancelado".into());
+                        }
+                        worker_progress.store(total, Ordering::Relaxed);
+                        crate::diagnostics::record("[HF INPUT] prefix=hit");
+                        return Ok(MaterialResult::LocalProgressive(
+                            field.into_playback_base(cutter)?,
+                            program,
+                            operation,
+                        ));
                     }
                     if guard.is_none() {
                         let mut initial =

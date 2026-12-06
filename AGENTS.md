@@ -16,6 +16,7 @@ Estas reglas se aplican a cualquier chat nuevo. La autoridad sobre alcance, acep
 - Resolver la ubicación del proyecto a partir de **`$HOME\Desktop\LaguCAM`**. No usar nombres de usuario fijos, rutas absolutas de un ordenador, ni depender del directorio de trabajo de la consola.
 - El parche debe ofrecer **`-CheckOnly`** sin escritura, detectar diferencias y rechazar estados desconocidos. No crear carpetas de rescate ni incluir `-Restore`; la recuperación de versiones se gestiona mediante Git.
 - No alterar STL, proyectos `.lagucam`, configuraciones personales ni otros archivos ajenos al cambio. No ejecutar comandos Git dentro del parche ni modificar la política de ejecución permanente.
+- Los mensajes de commit describen los cambios funcionales o técnicos realizados, sin referencias a códigos o números de parches.
 - Entregar un bloque de ejecución para **PowerShell 7**, encadenado con `&&`, usando `pwsh -NoProfile -ExecutionPolicy Bypass -File`.
 - Compilar y probar lo que sea aplicable; un cambio solo documental no necesita ejecutar Cargo. Informar de errores reales y de lo que no se pudo validar.
 

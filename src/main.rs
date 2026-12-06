@@ -2,6 +2,8 @@
 
 mod cam_batch;
 mod cam_combined_nc;
+mod cam_execution;
+mod cam_geometry_cache;
 mod cam_markers_3d;
 mod cam_results;
 mod diagnostics;

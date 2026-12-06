@@ -1,5 +1,7 @@
 //! Interfaz del acabado paralelo: editor, trabajos, resultados y previsualizacion.
 //! El muestreo y el calculo geometrico residen en strategies::parallel.
+use crate::cam_execution::CamJob;
+use crate::cam_geometry_cache::GeometryCache;
 use crate::cam_results::{CamResult, CamResults, index_after_delete};
 #[cfg(test)]
 use crate::strategies::StrategyResultDetails;
@@ -7,18 +9,11 @@ use crate::strategies::parallel::result::ParallelCalculationReport;
 #[cfg(test)]
 use crate::strategies::parallel::result::ParallelResultDetails;
 use crate::strategies::parallel::{
-    CachedGrid, GIB, SamplingPlan, compute_cached, ensure_geometry_supported,
+    CAM_PHASES, GIB, SamplingPlan, compute_cached, ensure_geometry_supported,
     params::ParallelTestParameters as Parameters,
 };
-use crate::task_progress::{PhaseProgress, PhaseSnapshot};
+use crate::task_progress::PhaseSnapshot;
 
-const CAM_PHASES: &[&str] = &[
-    "Comprobando entradas",
-    "Preparando geometría",
-    "Contactos y ensamblado",
-    "Finalizando trayectoria",
-    "Validando trayectoria",
-];
 #[cfg(test)]
 use crate::stl::Bounds;
 use crate::strategies::parallel::CAM_CONTACT_PHASE;
@@ -30,14 +25,10 @@ use crate::{
         model::ModelReference,
         operations::{OperationKind, OperationStatus},
     },
-    tools::{
-        cam_adapter::{ResolvedCutter, resolve_cutter},
-        model::ToolLibrary,
-    },
+    tools::{cam_adapter::resolve_cutter, model::ToolLibrary},
 };
 #[cfg(test)]
 use cam_libre_visor::cam_contract::CuttingConditions;
-use cam_libre_visor::cam_geometry::stl::GeometryAffine;
 use cam_libre_visor::toolpath::RasterPattern;
 #[cfg(test)]
 use cam_libre_visor::toolpath::Toolpath;
@@ -48,17 +39,12 @@ use cam_libre_visor::toolpath_validation::{Severity, ValidationReport};
 use eframe::egui;
 use glam::Vec3;
 #[cfg(test)]
-use std::fs;
 use std::{
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
-    },
-    thread,
-    time::Duration,
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
 };
+use std::{path::Path, time::Duration};
 
 // Solo visualizacion: nunca modifica los contactos ni los movimientos NC.
 const CAM_PREVIEW_MOVE_BUDGET: usize = 50_000;
@@ -101,107 +87,6 @@ fn validation_label(report: &ValidationReport) -> &'static str {
         "CORRECTA estructuralmente"
     } else {
         "CORRECTA con avisos"
-    }
-}
-
-struct Job {
-    grid_cache: Arc<std::sync::Mutex<Option<CachedGrid>>>,
-    cancel: Arc<AtomicBool>,
-    progress: Arc<AtomicUsize>,
-    phases: Arc<PhaseProgress>,
-    eta_sample: std::sync::Mutex<Option<(std::time::Instant, usize, f64)>>,
-    total: usize,
-    receiver: Receiver<Result<CamResult, String>>,
-    provenance: CamProvenance,
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
-impl Job {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Contrato existente del trabajo CAM; refactorizacion fuera del alcance UI"
-    )]
-    fn start(
-        path: PathBuf,
-        expected_size: u64,
-        expected_triangles: u32,
-        plan: SamplingPlan,
-        tool: ResolvedCutter,
-        provenance: CamProvenance,
-        affine: Option<GeometryAffine>,
-        ctx: egui::Context,
-        cached_grid: Option<CachedGrid>,
-    ) -> Result<Self, String> {
-        let cutter = tool.cutter;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let token = Arc::clone(&cancel);
-        let progress = Arc::new(AtomicUsize::new(0));
-        let worker_progress = Arc::clone(&progress);
-        let phases = Arc::new(PhaseProgress::new(CAM_PHASES));
-        let worker_phases = Arc::clone(&phases);
-        let total = plan.total();
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let grid_cache = Arc::new(std::sync::Mutex::new(None));
-        let returned_cache = Arc::clone(&grid_cache);
-        let cache_provenance = provenance.clone();
-        thread::Builder::new()
-            .name("lagucam-parallel-test".into())
-            .spawn(move || {
-                let mut cached_grid = cached_grid;
-                let result = compute_cached(
-                    &path,
-                    expected_size,
-                    expected_triangles,
-                    &plan,
-                    cutter,
-                    affine,
-                    &token,
-                    &worker_progress,
-                    Some((&cache_provenance, &mut cached_grid)),
-                    Some(&worker_phases),
-                );
-                if result.is_ok() && !token.load(Ordering::Relaxed) {
-                    *returned_cache.lock().expect("Cache CAM") = cached_grid;
-                }
-                let status = if token.load(Ordering::Relaxed) {
-                    "cancelled"
-                } else if result.is_ok() {
-                    worker_phases.advance(CAM_PHASES.len());
-                    "complete"
-                } else {
-                    "error"
-                };
-                worker_phases.stop();
-                worker_phases.snapshot().log("CAM", status);
-                let _ = sender.try_send(result);
-                ctx.request_repaint();
-            })
-            .map_err(|e| format!("No se pudo iniciar el hilo de calculo: {e}"))?;
-        Ok(Self {
-            grid_cache,
-            cancel,
-            progress,
-            phases,
-            eta_sample: std::sync::Mutex::new(None),
-            total,
-            receiver,
-            provenance,
-        })
-    }
-
-    fn poll(&self) -> Option<Result<CamResult, String>> {
-        match self.receiver.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                Some(Err("El proceso termino sin entregar un resultado".into()))
-            }
-        }
     }
 }
 
@@ -275,7 +160,7 @@ impl OperationEditorDraft {
 
 #[derive(Default)]
 pub struct TestParallelPanel {
-    grid_cache: Option<CachedGrid>,
+    grid_cache: Option<GeometryCache>,
     geometry_step_mm: Option<f64>,
     memory: crate::options::MemorySettings,
     editing: Option<usize>,
@@ -283,7 +168,7 @@ pub struct TestParallelPanel {
     editor_tab: OperationEditorTab,
     editor_error: String,
     confirm_delete_operation: bool,
-    active_job: Option<(usize, Job)>,
+    active_job: Option<(usize, CamJob)>,
     cancelling: bool,
     results: CamResults,
     message: String,
@@ -364,52 +249,24 @@ impl TestParallelPanel {
     /// Progreso real del trabajo activo, independiente del editor.
     pub fn calculation_progress(&self) -> Option<(usize, usize, bool)> {
         self.active_job.as_ref().map(|(_, job)| {
-            (
-                job.progress.load(Ordering::Relaxed),
-                job.total,
-                self.cancelling,
-            )
+            let (done, total) = job.progress();
+            (done, total, self.cancelling)
         })
     }
 
     pub(crate) fn calculation_phases(&self) -> Option<PhaseSnapshot> {
-        self.active_job
-            .as_ref()
-            .map(|(_, job)| job.phases.snapshot())
+        self.active_job.as_ref().map(|(_, job)| job.phases())
     }
 
     pub(crate) fn contact_phase_active(&self, snapshot: &PhaseSnapshot) -> bool {
-        snapshot.active_index() == Some(CAM_CONTACT_PHASE)
+        self.active_job
+            .as_ref()
+            .is_some_and(|(_, job)| job.measured_phase_active(snapshot))
     }
 
     /// Estimate from observed contact progress, never from total job elapsed time.
     pub fn calculation_eta_seconds(&self) -> Option<u64> {
-        let (_, job) = self.active_job.as_ref()?;
-        let done = job.progress.load(Ordering::Relaxed);
-        if done == 0 || done >= job.total || self.cancelling {
-            return None;
-        }
-        let now = std::time::Instant::now();
-        let mut sample = job.eta_sample.lock().ok()?;
-        let Some((previous, count, rate)) = *sample else {
-            *sample = Some((now, done, 0.0));
-            return None;
-        };
-        let dt = now.duration_since(previous).as_secs_f64();
-        let mut speed = rate;
-        if dt >= 1.0 {
-            let measured = done.saturating_sub(count) as f64 / dt;
-            speed = if rate > 0.0 {
-                0.65 * rate + 0.35 * measured
-            } else {
-                measured
-            };
-            *sample = Some((now, done, speed));
-        }
-        if speed <= 0.0 || !speed.is_finite() {
-            return None;
-        }
-        Some(((job.total - done) as f64 / speed).ceil() as u64)
+        self.active_job.as_ref()?.1.eta_seconds(self.cancelling)
     }
 
     pub fn calculation_message(&self) -> &str {
@@ -419,7 +276,7 @@ impl TestParallelPanel {
     /// Detiene el trabajo actual sin borrar resultados validos anteriores.
     pub fn cancel_current_calculation(&mut self) {
         if let Some((_, job)) = &self.active_job {
-            job.cancel.store(true, Ordering::Relaxed);
+            job.cancel();
             self.cancelling = true;
         }
     }
@@ -479,16 +336,34 @@ impl TestParallelPanel {
             .with_stock(project.stock.as_ref())?
             .with_memory_budget(self.memory.budget_bytes()?, model.triangles)?;
         eprintln!("{}", plan.memory_log(model.triangles)?);
-        let job = Job::start(
-            path.to_path_buf(),
-            model.size_bytes,
-            model.triangles,
-            plan,
-            tool,
+        let path = path.to_path_buf();
+        let expected_size = model.size_bytes;
+        let expected_triangles = model.triangles;
+        let cutter = tool.cutter;
+        let total = plan.total();
+        let repaint = ctx.clone();
+        let job = CamJob::start(
+            "lagucam-parallel-test",
+            CAM_PHASES,
+            CAM_CONTACT_PHASE,
+            total,
             provenance,
-            affine,
-            ctx.clone(),
             self.grid_cache.take(),
+            move |provenance, cache, token, progress, phases| {
+                compute_cached(
+                    &path,
+                    expected_size,
+                    expected_triangles,
+                    &plan,
+                    cutter,
+                    affine,
+                    token,
+                    progress,
+                    Some((provenance, cache)),
+                    Some(phases),
+                )
+            },
+            move || repaint.request_repaint(),
         )?;
         self.active_job = Some((index, job));
         self.cancelling = false;
@@ -561,7 +436,7 @@ impl TestParallelPanel {
             })
             .collect();
         let cancel_running = self.active_job.as_ref().is_some_and(|(i, job)| {
-            !job.provenance
+            !job.provenance()
                 .is_current(project, *i, library, self.geometry_step_mm)
         });
         let had_stale = !stale.is_empty();
@@ -611,7 +486,7 @@ impl TestParallelPanel {
                 Ok(outcome) => {
                     let source_current = {
                         let _span = crate::diagnostics::Span::event("UI comprobar procedencia STL");
-                        job.provenance.source_samples_current()
+                        job.provenance().source_samples_current()
                     };
                     if !source_current {
                         self.results.remove(&index);
@@ -623,10 +498,10 @@ impl TestParallelPanel {
                         return;
                     }
                     if job
-                        .provenance
+                        .provenance()
                         .target_geometry_current(project, self.geometry_step_mm)
                     {
-                        self.grid_cache = job.grid_cache.lock().expect("Cache CAM").take();
+                        self.grid_cache = job.take_cache();
                     }
                     let status = validation_operation_status(&outcome.validation);
                     let first_issue = outcome
@@ -669,7 +544,8 @@ impl TestParallelPanel {
                         self.report_open = show_report;
                         self.report_copied = false;
                     }
-                    self.results.publish(index, outcome, job.provenance.clone());
+                    self.results
+                        .publish(index, outcome, job.provenance().clone());
                     if let Some(op) = project.operations.items.get_mut(index) {
                         op.status = status;
                     }
@@ -2127,6 +2003,78 @@ mod validation_integration_tests {
             validation_label(&result.validation),
             "SIN MECANIZADO (aviso)"
         );
+    }
+
+    #[test]
+    fn cam_executor_reports_real_progress_and_delivers_result() {
+        let (_project, _library, _tool_id, _index, stl_path, provenance) =
+            super::library_sync_tests::fixture();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = CamJob::start(
+            "lagucam-cam-executor-test",
+            &["Preparar", "Calcular"],
+            1,
+            2,
+            provenance,
+            None,
+            |_, _, _, progress, phases| {
+                phases.advance(1);
+                progress.store(2, Ordering::Relaxed);
+                Ok(test_outcome(true))
+            },
+            move || {
+                let _ = tx.send(());
+            },
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(job.progress(), (2, 2));
+        assert_eq!(job.phases().active_index(), None);
+        assert!(job.eta_seconds(false).is_none());
+        assert!(job.poll().unwrap().unwrap().validation.cutting_moves > 0);
+        assert!(job.take_cache().is_none());
+        fs::remove_file(stl_path).unwrap();
+    }
+
+    #[test]
+    fn cancelled_cam_executor_is_discarded_by_panel() {
+        let (mut project, _library, _tool_id, index, stl_path, provenance) =
+            super::library_sync_tests::fixture();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let job = CamJob::start(
+            "lagucam-cam-cancel-test",
+            &["Calcular"],
+            0,
+            1,
+            provenance,
+            None,
+            move |_, _, token, _, _| {
+                gate_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?;
+                assert!(token.load(Ordering::Relaxed));
+                // Incluso si el trabajo entrega exito tardio, no se publica.
+                Ok(test_outcome(true))
+            },
+            move || {
+                let _ = done_tx.send(());
+            },
+        )
+        .unwrap();
+        let mut panel = TestParallelPanel::default();
+        panel.active_job = Some((index, job));
+        panel.cancel_current_calculation();
+        gate_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        panel.poll(&egui::Context::default(), &mut project, false);
+        assert!(!panel.calculation_running());
+        assert!(panel.results().is_empty());
+        assert_eq!(
+            project.operations.items[index].status,
+            OperationStatus::NotCalculated
+        );
+        fs::remove_file(stl_path).unwrap();
     }
 
     #[test]

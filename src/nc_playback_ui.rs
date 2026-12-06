@@ -681,6 +681,12 @@ mod compact_material_cursor_tests {
         assert_eq!(stops.paused_line, Some(7));
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputPreparation {
+    CachedOnly,
+    AllowRebuild,
+}
+
 pub struct NcPlaybackUi {
     pub open: bool,
     // Visibilidad del panel CAM, no propiedad de una sesion ni de un trabajo.
@@ -690,8 +696,8 @@ pub struct NcPlaybackUi {
     compact_progressive: bool,
     preparation: Option<PendingPreparation>,
     simulation_progress: Option<std::sync::Arc<crate::task_progress::PhaseProgress>>,
-    // Solo una solicitud explicita de material nuevo abre la reproduccion al inicio.
-    start_at_input: bool,
+    // La apertura siempre inicia en pausa; una seleccion solo recupera cache.
+    start_at_input: Option<InputPreparation>,
     batch_keys: Option<(MaterialCacheContext, Vec<MaterialOperationKey>)>,
     batch_program: Option<std::sync::Arc<MaterialProgram>>,
     batch_operation: Option<usize>,
@@ -747,7 +753,7 @@ impl Default for NcPlaybackUi {
             compact_generated: false,
             preparation: None,
             simulation_progress: None,
-            start_at_input: false,
+            start_at_input: None,
             batch_keys: None,
             compact_progressive: false,
             batch_program: None,
@@ -1056,6 +1062,40 @@ impl NcPlaybackUi {
         {
             return false;
         }
+        // No iniciar preparacion implicita si falta el material exacto de entrada.
+        // Para primera operacion, inactivas y conjunto, la entrada es el bruto.
+        use crate::project::selection::Selection;
+        if let Selection::Operation(index) = project.selection
+            && project
+                .operations
+                .items
+                .get(index)
+                .is_some_and(|op| op.active)
+            && project.operations.items[..index].iter().any(|op| op.active)
+        {
+            if !self
+                .prefix_source
+                .as_ref()
+                .is_some_and(|source| source.metadata_current(self.source_path.as_deref()))
+            {
+                return false;
+            }
+            let Ok(guard) = self.prefix_cache.try_lock() else {
+                return false;
+            };
+            if !guard.as_ref().is_some_and(|state| {
+                state.context == material_cache_context(project)
+                    && state.spacing_mm == self.material.spacing_mm()
+                    && state
+                        .stamp
+                        .input_boundary(project, results, library, post, index)
+                        .is_some_and(|boundary| {
+                            state.cache.nearest_prefix(boundary) == Some(boundary)
+                        })
+            }) {
+                return false;
+            }
+        }
         if self.retained_final.as_ref().is_some_and(|(key, _)| {
             key.selection() == project.selection
                 && key.setup_current(
@@ -1217,7 +1257,7 @@ impl NcPlaybackUi {
     }
 
     pub fn clear(&mut self) {
-        self.start_at_input = false;
+        self.start_at_input = None;
         self.preparation = None;
         if let Some(progress) = self.simulation_progress.take() {
             progress.stop();
@@ -1768,7 +1808,11 @@ impl NcPlaybackUi {
             self.close_compact();
             return Err(error);
         }
-        self.start_at_input = calculate;
+        self.start_at_input = Some(if calculate {
+            InputPreparation::AllowRebuild
+        } else {
+            InputPreparation::CachedOnly
+        });
         self.open = true;
         Ok(())
     }
@@ -1821,6 +1865,7 @@ impl NcPlaybackUi {
         &mut self,
         project: &Project,
         library: &ToolLibrary,
+        cache_only: bool,
     ) -> Result<(), String> {
         if let (Some(program), Some(operation)) = (&self.batch_program, self.batch_operation) {
             let (context, keys) = self
@@ -1839,6 +1884,7 @@ impl NcPlaybackUi {
                 context,
                 keys,
                 false,
+                cache_only,
             )
         } else if let Some(program) = &self.batch_program {
             self.material
@@ -1853,8 +1899,12 @@ impl NcPlaybackUi {
         }
     }
 
-    fn take_start_at_input(&mut self, final_ready: bool) -> bool {
-        final_ready && std::mem::take(&mut self.start_at_input)
+    fn take_start_at_input(&mut self, final_ready: bool) -> Option<InputPreparation> {
+        if final_ready {
+            self.start_at_input.take()
+        } else {
+            None
+        }
     }
 
     fn prepare_final_mode(
@@ -1931,6 +1981,7 @@ impl NcPlaybackUi {
                 context,
                 keys,
                 true,
+                false,
             )
         } else {
             if !calculate {
@@ -2033,12 +2084,12 @@ impl NcPlaybackUi {
         // camino que Inicio, sin iniciar Play ni barrer de nuevo la operacion.
         let final_ready =
             self.material.final_sparse_field().is_some() && self.cached_final().is_some();
-        if self.take_start_at_input(final_ready) {
+        if let Some(mode) = self.take_start_at_input(final_ready) {
             self.playing = false;
             self.last_update = None;
             self.material_pending_since = None;
             self.deviation.clear();
-            match self.prepare_progressive(project, library) {
+            match self.prepare_progressive(project, library, mode == InputPreparation::CachedOnly) {
                 Ok(()) => {
                     self.compact_progressive = true;
                     self.show_cutter = true;
@@ -2050,7 +2101,7 @@ impl NcPlaybackUi {
                 Err(error) => {
                     // Si no se puede preparar la entrada, conservar el resultado
                     // exacto y el cursor al final, en lugar de simular un inicio.
-                    let restore = self.prepare_final(project, library);
+                    let restore = self.prepare_final_mode(project, library, false);
                     self.message = match restore {
                         Ok(()) => format!("No se pudo cambiar la simulacion: {error}"),
                         Err(restore_error) => {
@@ -2313,7 +2364,7 @@ impl NcPlaybackUi {
             let result = if !selected_progressive {
                 self.prepare_final(project, library)
             } else {
-                self.prepare_progressive(project, library)
+                self.prepare_progressive(project, library, false)
             };
             self.compact_progressive = selected_progressive;
             if let Err(error) = result {
@@ -2321,7 +2372,7 @@ impl NcPlaybackUi {
             } else {
                 // Cambiar el paso XY es un calculo nuevo; pulsar Fin no lo es.
                 if spacing_changed {
-                    self.start_at_input = true;
+                    self.start_at_input = Some(InputPreparation::AllowRebuild);
                 }
                 self.playing = start_playback;
                 if self
@@ -3143,18 +3194,19 @@ mod tests {
     }
 
     #[test]
-    fn explicit_calculation_requests_input_once_after_final_is_ready() {
+    fn input_is_requested_once_after_final_is_ready_for_both_opening_modes() {
         let mut player = NcPlaybackUi::default();
-        assert!(!player.take_start_at_input(true));
-        player.start_at_input = true;
-        assert!(!player.take_start_at_input(false));
-        assert!(player.start_at_input);
-        assert!(player.take_start_at_input(true));
-        // Fin and playback completion cannot consume the same request again.
-        assert!(!player.take_start_at_input(true));
-        player.start_at_input = true;
+        assert_eq!(player.take_start_at_input(true), None);
+        for mode in [InputPreparation::CachedOnly, InputPreparation::AllowRebuild] {
+            player.start_at_input = Some(mode);
+            assert_eq!(player.take_start_at_input(false), None);
+            assert_eq!(player.start_at_input, Some(mode));
+            assert_eq!(player.take_start_at_input(true), Some(mode));
+            assert_eq!(player.take_start_at_input(true), None);
+        }
+        player.start_at_input = Some(InputPreparation::CachedOnly);
         player.close_compact();
-        assert!(!player.take_start_at_input(true));
+        assert_eq!(player.take_start_at_input(true), None);
     }
 
     #[test]
