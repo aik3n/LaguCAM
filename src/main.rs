@@ -19,6 +19,7 @@ mod nc_playback_ui;
 mod nc_scene_gl;
 mod nc_tool_link;
 mod nc_tool_overlay;
+mod operation_editor;
 mod options;
 mod overlay;
 mod panel_layout;

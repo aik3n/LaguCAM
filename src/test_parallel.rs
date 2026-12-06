@@ -7,13 +7,15 @@ use crate::cam_results::{CamResults, index_after_delete};
 use crate::cam_session::CamSession;
 #[cfg(test)]
 use crate::cam_session::validation_operation_status;
+use crate::operation_editor::{operation_editor_grid, operation_editor_label};
 #[cfg(test)]
 use crate::strategies::StrategyResultDetails;
+use crate::strategies::parallel::editor as parallel_editor;
 use crate::strategies::parallel::result::ParallelCalculationReport;
 #[cfg(test)]
 use crate::strategies::parallel::result::ParallelResultDetails;
 use crate::strategies::parallel::{
-    CAM_PHASES, GIB, SamplingPlan, compute_cached, ensure_geometry_supported,
+    CAM_PHASES, SamplingPlan, compute_cached, ensure_geometry_supported,
     params::ParallelTestParameters as Parameters,
 };
 
@@ -32,6 +34,7 @@ use crate::{
 };
 #[cfg(test)]
 use cam_libre_visor::cam_contract::CuttingConditions;
+#[cfg(test)]
 use cam_libre_visor::toolpath::RasterPattern;
 #[cfg(test)]
 use cam_libre_visor::toolpath::Toolpath;
@@ -86,24 +89,6 @@ fn validation_label(report: &ValidationReport) -> &'static str {
 /// UI transitoria de operaciones: los parametros residen en Project,
 /// los resultados y los hilos viven solamente en memoria.
 // Estado del editor: pertenece a la interfaz y no al formato .lagucam.
-// Columnas compartidas para el editor de operaciones (egui 0.37).
-// La medida de la etiqueta no depende del texto de la fila.
-fn operation_editor_label(ui: &mut egui::Ui, label: &str) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(210.0, 24.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.label(label);
-        },
-    );
-}
-
-fn operation_editor_grid(ui: &mut egui::Ui, id: &'static str, rows: impl FnOnce(&mut egui::Ui)) {
-    egui::Grid::new(id)
-        .num_columns(3)
-        .spacing([10.0, 8.0])
-        .show(ui, rows);
-}
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum OperationEditorTab {
     #[default]
@@ -696,74 +681,7 @@ impl TestParallelPanel {
                                     };
                                 }
                                 if let OperationKind::ParallelTest(ref mut p) = draft.kind {
-                                    ui.separator();
-                                    ui.add_enabled_ui(!running, |ui| {
-                                        ui.small(match cam.geometry_step_mm() {
-                                            Some(_) => "Motor CAM: Z-grid (Opciones generales)",
-                                            None => "Motor CAM: BVH (Opciones generales)",
-                                        });
-                                        operation_editor_grid(ui, "editor_strategy_fields", |ui| {
-                                            operation_editor_label(ui, "Paso entre pasadas:");
-                                            units.drag_mm_sized(ui, &mut p.stepover, 0.5, Some((0.01, 1000.0)), 112.0);
-                                            ui.label(units.symbol());
-                                            ui.end_row();
-                                            operation_editor_label(ui, "Paso longitudinal:");
-                                            units.drag_mm_sized(ui, &mut p.longitudinal, 0.1, Some((0.01, 1000.0)), 112.0);
-                                            ui.label(units.symbol());
-                                            ui.end_row();
-                                            operation_editor_label(ui, "Sobrematerial:");
-                                            units.drag_mm_sized(ui, &mut p.allowance_mm, 0.1, Some((0.0, 1_000_000.0)), 112.0);
-                                            ui.horizontal(|ui| {
-                                                ui.label(units.symbol());
-                                                crate::icons::help_button(ui,"allowance_help","Sobrematerial",
-                                                    "Material reservado para la siguiente operación. Pulsa para más información.",
-                                                    "El sobrematerial se aplica radialmente (XY) y axialmente (Z), con el mismo valor en ambas direcciones.\n\nEn superficies planas horizontales o verticales, la separación geométrica ideal es el valor indicado. En superficies inclinadas puede quedar más material: por ejemplo, 0,2 mm producen aproximadamente 0,283 mm de separación normal en un plano a 45°.\n\nEsta definición es común a BVH y Z-grid. La trayectoria, la resolución de la rejilla y la máquina pueden introducir diferencias; no es una certificación de colisiones ni de material restante real.");
-                                            });
-                                            ui.end_row();
-                                            operation_editor_label(ui, "Offset Z:");
-                                            units.drag_mm_sized(ui, &mut p.offset_z_mm, 0.1, Some((-1_000_000.0, 1_000_000.0)), 112.0);
-                                            ui.horizontal(|ui| {
-                                                ui.label(units.symbol());
-                                                crate::icons::help_button(ui,"offset_z_help","Offset Z",
-                                                    "Desplazamiento vertical de los contactos.",
-                                                    "Independiente del sobrematerial radial y axial. Un valor negativo puede provocar sobremecanizado.");
-                                            });
-                                            ui.end_row();
-                                            operation_editor_label(ui, "Direccion:");
-                                            ui.horizontal(|ui| {
-                                                ui.radio_value(&mut p.along_x, true, "Eje X");
-                                                ui.radio_value(&mut p.along_x, false, "Eje Y");
-                                            });
-                                            ui.label("");
-                                            ui.end_row();
-                                            operation_editor_label(ui, "Recorrido de pasadas:");
-                                            egui::ComboBox::from_id_salt("operation_editor_pass_pattern")
-                                                .width(240.0)
-                                                .selected_text(p.pass_pattern.label())
-                                                .show_ui(ui, |ui| {
-                                                    ui.selectable_value(&mut p.pass_pattern,
-                                                        RasterPattern::Unidirectional,
-                                                        RasterPattern::Unidirectional.label());
-                                                    ui.selectable_value(&mut p.pass_pattern,
-                                                        RasterPattern::Zigzag,
-                                                        RasterPattern::Zigzag.label());
-                                                });
-                                            ui.label("");
-                                            ui.end_row();
-                                        });
-                                        if !p.stepover.is_finite() || p.stepover <= 0.0 || p.stepover > 1_000_000.0 {
-                                            ui.colored_label(egui::Color32::YELLOW, "Paso lateral invalido");
-                                        }
-                                        if !p.longitudinal.is_finite() || p.longitudinal <= 0.0 || p.longitudinal > 1_000_000.0 {
-                                            ui.colored_label(egui::Color32::YELLOW, "Paso longitudinal invalido");
-                                        }
-                                        if p.offset_z_mm < 0.0 {
-                                            ui.colored_label(egui::Color32::YELLOW, "Offset Z negativo: riesgo de sobremecanizado");
-                                        }
-                                        if !p.allowance_mm.is_finite() || !(0.0..=1_000_000.0).contains(&p.allowance_mm) {
-                                            ui.colored_label(egui::Color32::YELLOW, "Sobrematerial inválido");
-                                        }
-                                    });
+                                    parallel_editor::show_strategy_fields(ui, p, units, running, cam.geometry_step_mm());
                                 } else {
                                     ui.small("Selecciona una estrategia para acceder a sus parametros.");
                                 }
@@ -771,50 +689,7 @@ impl TestParallelPanel {
                             OperationEditorTab::Area => {
                                 ui.heading("Area de mecanizado");
                                 if let OperationKind::ParallelTest(ref mut p) = draft.kind {
-                                    ui.add_enabled_ui(!running, |ui| {
-                                        let mut limited = p.area_xy.is_some();
-                                        ui.checkbox(&mut limited, "Limitar zona XY");
-                                        if limited != p.area_xy.is_some() {
-                                            p.area_xy = if limited {
-                                                model_bounds.map(|bounds| {
-                                                    crate::project::operations::TestAreaXY {
-                                                        x_min: bounds.min[0],
-                                                        x_max: bounds.max[0],
-                                                        y_min: bounds.min[1],
-                                                        y_max: bounds.max[1],
-                                                    }
-                                                })
-                                            } else {
-                                                None
-                                            };
-                                        }
-                                        if let Some(area) = p.area_xy.as_mut() {
-                                            ui.small(format!("Limites del modelo transformado, en {}.", units.symbol()));
-                                            operation_editor_grid(ui, "editor_area_xy", |ui| {
-                                                operation_editor_label(ui, "X min:");
-                                                units.drag_mm_sized(ui, &mut area.x_min, 0.1, None, 112.0);
-                                                ui.label(units.symbol());
-                                                ui.end_row();
-                                                operation_editor_label(ui, "X max:");
-                                                units.drag_mm_sized(ui, &mut area.x_max, 0.1, None, 112.0);
-                                                ui.label(units.symbol());
-                                                ui.end_row();
-                                                operation_editor_label(ui, "Y min:");
-                                                units.drag_mm_sized(ui, &mut area.y_min, 0.1, None, 112.0);
-                                                ui.label(units.symbol());
-                                                ui.end_row();
-                                                operation_editor_label(ui, "Y max:");
-                                                units.drag_mm_sized(ui, &mut area.y_max, 0.1, None, 112.0);
-                                                ui.label(units.symbol());
-                                                ui.end_row();
-                                            });
-                                            if let Err(error) = area.validate() {
-                                                ui.colored_label(egui::Color32::YELLOW, error);
-                                            }
-                                        } else {
-                                            ui.small("Se utilizara el rectangulo completo del modelo STL.");
-                                        }
-                                    });
+                                    parallel_editor::show_area_fields(ui, p, units, running, model_bounds);
                                 } else {
                                     ui.label("Selecciona primero una estrategia en la pestana Estrategia.");
                                 }
@@ -852,17 +727,7 @@ impl TestParallelPanel {
                             OperationEditorTab::Movimientos => {
                                 ui.heading("Movimientos");
                                 if let OperationKind::ParallelTest(ref mut p) = draft.kind {
-                                    ui.add_enabled_ui(!running, |ui| {
-                                        operation_editor_grid(ui, "editor_motion_heights", |ui| {
-                                            operation_editor_label(ui, "Aproximacion sobre bruto (+):");
-                                            units.drag_mm_sized(ui, &mut p.approach_mm, 0.1, Some((0.01, 1_000_000.0)), 112.0);
-                                            ui.label(units.symbol());
-                                            ui.end_row();
-                                        });
-                                        if let Err(error) = p.validate_with_clearance(project.clearance_mm) {
-                                            ui.colored_label(egui::Color32::YELLOW, error);
-                                        }
-                                    });
+                                    parallel_editor::show_motion_fields(ui, p, units, running, project.clearance_mm);
                                 } else {
                                     ui.small("Selecciona una estrategia para configurar las alturas.");
                                 }
@@ -878,35 +743,12 @@ impl TestParallelPanel {
                 if let Err(error) = &validation {
                     ui.colored_label(egui::Color32::YELLOW, error.as_str());
                 }
-                let plan = if let (Some(bounds), OperationKind::ParallelTest(p)) = (model_bounds, &draft.kind) {
-                    Some(resolve_cutter(tool_library, draft.tool_id.as_deref(), 1.0)
-                        .and_then(|resolved| {
-                            ensure_geometry_supported(*p, cam.geometry_step_mm(), &resolved)?;
-                            let mut effective = *p;
-                            // El diametro serializado es legado: no es fuente CAM.
-                            effective.diameter = resolved.diameter_model();
-                            SamplingPlan::for_project(bounds, effective, project.clearance_mm)
-                                .and_then(|plan| plan.with_geometry(cam.geometry_step_mm()))
-                                .and_then(|plan| plan.with_stock(project.stock.as_ref()))
-                                .and_then(|plan| plan.with_memory_budget(cam.memory().budget_bytes()?, project.model.as_ref().ok_or("Falta STL")?.triangles))
-                        }))
-                } else {
-                    None
-                };
-                if validation.is_ok() {
-                    match &plan {
-                        Some(Ok(p)) => {
-                            ui.small(format!("{} pasadas x {} puntos = {} consultas", p.lines, p.samples, p.total()));
-                            if let Some(model)=&project.model {
-                                if let Ok(bytes)=p.estimated_bytes(model.triangles) {
-                                    ui.small(format!("Memoria estimada: {:.2} GiB",bytes as f64/GIB));
-                                }
-                            }
-                        }
-                        Some(Err(error)) => {
-                            ui.colored_label(egui::Color32::YELLOW, error.as_str());
-                        }
-                        None => {
+                match &draft.kind {
+                    OperationKind::ParallelTest(p) => parallel_editor::show_estimate(
+                        ui, p, project, draft.tool_id.as_deref(), tool_library, cam, validation.is_ok(),
+                    ),
+                    OperationKind::Placeholder => {
+                        if validation.is_ok() {
                             ui.small("Una operacion sin estrategia no puede generar.");
                         }
                     }
