@@ -325,6 +325,7 @@ mod lateral_tests {
 #[derive(Debug)]
 pub(crate) struct LateralPlan {
     pub(crate) path: cam_libre_visor::toolpath_links::PlannedToolpath,
+    pub(crate) validation: cam_libre_visor::toolpath_validation::ValidationReport,
     pub(crate) skipped_interior: usize,
 }
 
@@ -459,6 +460,7 @@ pub(crate) fn plan_lateral(
     }
     Ok(LateralPlan {
         path,
+        validation: report,
         skipped_interior,
     })
 }
@@ -477,6 +479,13 @@ mod lateral_plan_tests {
         let rows = [2., 5.]
             .map(|y| build_flat_row(&[-3., 0., 10., 13.], y, true, 2., 0., |_| Ok(None)).unwrap());
         let p = plan(&rows, -10., true);
+        assert_eq!(
+            p.validation,
+            cam_libre_visor::toolpath_validation::validate_planned_toolpath(&p.path)
+        );
+        assert!(p.validation.is_structurally_valid());
+        assert_eq!(p.validation.checked_moves, p.path.moves.len());
+        assert_eq!(p.validation.cutting_moves, 4);
         let cuts: Vec<_> = p
             .path
             .moves
@@ -510,6 +519,11 @@ mod lateral_plan_tests {
         })
         .unwrap();
         let p = plan(&[row], -5., false);
+        assert_eq!(
+            p.validation,
+            cam_libre_visor::toolpath_validation::validate_planned_toolpath(&p.path)
+        );
+        assert_eq!(p.validation.cutting_moves, 4);
         assert_eq!(p.skipped_interior, 1);
         let cuts: Vec<_> = p
             .path
@@ -530,7 +544,17 @@ mod lateral_plan_tests {
     #[test]
     fn empty_and_invalid_plans() {
         let row = build_flat_row(&[-3., 13.], 5., true, 2., 0., |_| Ok(Some(0.))).unwrap();
-        assert!(plan(&[row], -5., false).path.moves.is_empty());
+        let p = plan(&[row], -5., false);
+        assert!(p.path.moves.is_empty());
+        assert_eq!(
+            p.validation,
+            cam_libre_visor::toolpath_validation::validate_planned_toolpath(&p.path)
+        );
+        assert!(p.validation.is_structurally_valid());
+        assert_eq!(p.validation.cutting_moves, 0);
+        assert!(p.validation.issues.iter().any(|issue| issue.code
+            == cam_libre_visor::toolpath_validation::IssueCode::EmptyOperation
+            && issue.severity == cam_libre_visor::toolpath_validation::Severity::Warning));
         assert!(plan_lateral(&[], MIN, MAX, 0., -5., 5., 1., 2., 5., false).is_err());
     }
 }

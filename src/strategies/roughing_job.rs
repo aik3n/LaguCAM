@@ -20,7 +20,6 @@ use cam_libre_visor::{
         stl::GeometryAffine,
         zgrid::GridSource,
     },
-    toolpath_validation::validate_planned_toolpath,
 };
 use std::{
     path::Path,
@@ -207,10 +206,9 @@ fn calculate(
     if cancel.load(Ordering::Relaxed) || !stamp.source_samples_current() {
         return Err("Calculo cancelado o STL cambiado".into());
     }
-    let validation = validate_planned_toolpath(&plan.path);
     let result = CamResult {
         linked: plan.path,
-        validation,
+        validation: plan.validation,
         conditions,
         details: StrategyResultDetails::Roughing(RoughingResultDetails {
             geometry_step_mm: step,
