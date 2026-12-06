@@ -177,6 +177,8 @@ pub(crate) struct BatchSimulationInput {
 #[derive(Clone)]
 struct CombinedPreview {
     generated: GeneratedNc,
+    line_count: usize,
+    tool_change_lines: Vec<(usize, String)>,
     profile_id: String,
     operations: Vec<(usize, ToolSignature, Option<u32>)>,
 }
@@ -184,6 +186,7 @@ struct CombinedPreview {
 pub struct NcBatchExportUi {
     open: bool,
     selected_profile: String,
+    job: Option<(bool, crate::nc_job::Job<CombinedPreview>)>,
     preview: Option<CombinedPreview>,
     message: String,
     refresh: bool,
@@ -191,6 +194,7 @@ pub struct NcBatchExportUi {
 
 impl NcBatchExportUi {
     pub fn open_for_batch(&mut self) {
+        self.job = None;
         self.open = true;
         self.preview = None;
         self.message.clear();
@@ -198,6 +202,7 @@ impl NcBatchExportUi {
     }
 
     pub fn invalidate(&mut self) {
+        self.job = None;
         self.preview = None;
         self.message = "Vista previa invalidada: vuelve a generar el NC conjunto".into();
     }
@@ -208,7 +213,7 @@ impl NcBatchExportUi {
         profile: &PostProcessorProfile,
         limit: Option<usize>,
     ) -> Result<(GeneratedBatchNc, Vec<(usize, ToolSignature, Option<u32>)>), String> {
-        let _span = crate::diagnostics::Span::event("UI generar NC conjunto");
+        let _span = crate::diagnostics::Span::event("Worker generar NC conjunto");
         let model = project.model.as_ref().ok_or("No hay modelo STL")?;
         let stock = project.stock.as_ref().ok_or("Define primero el bruto")?;
         let frame = WorkFrame::new(&project.origin, stock, &model.bounds)
@@ -390,23 +395,31 @@ impl NcBatchExportUi {
         };
         interpret_program(&generated.text, initial)
             .map_err(|error| format!("El NC definitivo no se puede interpretar: {error}"))?;
+        let mut line_count = 0;
+        let mut tool_change_lines = Vec::new();
+        for (index, line) in generated.text.lines().enumerate() {
+            line_count = index + 1;
+            if line.trim_end().ends_with(" M6") {
+                tool_change_lines.push((index + 1, line.to_owned()));
+            }
+        }
         Ok(CombinedPreview {
             generated,
+            line_count,
+            tool_change_lines,
             profile_id: profile.id.clone(),
             operations: identities,
         })
     }
-    fn save_current(
+    fn save_prepared(
         &mut self,
-        project: &Project,
-        panel: &TestParallelPanel,
+        current: CombinedPreview,
         profile: &PostProcessorProfile,
     ) -> Result<(), String> {
         let original = self.preview.as_ref().ok_or("Genera la vista previa")?;
         if original.profile_id != profile.id {
             return Err("El postprocesador ha cambiado; regenera el NC".into());
         }
-        let current = Self::generate_current(project, panel, profile)?;
         if original.generated != current.generated || original.operations != current.operations {
             self.invalidate();
             return Err(
@@ -434,11 +447,89 @@ impl NcBatchExportUi {
         Ok(())
     }
 
+    fn start_job(
+        &mut self,
+        project: &Project,
+        panel: &TestParallelPanel,
+        library: &ToolLibrary,
+        post: &PostUi,
+        profile: &PostProcessorProfile,
+        save: bool,
+    ) -> Result<(), String> {
+        use crate::nc_job::{Job, Revision, Scope};
+        if self.job.is_some() {
+            return Err("Ya se esta preparando NC conjunto".into());
+        }
+        let scope = Scope::Prefix(None);
+        let revision = Revision::capture(project, panel, library, post, scope);
+        let panel = panel.nc_snapshot(project, scope);
+        let project = project.clone();
+        let profile = profile.clone();
+        let labels: &'static [&'static str] = if save {
+            &["Regenerando NC conjunto para exportar"]
+        } else {
+            &["Generando e interpretando NC conjunto"]
+        };
+        let job = Job::start(revision, labels, move |_| {
+            Self::generate_current(&project, &panel, &profile)
+        })?;
+        self.job = Some((save, job));
+        self.message.clear();
+        Ok(())
+    }
+
+    fn poll_job(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &Project,
+        panel: &TestParallelPanel,
+        library: &ToolLibrary,
+        post: &PostUi,
+    ) {
+        let Some((_, job)) = self.job.as_ref() else {
+            return;
+        };
+        let current = job.revision.current(project, panel, library, post);
+        if !current {
+            job.cancel();
+        }
+        let Some(result) = job.poll(ui.ctx()) else {
+            job.show(ui);
+            return;
+        };
+        let (save, _) = self.job.take().expect("Trabajo NC conjunto pendiente");
+        let result = if !current {
+            Err("Entradas NC modificadas; resultado descartado".into())
+        } else {
+            result.and_then(|preview| {
+                if preview.profile_id != self.selected_profile {
+                    return Err("Post modificado durante la preparacion".into());
+                }
+                if save {
+                    let profiles = post.profiles_for_export();
+                    let profile = profiles
+                        .iter()
+                        .find(|p| p.id == self.selected_profile)
+                        .ok_or("El perfil ha desaparecido")?;
+                    self.save_prepared(preview, profile)
+                } else {
+                    self.preview = Some(preview);
+                    self.message.clear();
+                    Ok(())
+                }
+            })
+        };
+        if let Err(error) = result {
+            self.message = format!("ERROR: {error}");
+        }
+        ui.ctx().request_repaint();
+    }
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         project: &Project,
         panel: &TestParallelPanel,
+        library: &ToolLibrary,
         post: &PostUi,
         machine_ui: &crate::machine_ui::MachineUi,
     ) {
@@ -464,19 +555,16 @@ impl NcBatchExportUi {
                     ui.colored_label(egui::Color32::LIGHT_RED, "\u{2716} Postprocesador global no disponible");
                 }
                 ui.small(format!("Maquina global: {}", machine_ui.display_name()));
-                if ui.add_enabled(!profiles.is_empty(), egui::Button::new("Regenerar NC conjunto")).clicked() {
+                self.poll_job(ui, project, panel, library, post);
+                if ui.add_enabled(!profiles.is_empty() && self.job.is_none(), egui::Button::new("Regenerar NC conjunto")).clicked() {
                     self.refresh = true;
                 }
                 if self.refresh {
                     self.refresh = false;
                     self.preview = None;
                     if let Some(profile) = profiles.iter().find(|p| p.id == self.selected_profile) {
-                        match Self::generate_current(project, panel, profile) {
-                            Ok(preview) => {
-                                self.preview = Some(preview);
-                                self.message.clear();
-                            }
-                            Err(error) => self.message = format!("ERROR: {error}"),
+                        if let Err(error) = self.start_job(project, panel, library, post, profile, false) {
+                            self.message = format!("ERROR: {error}");
                         }
                     }
                 }
@@ -496,7 +584,7 @@ impl NcBatchExportUi {
                     let requested = preview.operations.iter().filter(|(_, _, t)| t.is_some()).count();
                     ui.label(format!(
                         "{} operaciones · {} solicitudes de cambio T/M6 · {} movimientos · {} lineas NC",
-                        preview.operations.len(), requested, result.cam_move_count, result.text.lines().count()
+                        preview.operations.len(), requested, result.cam_move_count, preview.line_count
                     ))
                     .on_hover_text("NC definitivo interpretado; no verifica fijaciones, limites fisicos ni la ejecucion real de M6.");
                     ui.label(format!("Programa: {} bytes", result.text.len()));
@@ -520,14 +608,10 @@ impl NcBatchExportUi {
                         if requested > 0 {
                             ui.small("Cada T solicita M6, incluso si se repite. El controlador debe devolver la posicion de trabajo esperada tras el cambio.");
                         }
-                        let mut total = 0usize;
-                        for (line_number, line) in result.text.lines().enumerate() {
-                            if line.trim_end().ends_with(" M6") {
-                                ui.monospace(format!("Linea {}: {}", line_number + 1, line));
-                                total += 1;
-                            }
+                        for (line_number, line) in &preview.tool_change_lines {
+                            ui.monospace(format!("Linea {}: {}", line_number, line));
                         }
-                        if total == 0 {
+                        if preview.tool_change_lines.is_empty() {
                             ui.small("No hay solicitudes M6 en el texto NC.");
                         }
                     });
@@ -547,14 +631,17 @@ impl NcBatchExportUi {
                     });
                     ui.separator();
                     let profile = profiles.iter().find(|p| p.id == self.selected_profile);
-                    if ui.add_enabled(profile.is_some(), egui::Button::new("Exportar NC conjunto")).clicked()
+                    if ui.add_enabled(profile.is_some() && self.job.is_none(), egui::Button::new("Exportar NC conjunto")).clicked()
                         && let Some(profile) = profile
-                        && let Err(error) = self.save_current(project, panel, profile)
-                        {
-                            self.message = format!("ERROR: {error}");
-                        }
+                        && let Err(error) = self.start_job(project, panel, library, post, profile, true)
+                    {
+                        self.message = format!("ERROR: {error}");
+                    }
                 }
             });
+        if !open {
+            self.job = None;
+        }
         self.open = open;
     }
 }

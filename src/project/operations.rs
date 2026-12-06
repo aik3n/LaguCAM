@@ -175,7 +175,7 @@ pub fn nc_tool_number_valid(value: Option<u32>) -> bool {
     value.is_none_or(|number| (1..=MAX_NC_TOOL_NUMBER).contains(&number))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Operations {
     pub items: Vec<Operation>,
 }

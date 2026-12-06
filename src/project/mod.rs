@@ -31,6 +31,7 @@ use origin::WorkOrigin;
 use selection::Selection;
 use stock::Stock;
 
+#[derive(Clone)]
 pub struct Project {
     /// Identificador de carga en memoria. No forma parte del archivo .lagucam.
     pub model_session: u64,

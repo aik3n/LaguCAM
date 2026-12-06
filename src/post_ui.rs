@@ -55,6 +55,7 @@ fn write_profile(path: &Path, profile: &PostProcessorProfile) -> Result<(), Stri
     crate::portable::atomic_write(path, &data)
 }
 
+#[derive(Clone)]
 pub struct PostUi {
     pub open: bool,
     path: Option<PathBuf>,
@@ -65,6 +66,19 @@ pub struct PostUi {
 }
 
 impl PostUi {
+    #[cfg(test)]
+    pub(crate) fn test_default() -> Self {
+        let current = default_fluidnc();
+        Self {
+            open: false,
+            path: None,
+            draft: current.clone(),
+            current,
+            blocked: false,
+            message: String::new(),
+        }
+    }
+
     pub fn load() -> Self {
         let mut message = String::new();
         let path = match crate::portable::config_file("postprocessor.json") {

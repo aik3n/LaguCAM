@@ -51,7 +51,7 @@ struct MaterialJob {
     rx: Receiver<Result<MaterialResult, String>>,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicUsize>,
-    total: usize,
+    total: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,7 +159,7 @@ impl MaterialUi {
         &mut self,
         project: &Project,
         library: &ToolLibrary,
-        trace: &NcTrace,
+        trace: &Arc<NcTrace>,
     ) -> Result<(), String> {
         self.use_sparse = true;
         self.visible = true;
@@ -223,7 +223,7 @@ impl MaterialUi {
             rx,
             cancel,
             progress,
-            total,
+            total: Arc::new(AtomicUsize::new(total)),
         });
         self.message = "Preparando reproduccion multiherramienta".into();
         Ok(())
@@ -274,16 +274,7 @@ impl MaterialUi {
             max_checkpoints: 4,
             height_budget_mib: self.history_budget_mib,
         };
-        // Preflight grid size before dispatching a potentially costly worker.
-        let probe = SparseMaterial::new(config)?;
-        let nodes = probe.cells()[0]
-            .checked_mul(probe.cells()[1])
-            .ok_or("Rejilla XY demasiado grande")?;
-        if nodes > 32_000_000 {
-            return Err(format!(
-                "El bruto requiere {nodes} alturas; el visor admite 32 millones. Aumenta el paso XY."
-            ));
-        }
+        // Grid allocation and preflight belong to the worker.
         let retention_mib = self.history_budget_mib;
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicUsize::new(0));
@@ -296,6 +287,16 @@ impl MaterialUi {
                 let result = (|| -> Result<MaterialResult, String> {
                     let _span =
                         crate::diagnostics::Span::event("Worker preparar y calcular material");
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return Err("Calculo cancelado".into());
+                    }
+                    let probe = SparseMaterial::new(config)?;
+                    let nodes = probe.cells()[0].checked_mul(probe.cells()[1])
+                        .ok_or("Rejilla XY demasiado grande")?;
+                    if nodes > 32_000_000 {
+                        return Err(format!("El bruto requiere {nodes} alturas; el visor admite 32 millones. Aumenta el paso XY."));
+                    }
+                    drop(probe);
                     if worker_cancel.load(Ordering::Relaxed) {
                         return Err("Calculo cancelado".into());
                     }
@@ -367,7 +368,7 @@ impl MaterialUi {
             rx,
             cancel,
             progress,
-            total,
+            total: Arc::new(AtomicUsize::new(total)),
         });
         self.message = "Preparando material acumulado desde el NC definitivo".into();
         Ok(())
@@ -379,7 +380,7 @@ impl MaterialUi {
         &mut self,
         project: &Project,
         library: &ToolLibrary,
-        trace: &NcTrace,
+        trace: &Arc<NcTrace>,
     ) -> Result<(), String> {
         self.use_sparse = true;
         self.visible = true;
@@ -455,8 +456,9 @@ impl MaterialUi {
         if self.use_sparse && !self.final_only {
             Some(("Preparando simulación…", None))
         } else {
-            let fraction = (job.total > 0).then(|| {
-                (job.progress.load(Ordering::Relaxed) as f32 / job.total as f32).clamp(0.0, 1.0)
+            let total = job.total.load(Ordering::Relaxed);
+            let fraction = (total > 0).then(|| {
+                (job.progress.load(Ordering::Relaxed) as f32 / total as f32).clamp(0.0, 1.0)
             });
             Some(("Calculando simulación…", fraction))
         }
@@ -475,7 +477,7 @@ impl MaterialUi {
             return format!(
                 "Material: calculando {} / {} movimientos NC",
                 job.progress.load(Ordering::Relaxed),
-                job.total
+                job.total.load(Ordering::Relaxed)
             );
         }
         if self.sparse_field.is_some() {
@@ -639,7 +641,7 @@ impl MaterialUi {
         &mut self,
         project: &Project,
         library: &ToolLibrary,
-        trace: &NcTrace,
+        trace: &Arc<NcTrace>,
     ) -> Result<(), String> {
         self.start_impl(project, library, trace, false)
     }
@@ -648,7 +650,7 @@ impl MaterialUi {
         &mut self,
         project: &Project,
         library: &ToolLibrary,
-        trace: &NcTrace,
+        trace: &Arc<NcTrace>,
         final_only: bool,
     ) -> Result<(), String> {
         self.clear();
@@ -666,20 +668,13 @@ impl MaterialUi {
             .map_err(|error| format!("Origen CNC incompatible con 3 ejes: {error}"))?;
         let diag =
             final_only && std::env::var_os("LAGUCAM_HEIGHTFIELD_DIAG").is_some_and(|v| v == "1");
-        let prepare_start = std::time::Instant::now();
-        let segments = segments_from_trace(trace, |work_xyz| {
-            project
-                .origin
-                .work_to_model(stock, &model.bounds, work_xyz)
-                .map_err(|error| format!("Transformacion NC -> modelo: {error}"))
-        })?;
-        let total = segments.len();
-        if diag {
-            eprintln!(
-                "[HF PREP] trace_to_segments_s={:.6} moves={total}",
-                prepare_start.elapsed().as_secs_f64()
-            );
-        }
+        // Share the immutable trace; converting millions of moves on the UI was blocking.
+        let trace = Arc::clone(trace);
+        let origin = project.origin.clone();
+        let bounds = model.bounds;
+        let stock = stock.clone();
+        let total = Arc::new(AtomicUsize::new(0));
+        let worker_total = total.clone();
         let resolution = self.resolution;
         let budget_mib = self.history_budget_mib;
         let use_sparse = self.use_sparse;
@@ -695,6 +690,19 @@ impl MaterialUi {
             .spawn(move || {
                 let result = (|| -> Result<MaterialResult, String> {
                     let _span = crate::diagnostics::Span::event("Worker preparar y calcular material");
+                    if worker_cancel.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
+                    let prepare_start = std::time::Instant::now();
+                    let segments = {
+                        let _span = crate::diagnostics::Span::event("Worker convertir NC a segmentos de material");
+                        segments_from_trace(&trace, |work_xyz| {
+                            origin.work_to_model(&stock, &bounds, work_xyz)
+                                .map_err(|error| format!("Transformacion NC -> modelo: {error}"))
+                        })?
+                    };
+                    let count = segments.len();
+                    worker_total.store(count, Ordering::Relaxed);
+                    if diag { eprintln!("[HF PREP] trace_to_segments_s={:.6} moves={count}", prepare_start.elapsed().as_secs_f64()); }
+                    if worker_cancel.load(Ordering::Relaxed) { return Err("Calculo cancelado".into()); }
                     if use_sparse {
                         let mut field = SparseMaterial::new(SparseConfig {
                             stock: stock_spec,
@@ -873,7 +881,7 @@ impl MaterialUi {
         ui: &mut egui::Ui,
         project: &Project,
         library: &ToolLibrary,
-        trace: &NcTrace,
+        trace: &Arc<NcTrace>,
         playhead: f64,
     ) {
         self.refresh(project, library);
@@ -934,7 +942,7 @@ impl MaterialUi {
             }
             if let Some(job) = &self.job {
                 ui.label(format!("Procesando NC: {} / {} movimientos",
-                    job.progress.load(Ordering::Relaxed), job.total));
+                    job.progress.load(Ordering::Relaxed), job.total.load(Ordering::Relaxed)));
                 if ui.button("Cancelar calculo").clicked() {
                     self.clear();
                     self.message = "Simulacion cancelada".into();

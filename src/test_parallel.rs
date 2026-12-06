@@ -1461,7 +1461,7 @@ pub struct TestParallelPanel {
     confirm_delete_operation: bool,
     active_job: Option<(usize, Job)>,
     cancelling: bool,
-    results: HashMap<usize, Outcome>,
+    results: HashMap<usize, Arc<Outcome>>,
     result_provenances: HashMap<usize, CamProvenance>,
     message: String,
     last_reports: Vec<NamedCamReport>,
@@ -1498,6 +1498,22 @@ impl TestParallelPanel {
 
     /// Solo resultados con corte y validez estructural; la firma de herramienta
     /// y la procedencia CAM se invalidan por los sincronizadores existentes.
+    pub(crate) fn nc_snapshot(&self, project: &Project, scope: crate::nc_job::Scope) -> Self {
+        let mut snapshot = Self::default();
+        for (index, op) in project.operations.items.iter().enumerate() {
+            if !scope.includes(index, op.active) {
+                continue;
+            }
+            if let Some(result) = self.results.get(&index) {
+                snapshot.results.insert(index, Arc::clone(result));
+            }
+            if let Some(stamp) = self.result_provenances.get(&index) {
+                snapshot.result_provenances.insert(index, stamp.clone());
+            }
+        }
+        snapshot
+    }
+
     pub fn nc_result(&self, index: usize) -> Option<(&PlannedToolpath, CuttingConditions)> {
         let outcome = self.results.get(&index)?;
         if !outcome.validation.is_structurally_valid() || outcome.validation.cutting_moves == 0 {
@@ -1889,7 +1905,7 @@ impl TestParallelPanel {
                     static NEXT_PATH_ID: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(1);
                     outcome.result_id = NEXT_PATH_ID.fetch_add(1, Ordering::Relaxed);
-                    self.results.insert(index, outcome);
+                    self.results.insert(index, Arc::new(outcome));
                     self.result_provenances
                         .insert(index, job.provenance.clone());
                     if let Some(op) = project.operations.items.get_mut(index) {
@@ -3453,7 +3469,7 @@ mod library_sync_tests {
         let mut panel = TestParallelPanel::default();
         panel.results.insert(
             index,
-            Outcome {
+            Arc::new(Outcome {
                 result_id: 0,
                 calculation_report: None,
                 toolpath: Toolpath::default(),
@@ -3463,7 +3479,7 @@ mod library_sync_tests {
                 contacts: 0,
                 lines_count: 0,
                 samples_per_line: 0,
-            },
+            }),
         );
         let provenance =
             CamProvenance::capture(&project, index, &stl_path, signature, None).unwrap();
@@ -4267,10 +4283,34 @@ mod validation_integration_tests {
     }
 
     #[test]
+    fn nc_snapshot_shares_cam_outcome_without_copying_moves() {
+        let mut panel = TestParallelPanel::default();
+        let mut project = Project::default();
+        project
+            .operations
+            .items
+            .push(crate::project::operations::Operation {
+                name: "snapshot".into(),
+                active: true,
+                visible: true,
+                kind: crate::project::operations::OperationKind::ParallelTest(Default::default()),
+                status: OperationStatus::Ready,
+                tool_id: None,
+                tool_number: None,
+                toolpath_id: None,
+            });
+        panel.results.insert(0, Arc::new(test_outcome(true)));
+        let snapshot = panel.nc_snapshot(&project, crate::nc_job::Scope::One(0));
+        assert!(Arc::ptr_eq(&panel.results[&0], &snapshot.results[&0]));
+        panel.results.clear();
+        assert!(!snapshot.results[&0].linked.moves.is_empty());
+    }
+
+    #[test]
     fn report_is_kept_per_operation_and_reindexed_on_deletion() {
         let mut panel = TestParallelPanel::default();
-        panel.results.insert(0, test_outcome(false));
-        panel.results.insert(1, test_outcome(true));
+        panel.results.insert(0, Arc::new(test_outcome(false)));
+        panel.results.insert(1, Arc::new(test_outcome(true)));
         assert_eq!(panel.results[&0].validation.cutting_moves, 0);
         assert_eq!(panel.results[&1].validation.cutting_moves, 1);
         panel.operation_deleted(0);

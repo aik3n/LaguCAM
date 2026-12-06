@@ -33,6 +33,7 @@ struct NcPreview {
     operation_name: String,
     profile_id: String,
     generated: GeneratedNc,
+    line_count: usize,
     tool_signature: ToolSignature,
     summary: Result<NcSummary, String>,
     verification: Option<Result<NcVerification, String>>,
@@ -226,6 +227,7 @@ pub struct NcExportUi {
     pub open: bool,
     selected_operation: Option<usize>,
     selected_profile: String,
+    job: Option<(bool, crate::nc_job::Job<NcPreview>)>,
     preview: Option<NcPreview>,
     pending_preview: bool,
     focus_issue: Option<usize>,
@@ -307,23 +309,6 @@ fn preview_excerpt(text: &str) -> String {
 }
 
 impl NcExportUi {
-    /// Una sola verificacion por generacion. Nunca recalcular por cada frame.
-    pub fn refresh_verification(
-        &mut self,
-        project: &Project,
-        library: &crate::tools::model::ToolLibrary,
-    ) {
-        if !self.open {
-            return;
-        }
-        let Some(preview) = self.preview.as_mut() else {
-            return;
-        };
-        if preview.verification.is_none() {
-            preview.verification = Some(verify_generated_nc(preview, project, library));
-        }
-    }
-
     /// Marca el movimiento asociado a la alerta directamente sobre el visor 3D.
     /// No carga otro NC en el simulador ni altera la reproduccion en marcha.
     pub fn paint_issue_focus(
@@ -427,6 +412,7 @@ impl NcExportUi {
 
     /// Abrir resultados NC de la operacion seleccionada y generar automaticamente.
     pub fn open_for_operation(&mut self, index: usize) {
+        self.job = None;
         self.selected_operation = Some(index);
         self.preview = None;
         self.pending_preview = true;
@@ -435,25 +421,19 @@ impl NcExportUi {
     }
 
     /// Construir el NC final para reproduccion, sin seleccionar archivos externos.
-    pub fn playback_for_operation(
-        &mut self,
+    pub(crate) fn playback_for_operation(
         index: usize,
         project: &Project,
         panel: &TestParallelPanel,
         post_ui: &PostUi,
     ) -> Result<(String, [f64; 3], ToolSignature), String> {
-        let _span = crate::diagnostics::Span::event("UI generar NC individual");
+        let _span = crate::diagnostics::Span::event("Worker generar NC individual");
         let profiles = post_ui.profiles_for_export();
-        let profile = profiles
-            .iter()
-            .find(|p| p.id == self.selected_profile)
-            .or_else(|| profiles.first())
-            .ok_or("No hay postprocesador disponible")?;
+        let profile = profiles.first().ok_or("No hay postprocesador disponible")?;
         if !profile.start_commands.trim().is_empty() {
             return Err("Simulacion automatica no disponible con Start personalizado; puede mover la herramienta antes de CAM".into());
         }
-        self.selected_profile = profile.id.clone();
-        let preview = self.generate_current(project, panel, profile, index)?;
+        let preview = Self::generate_current(project, panel, profile, index)?;
         let generated = preview.generated;
         Ok((
             generated.text,
@@ -465,6 +445,7 @@ impl NcExportUi {
     /// La seleccion interna por indice del exportador anterior no puede apuntar
     /// a otra operacion despues de mover filas en el arbol.
     pub fn operation_reordered(&mut self) {
+        self.job = None;
         self.selected_operation = None;
         self.preview = None;
         self.pending_playback = None;
@@ -477,7 +458,6 @@ impl NcExportUi {
     }
 
     fn generate_current(
-        &self,
         project: &Project,
         panel: &TestParallelPanel,
         profile: &PostProcessorProfile,
@@ -515,6 +495,7 @@ impl NcExportUi {
             operation_index: index,
             operation_name: operation.name.clone(),
             profile_id: profile.id.clone(),
+            line_count: generated.text.lines().count(),
             generated,
             tool_signature,
             summary,
@@ -524,10 +505,9 @@ impl NcExportUi {
         })
     }
 
-    fn save_current(
+    fn save_prepared(
         &mut self,
-        project: &Project,
-        panel: &TestParallelPanel,
+        current: NcPreview,
         profile: &PostProcessorProfile,
         index: usize,
     ) -> Result<(), String> {
@@ -538,7 +518,6 @@ impl NcExportUi {
         if previous.operation_index != index || previous.profile_id != profile.id {
             return Err("La operacion o el perfil han cambiado; regenera la vista previa".into());
         }
-        let current = self.generate_current(project, panel, profile, index)?;
         if current.operation_name != previous.operation_name
             || current.tool_signature != previous.tool_signature
             || current.generated != previous.generated
@@ -571,12 +550,101 @@ impl NcExportUi {
         Ok(())
     }
 
+    fn start_job(
+        &mut self,
+        project: &Project,
+        panel: &TestParallelPanel,
+        library: &crate::tools::model::ToolLibrary,
+        post: &PostUi,
+        profile: &PostProcessorProfile,
+        index: usize,
+        save: bool,
+    ) -> Result<(), String> {
+        use crate::nc_job::{Job, Revision, Scope};
+        if self.job.is_some() {
+            return Err("Ya se esta preparando NC individual".into());
+        }
+        let scope = Scope::One(index);
+        let revision = Revision::capture(project, panel, library, post, scope);
+        let panel = panel.nc_snapshot(project, scope);
+        let project = project.clone();
+        let library = library.clone();
+        let profile = profile.clone();
+        let labels: &'static [&'static str] = if save {
+            &["Regenerando NC para exportar"]
+        } else {
+            &["Generando NC individual", "Verificando NC"]
+        };
+        let job = Job::start(revision, labels, move |work| {
+            let mut preview = Self::generate_current(&project, &panel, &profile, index)?;
+            if !save {
+                work.advance(1)?;
+                preview.verification = Some(verify_generated_nc(&preview, &project, &library));
+            }
+            Ok(preview)
+        })?;
+        self.job = Some((save, job));
+        self.message.clear();
+        Ok(())
+    }
+
+    fn poll_job(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &Project,
+        panel: &TestParallelPanel,
+        library: &crate::tools::model::ToolLibrary,
+        post: &PostUi,
+    ) {
+        let Some((_, job)) = self.job.as_ref() else {
+            return;
+        };
+        let current = job.revision.current(project, panel, library, post);
+        if !current {
+            job.cancel();
+        }
+        let Some(result) = job.poll(ui.ctx()) else {
+            job.show(ui);
+            return;
+        };
+        let (save, _) = self.job.take().expect("Trabajo NC pendiente");
+        let result = if !current {
+            Err("Entradas NC modificadas; resultado descartado".into())
+        } else {
+            result.and_then(|preview| {
+                let index = preview.operation_index;
+                if self.selected_operation != Some(index)
+                    || preview.profile_id != self.selected_profile
+                {
+                    return Err("Operacion o post modificados durante la preparacion".into());
+                }
+                if save {
+                    let profiles = post.profiles_for_export();
+                    let profile = profiles
+                        .iter()
+                        .find(|p| p.id == self.selected_profile)
+                        .ok_or("El perfil ha desaparecido")?;
+                    self.save_prepared(preview, profile, index)
+                } else {
+                    self.focus_issue = None;
+                    self.preview = Some(preview);
+                    self.message.clear();
+                    Ok(())
+                }
+            })
+        };
+        if let Err(error) = result {
+            self.message = format!("ERROR: {error}");
+        }
+        ui.ctx().request_repaint();
+    }
     /// Ventana flotante de compatibilidad; comparte exactamente la misma UI.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         project: &Project,
         panel: &TestParallelPanel,
+        library: &crate::tools::model::ToolLibrary,
         post_ui: &PostUi,
         machine_ui: &crate::machine_ui::MachineUi,
     ) {
@@ -590,9 +658,12 @@ impl NcExportUi {
             .min_width(570.0)
             .resizable(true)
             .show(ctx, |ui| {
-                self.show_embedded(ui, project, panel, post_ui, machine_ui)
+                self.show_embedded(ui, project, panel, library, post_ui, machine_ui)
             });
         self.open = open;
+        if !open {
+            self.job = None;
+        }
     }
 
     /// Contenido compartido por ventana y panel de mecanizado.
@@ -601,6 +672,7 @@ impl NcExportUi {
         ui: &mut egui::Ui,
         project: &Project,
         panel: &TestParallelPanel,
+        library: &crate::tools::model::ToolLibrary,
         post_ui: &PostUi,
         machine_ui: &crate::machine_ui::MachineUi,
     ) {
@@ -627,6 +699,7 @@ impl NcExportUi {
             self.preview = None;
         }
 
+        self.poll_job(ui, project, panel, library, post_ui);
         let operation = self.selected_operation;
         let profile_id = self.selected_profile.clone();
         let preview_requested = std::mem::take(&mut self.pending_preview);
@@ -681,7 +754,7 @@ impl NcExportUi {
             ui.label(format!(
                 "{} movimientos CAM · {} lineas NC · {} bytes",
                 generated.cam_move_count,
-                generated.text.lines().count(),
+                preview.line_count,
                 generated.text.len()
             ));
             ui.separator();
@@ -773,7 +846,13 @@ impl NcExportUi {
                 }
             }
             ui.separator();
-            if ui.button("Exportar archivo NC...").clicked() {
+            if ui
+                .add_enabled(
+                    self.job.is_none(),
+                    egui::Button::new("Exportar archivo NC..."),
+                )
+                .clicked()
+            {
                 export_requested = true;
             }
         }
@@ -799,23 +878,16 @@ impl NcExportUi {
             let result = self
                 .selected_operation
                 .ok_or_else(|| "Selecciona una operacion CAM calculada".to_owned())
-                .and_then(|i| {
+                .and_then(|index| {
                     let profile = profiles
                         .iter()
                         .find(|p| p.id == self.selected_profile)
-                        .ok_or_else(|| "Selecciona un postprocesador guardado".to_owned())?;
-                    self.generate_current(project, panel, profile, i)
+                        .ok_or("Selecciona un postprocesador guardado")?;
+                    self.start_job(project, panel, library, post_ui, profile, index, false)
                 });
-            match result {
-                Ok(preview) => {
-                    self.focus_issue = None;
-                    self.preview = Some(preview);
-                    self.message.clear();
-                }
-                Err(error) => {
-                    self.preview = None;
-                    self.message = format!("ERROR: {error}");
-                }
+            if let Err(error) = result {
+                self.preview = None;
+                self.message = format!("ERROR: {error}");
             }
         }
         if export_requested {
@@ -826,8 +898,8 @@ impl NcExportUi {
                     let profile = profiles
                         .iter()
                         .find(|p| p.id == self.selected_profile)
-                        .ok_or_else(|| "El perfil ha desaparecido".to_owned())?;
-                    self.save_current(project, panel, profile, index)
+                        .ok_or("El perfil ha desaparecido")?;
+                    self.start_job(project, panel, library, post_ui, profile, index, true)
                 });
             if let Err(error) = result {
                 self.message = format!("ERROR: {error}");

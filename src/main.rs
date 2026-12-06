@@ -10,6 +10,7 @@ mod material_ui;
 mod nav_cube;
 mod navigation;
 mod nc_export_ui;
+mod nc_job;
 mod nc_playback_ui;
 mod nc_scene_gl;
 mod nc_tool_link;
@@ -1044,76 +1045,32 @@ impl App {
 
     /// La misma procedencia NC para calcular o para abrir una vista de cache.
     fn load_operation_material(&mut self, index: usize, calculate: bool) -> Result<(), String> {
-        let _span = diagnostics::Span::event("UI preparar material individual");
-        if self.nc_playback_ui.material_calculation_running() {
-            return Err("Hay un calculo de material en curso".into());
-        }
-        if self.project.operations.items.get(index).is_none() {
-            return Err("Operacion inexistente".into());
-        }
-        let accumulated = self.project.operations.items[index].active
-            && self.project.operations.items[..index]
-                .iter()
-                .any(|op| op.active);
-        // First active operation participates in the same cache whenever
-        // it has a batch-compatible NC. Custom individual post blocks retain
-        // their existing independent interpretation.
-        let input = if self.project.operations.items[index].active {
-            match cam_combined_nc::NcBatchExportUi::simulation_input_until(
-                &self.project,
-                &self.test_parallel,
-                &self.tool_library,
-                &self.post_ui,
-                index,
-            ) {
-                Ok(input) => Some(input),
-                Err(error) if accumulated => return Err(error),
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
-        if let Some(input) = input {
-            self.nc_playback_ui.load_generated_operation(
-                input,
-                &self.project,
-                &self.tool_library,
-                index,
-                calculate,
-            )?;
-        } else {
-            let (text, xyz, tool) = self.nc_export_ui.playback_for_operation(
-                index,
-                &self.project,
-                &self.test_parallel,
-                &self.post_ui,
-            )?;
-            let stamp = nc_playback_ui::IndependentSimulationStamp::capture(
-                &self.project,
-                &self.test_parallel,
-                &self.post_ui,
-                index,
-            )?;
-            self.nc_playback_ui.load_generated_compact(
-                text,
-                xyz,
-                tool,
-                &self.project,
-                &self.tool_library,
-                stamp,
-                calculate,
-            )?;
-        }
-        Ok(())
+        self.nc_playback_ui.start_preparation(
+            &self.project,
+            &self.test_parallel,
+            &self.tool_library,
+            &self.post_ui,
+            self.current_stl_path.as_deref(),
+            Some(index),
+            calculate,
+        )
     }
 
     fn sync_simulator_panel(&mut self, ctx: &egui::Context) {
         let _span = diagnostics::Span::slow("UI sincronizar simulador");
         use project::selection::Selection;
+        self.nc_playback_ui.poll_preparation(
+            ctx,
+            &self.project,
+            &self.test_parallel,
+            &self.tool_library,
+            &self.post_ui,
+        );
         self.nc_playback_ui
             .tick_detached(ctx, &self.project, &self.tool_library);
         if !self.nc_playback_ui.simulator_panel_open()
             || self.nc_playback_ui.material_calculation_running()
+            || nc_job::busy()
             || self.nc_playback_ui.compact_visible(&self.project)
         {
             return;
@@ -1280,20 +1237,13 @@ impl App {
     }
 
     fn start_batch_simulation(&mut self, calculate: bool) -> Result<(), String> {
-        let _span = diagnostics::Span::event("UI preparar material conjunto");
-        if self.nc_playback_ui.material_calculation_running() {
-            return Err("Hay un calculo de material en curso".into());
-        }
-        let input = cam_combined_nc::NcBatchExportUi::simulation_input(
+        self.nc_playback_ui.start_preparation(
             &self.project,
             &self.test_parallel,
             &self.tool_library,
             &self.post_ui,
-        )?;
-        self.nc_playback_ui.load_generated_batch(
-            input,
-            &self.project,
-            &self.tool_library,
+            self.current_stl_path.as_deref(),
+            None,
             calculate,
         )
     }
@@ -1459,7 +1409,7 @@ impl App {
                     ui.spinner();
                 }
                 if ui.button("Cancelar").clicked() {
-                    self.nc_playback_ui.close_compact();
+                    self.nc_playback_ui.cancel_material_calculation();
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(80));
             } else if let Some(error) = self.nc_playback_ui.detached_error(&self.project) {
@@ -1544,7 +1494,10 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(80));
             return;
         }
-        if cam.is_none() && self.batch_calculation.is_none() {
+        let cam_active = cam.is_some() || self.batch_calculation.is_some();
+        self.nc_playback_ui
+            .show_simulation_progress(ctx, &self.project, cam_active);
+        if !cam_active {
             return;
         }
         let elapsed = self
@@ -1566,24 +1519,16 @@ impl App {
                     batch.total
                 )
             });
-        let mut cancel = false;
-        egui::Window::new("Calculando CAM")
-            .id(egui::Id::unique("lagucam_cam_progress"))
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 52.0))
-            .resizable(false)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "Tiempo transcurrido: {:02}:{:02}:{:02}",
-                    elapsed / 3600,
-                    (elapsed / 60) % 60,
-                    elapsed % 60
-                ));
-                if !detail.is_empty() {
-                    ui.label(&detail);
-                }
-                ui.separator();
-                ui.set_min_width(300.0);
+        let cancel = crate::task_progress::show_window(
+            ctx,
+            "Calculando CAM",
+            "lagucam_cam_progress",
+            elapsed,
+            &detail,
+            cancelling,
+            egui::Align2::RIGHT_TOP,
+            egui::vec2(-16.0, 52.0),
+            |ui| {
                 if let Some(phases) = &phases {
                     let contacts = self.test_parallel.contact_phase_active(phases);
                     phases.show(ui, if contacts { fraction } else { None }, cancelling);
@@ -1601,18 +1546,8 @@ impl App {
                         ui.label("Preparando siguiente operación…");
                     });
                 }
-                ui.separator();
-                cancel = ui
-                    .add_enabled(
-                        !cancelling,
-                        egui::Button::new(if cancelling {
-                            "Cancelando…"
-                        } else {
-                            "Cancelar"
-                        }),
-                    )
-                    .clicked();
-            });
+            },
+        );
         if cancel {
             self.test_parallel.cancel_current_calculation();
             self.batch_calculation = None;
@@ -2221,12 +2156,11 @@ impl eframe::App for App {
         );
         self.test_parallel
             .sync_tools(&mut self.project, &self.tool_library);
-        self.nc_export_ui
-            .refresh_verification(&self.project, &self.tool_library);
         self.nc_export_ui.show(
             ui.ctx(),
             &self.project,
             &self.test_parallel,
+            &self.tool_library,
             &self.post_ui,
             &self.machine_ui,
         );
@@ -2234,6 +2168,7 @@ impl eframe::App for App {
             ui.ctx(),
             &self.project,
             &self.test_parallel,
+            &self.tool_library,
             &self.post_ui,
             &self.machine_ui,
         );

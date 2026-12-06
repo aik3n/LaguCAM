@@ -44,7 +44,7 @@ use std::{
 
 /// NC-only cache identity. Tool requests (T/M6), operation names and path
 /// visibility are intentionally excluded: interpreted geometry is authoritative.
-fn material_cache_context(project: &Project) -> MaterialCacheContext {
+pub(crate) fn material_cache_context(project: &Project) -> MaterialCacheContext {
     let mut setup = Sha256::new();
     setup.update(project.clearance_mm.to_bits().to_le_bytes());
     setup.update(
@@ -74,7 +74,8 @@ fn material_cache_context(project: &Project) -> MaterialCacheContext {
 fn material_cache_keys(
     project: &Project,
     program: &MaterialProgram,
-) -> (MaterialCacheContext, Vec<MaterialOperationKey>) {
+    work: &crate::nc_job::Work,
+) -> Result<(MaterialCacheContext, Vec<MaterialOperationKey>), String> {
     let mut keys = Vec::with_capacity(program.operation_count());
     for index in 0..program.operation_count() {
         let range = program
@@ -90,7 +91,10 @@ fn material_cache_keys(
             }
             hash.update(format!("{:?}", interval.cutter).as_bytes());
             hash.update(((end - start) as u64).to_le_bytes());
-            for movement in &program.segments()[start..end] {
+            for (offset, movement) in program.segments()[start..end].iter().enumerate() {
+                if offset % 4096 == 0 {
+                    work.check()?;
+                }
                 for value in movement
                     .from_model_mm
                     .into_iter()
@@ -103,7 +107,7 @@ fn material_cache_keys(
         }
         keys.push(hash.finalize().into());
     }
-    (material_cache_context(project), keys)
+    Ok((material_cache_context(project), keys))
 }
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -132,6 +136,26 @@ fn motion_list(trace: &NcTrace) -> Vec<DisplayMotion> {
             }
         })
         .collect()
+}
+// For an individual operation, do not allocate display moves for its preceding prefix.
+fn motion_list_range(
+    trace: &NcTrace,
+    range: std::ops::Range<usize>,
+) -> (Vec<DisplayMotion>, usize) {
+    let mut moves = Vec::with_capacity(range.len());
+    let mut count = 0;
+    for event in &trace.events {
+        if let NcEventKind::Motion(motion) = event.kind {
+            if range.contains(&count) {
+                moves.push(DisplayMotion {
+                    motion,
+                    line: event.source_line,
+                });
+            }
+            count += 1;
+        }
+    }
+    (moves, count)
 }
 
 fn position_at(initial: [f64; 3], motions: &[DisplayMotion], playhead: f64) -> [f64; 3] {
@@ -538,11 +562,33 @@ impl ProgramStops {
 
 struct Playback {
     stops: Vec<(usize, usize)>,
-    trace: NcTrace,
+    trace: std::sync::Arc<NcTrace>,
     moves: Vec<DisplayMotion>,
     timeline: MotionTimeline,
     frame: WorkFrame,
     identity: PlaybackSession,
+}
+
+// Only CPU data crosses the channel. The renderer and caches remain in the UI.
+struct PreparedSimulation {
+    playback: Playback,
+    text: String,
+    initial: [f64; 3],
+    final_identity: FinalIdentity,
+    batch: Option<PreparedBatch>,
+    signature: Option<ToolSignature>,
+}
+struct PreparedBatch {
+    program: std::sync::Arc<MaterialProgram>,
+    operation: Option<usize>,
+    stamp: BatchSimulationStamp,
+    tools: Vec<Tool>,
+    keys: (MaterialCacheContext, Vec<MaterialOperationKey>),
+}
+struct PendingPreparation {
+    job: crate::nc_job::Job<PreparedSimulation>,
+    selection: crate::project::selection::Selection,
+    calculate: bool,
 }
 
 type VerificationSnapshot = (VerificationReport, Tool, [f64; 3], [f64; 3]);
@@ -642,6 +688,11 @@ pub struct NcPlaybackUi {
     panel_error: Option<(crate::project::selection::Selection, String)>,
     compact_generated: bool,
     compact_progressive: bool,
+    preparation: Option<PendingPreparation>,
+    simulation_progress: Option<std::sync::Arc<crate::task_progress::PhaseProgress>>,
+    // Solo una solicitud explicita de material nuevo abre la reproduccion al inicio.
+    start_at_input: bool,
+    batch_keys: Option<(MaterialCacheContext, Vec<MaterialOperationKey>)>,
     batch_program: Option<std::sync::Arc<MaterialProgram>>,
     batch_operation: Option<usize>,
     prefix_cache: std::sync::Arc<std::sync::Mutex<Option<crate::material_ui::NcPrefixState>>>,
@@ -694,6 +745,10 @@ impl Default for NcPlaybackUi {
             simulator_panel_open: false,
             panel_error: None,
             compact_generated: false,
+            preparation: None,
+            simulation_progress: None,
+            start_at_input: false,
+            batch_keys: None,
             compact_progressive: false,
             batch_program: None,
             batch_operation: None,
@@ -846,9 +901,10 @@ impl NcPlaybackUi {
     }
 
     pub(crate) fn material_calculation_running(&self) -> bool {
-        self.simulation_open()
-            && !self.compact_progressive
-            && self.material.processing_progress().is_some()
+        self.preparation.is_some()
+            || (self.simulation_open()
+                && !self.compact_progressive
+                && self.material.processing_progress().is_some())
     }
 
     /// El trabajo de material no depende del dibujo del panel.
@@ -877,16 +933,107 @@ impl NcPlaybackUi {
 
     pub(crate) fn detached_progress(
         &self,
-        project: &Project,
+        _project: &Project,
     ) -> Option<(&'static str, Option<f32>)> {
-        if self.material_calculation_running() && !self.compact_visible(project) {
-            self.material.processing_progress()
+        // Explicit material jobs own the shared progress window, even if the simulator closes.
+        // Automatic cache restoration remains an internal status-bar task.
+        self.preparation
+            .as_ref()
+            .filter(|pending| !pending.calculate)
+            .map(|pending| (pending.job.label(), None))
+    }
+
+    pub(crate) fn show_simulation_progress(
+        &mut self,
+        ctx: &egui::Context,
+        project: &Project,
+        cam_active: bool,
+    ) {
+        use crate::project::selection::Selection;
+        use crate::task_progress::{PhaseProgress, show_window};
+        let (anchor, offset) = if cam_active {
+            (egui::Align2::LEFT_TOP, egui::vec2(16.0, 52.0))
         } else {
-            None
+            (egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 52.0))
+        };
+        let detail = |selection: Selection| -> String {
+            match selection {
+                Selection::Operations => "Todas las operaciones".into(),
+                Selection::Operation(i) => project
+                    .operations
+                    .items
+                    .get(i)
+                    .map_or_else(|| "Operación individual".into(), |op| op.name.clone()),
+                _ => "Simulación".into(),
+            }
+        };
+        if let Some(pending) = &self.preparation {
+            if pending.calculate {
+                let snapshot = pending.job.phases().snapshot();
+                let cancelling = pending.job.cancelling();
+                if show_window(
+                    ctx,
+                    "Calculando simulación",
+                    "lagucam_simulation_progress",
+                    snapshot.elapsed_seconds(),
+                    &detail(pending.selection.clone()),
+                    cancelling,
+                    anchor,
+                    offset,
+                    |ui| snapshot.show(ui, None, cancelling),
+                ) {
+                    pending.job.cancel();
+                }
+            }
+            return;
+        }
+        if !self.material_calculation_running() {
+            if let Some(progress) = self.simulation_progress.take() {
+                progress.stop();
+            }
+            return;
+        }
+        let Some((_, fraction)) = self.material.processing_progress() else {
+            return;
+        };
+        let progress = self.simulation_progress.get_or_insert_with(|| {
+            std::sync::Arc::new(PhaseProgress::new(&["Calculando material"]))
+        });
+        let snapshot = progress.snapshot();
+        let selection = self
+            .final_request
+            .as_ref()
+            .map(|key| key.selection())
+            .unwrap_or_else(|| project.selection.clone());
+        if show_window(
+            ctx,
+            "Calculando simulación",
+            "lagucam_simulation_progress",
+            snapshot.elapsed_seconds(),
+            &detail(selection),
+            false,
+            anchor,
+            offset,
+            |ui| snapshot.show(ui, fraction, false),
+        ) {
+            self.cancel_material_calculation();
+        }
+    }
+
+    pub(crate) fn cancel_material_calculation(&mut self) {
+        if let Some(pending) = &self.preparation {
+            pending.job.cancel();
+        } else {
+            self.close_compact();
         }
     }
 
     pub(crate) fn detached_error(&self, project: &Project) -> Option<String> {
+        if let Some((selection, error)) = &self.panel_error {
+            if !self.simulator_panel_open || *selection != project.selection {
+                return Some(format!("ERROR: {error}"));
+            }
+        }
         if !self.compact_active() || self.compact_visible(project) {
             return None;
         }
@@ -1039,11 +1186,9 @@ impl NcPlaybackUi {
                                 calculate = ui.button("Calcular material").clicked();
                             }
                         });
-                        if pending {
-                            ui.small("Calculando material de otra seleccion");
-                        } else if command.is_none() {
+                        if !pending && command.is_none() {
                             ui.small("Selecciona una operacion o el nodo Operaciones");
-                        } else {
+                        } else if !pending {
                             ui.small("Material no calculado o no retenido");
                         }
                         if let Some((_, error)) = &self.panel_error {
@@ -1065,13 +1210,19 @@ impl NcPlaybackUi {
 
     /// Solo invalida el NC derivado de una trayectoria CAM; conserva archivos externos.
     pub fn invalidate_generated(&mut self) {
-        if self.source_tool.is_some() || self.batch_stamp.is_some() {
+        if self.preparation.is_some() || self.source_tool.is_some() || self.batch_stamp.is_some() {
             self.clear();
             self.open = false;
         }
     }
 
     pub fn clear(&mut self) {
+        self.start_at_input = false;
+        self.preparation = None;
+        if let Some(progress) = self.simulation_progress.take() {
+            progress.stop();
+        }
+        self.batch_keys = None;
         self.final_request = None;
         self.program_stops = ProgramStops::default();
         self.deviation.clear();
@@ -1245,106 +1396,238 @@ impl NcPlaybackUi {
             "Indica y confirma la posicion real de la herramienta ANTES de Start.".into();
     }
 
-    /// Interpreta el NC generado sin dialogos intermedios. El arranque es
-    /// TEORICO: coincide con el inicio geometrico de CAM; NO es un homing
-    /// ni confirma la posicion fisica en la maquina.
-    pub(crate) fn load_generated_compact(
+    /// Capture only immutable CAM references and lightweight metadata on the UI.
+    pub(crate) fn start_preparation(
         &mut self,
-        text: String,
-        first_cam_position: [f64; 3],
-        tool_signature: ToolSignature,
         project: &Project,
+        panel: &crate::test_parallel::TestParallelPanel,
         library: &ToolLibrary,
-        stamp: IndependentSimulationStamp,
+        post: &crate::post_ui::PostUi,
+        source_path: Option<&Path>,
+        index: Option<usize>,
         calculate: bool,
     ) -> Result<(), String> {
-        if stamp.signature != tool_signature {
-            return Err("Procedencia NC individual incompatible".into());
+        use crate::{
+            nc_job::{Job, Revision, Scope},
+            project::selection::Selection,
+        };
+        if self.material_calculation_running() {
+            return Err("Hay un calculo de material en curso".into());
         }
-        let tool = library
-            .get(&tool_signature.tool_id)
-            .ok_or("Fresa de simulacion no disponible")?
-            .clone();
-        if !first_cam_position.iter().all(|v| v.is_finite()) {
-            return Err("La posicion inicial CAM contiene valores invalidos".into());
+        if index.is_some_and(|i| project.operations.items.get(i).is_none()) {
+            return Err("Operacion inexistente".into());
         }
-        self.load_generated(text, first_cam_position, tool_signature);
-        self.initial_xyz = first_cam_position;
-        self.initial_confirmed = true;
-        if let Err(error) = self.interpret(project) {
-            self.clear();
-            self.open = false;
-            return Err(format!("No se pudo interpretar el NC generado: {error}"));
-        }
-        self.compact_generated = true;
-        self.visible = true;
-        let source = self
-            .playback
-            .as_ref()
-            .ok_or("Falta NC interpretado")?
-            .identity
-            .source
-            .clone();
-        self.reset_prefix_source(Some(source.clone()));
-        self.final_request = Some(FinalIdentity {
-            source,
-            context: material_cache_context(project),
-            spacing_mm: self.material.spacing_mm(),
-            input: FinalInput::Independent {
-                stamp,
-                nc_hash: Sha256::digest(self.nc_text.as_bytes()).into(),
-                initial: first_cam_position,
-                tool,
-            },
+        let scope = Scope::Prefix(index);
+        let revision = Revision::capture(project, panel, library, post, scope);
+        let panel = panel.nc_snapshot(project, scope);
+        let project = project.clone();
+        let library = library.clone();
+        let post = post.clone();
+        let source_path = source_path.map(Path::to_path_buf);
+        let spacing_mm = self.material.spacing_mm();
+        let selection = index.map_or(Selection::Operations, Selection::Operation);
+        let labels: &'static [&'static str] = if calculate {
+            &[
+                "Generando NC",
+                "Interpretando NC",
+                "Preparando reproducción",
+                "Calculando material",
+            ]
+        } else {
+            &[
+                "Generando NC",
+                "Interpretando NC",
+                "Preparando reproducción",
+            ]
+        };
+        let job = Job::start_with_completion(revision, labels, 3, move |work| {
+            use crate::cam_combined_nc::NcBatchExportUi;
+            let identity = PlaybackSession::capture(&project, source_path.as_deref(), 0);
+            let batch = match index {
+                None => Some(NcBatchExportUi::simulation_input(
+                    &project, &panel, &library, &post,
+                )?),
+                Some(i) if project.operations.items[i].active => {
+                    let accumulated = project.operations.items[..i].iter().any(|op| op.active);
+                    match NcBatchExportUi::simulation_input_until(
+                        &project, &panel, &library, &post, i,
+                    ) {
+                        Ok(input) => Some(input),
+                        Err(error) if accumulated => return Err(error),
+                        Err(_) => None,
+                    }
+                }
+                Some(_) => None,
+            };
+            let prepared = if let Some(input) = batch {
+                work.advance(1)?;
+                let selected = index.map(|i| {
+                    project.operations.items[..i]
+                        .iter()
+                        .filter(|op| op.active)
+                        .count()
+                });
+                Self::prepare_batch(input, &project, selected, identity?, spacing_mm, work)?
+            } else {
+                let i = index.ok_or("Operacion inexistente")?;
+                work.check()?;
+                let (text, xyz, signature) =
+                    crate::nc_export_ui::NcExportUi::playback_for_operation(
+                        i, &project, &panel, &post,
+                    )?;
+                let stamp = IndependentSimulationStamp::capture(&project, &panel, &post, i)?;
+                work.advance(1)?;
+                Self::prepare_independent(
+                    text, xyz, signature, &project, &library, stamp, identity?, spacing_mm, work,
+                )?
+            };
+            work.check()?;
+            if !prepared.playback.identity.source.samples_current() {
+                return Err("El STL cambio durante la preparacion NC".into());
+            }
+            Ok(prepared)
+        })?;
+        self.close_compact(); // retained_final and prefix_cache deliberately survive.
+        self.panel_error = None;
+        self.preparation = Some(PendingPreparation {
+            job,
+            selection,
+            calculate,
         });
-        self.message =
-            "Simulacion geometrica: posicion inicial teorica CAM; no verifica la maquina".into();
-        if let Err(error) = self.prepare_final_mode(project, library, calculate) {
-            self.close_compact();
-            return Err(error);
-        }
         Ok(())
     }
 
-    /// The full NC is interpreted once. For an individual view only its local
-    /// interval is played, with all preceding active intervals supplying stock.
-    pub(crate) fn load_generated_batch(
+    pub(crate) fn poll_preparation(
         &mut self,
-        input: BatchSimulationInput,
+        ctx: &egui::Context,
         project: &Project,
+        panel: &crate::test_parallel::TestParallelPanel,
         library: &ToolLibrary,
-        calculate: bool,
-    ) -> Result<(), String> {
-        self.load_generated_batch_mode(input, project, library, None, calculate)
+        post: &crate::post_ui::PostUi,
+    ) {
+        let Some(pending) = self.preparation.as_ref() else {
+            return;
+        };
+        let current = pending.job.revision.current(project, panel, library, post);
+        if !current {
+            pending.job.cancel();
+        }
+        let Some(result) = pending.job.poll(ctx) else {
+            return;
+        };
+        let pending = self.preparation.take().expect("Preparacion NC pendiente");
+        let progress = pending.job.phases();
+        // Check again before touching any published session or prefix cache.
+        let result = if !current {
+            Err("Entradas NC modificadas durante la preparacion".into())
+        } else {
+            result.and_then(|prepared| {
+                if !prepared.final_identity.setup_current(
+                    project,
+                    self.source_path.as_deref(),
+                    self.material.spacing_mm(),
+                ) || !prepared
+                    .final_identity
+                    .operations_current(project, panel, library, post)
+                    || !prepared.playback.identity.is_current(
+                        project,
+                        self.source_path.as_deref(),
+                        0,
+                    )
+                    || !Self::frame(project).is_ok_and(|frame| frame == prepared.playback.frame)
+                {
+                    return Err("Preparacion NC obsoleta; resultado descartado".into());
+                }
+                // Implicit cache restoration follows the visible selection; explicit
+                // material calculations can finish even with the panel closed.
+                if !pending.calculate
+                    && (!self.simulator_panel_open || project.selection != pending.selection)
+                {
+                    return Ok(());
+                }
+                self.publish_preparation(prepared, project, library, pending.calculate)
+            })
+        };
+        if let Err(error) = result {
+            progress.stop();
+            self.panel_error = Some((pending.selection, error));
+        } else if pending.calculate && self.material_calculation_running() {
+            self.simulation_progress = Some(progress);
+        } else {
+            // Cache hit or implicit lookup: do not claim a material sweep occurred.
+            progress.stop();
+        }
+        ctx.request_repaint();
     }
 
-    pub(crate) fn load_generated_operation(
-        &mut self,
-        input: BatchSimulationInput,
+    fn prepare_independent(
+        text: String,
+        initial: [f64; 3],
+        signature: ToolSignature,
         project: &Project,
         library: &ToolLibrary,
-        project_index: usize,
-        calculate: bool,
-    ) -> Result<(), String> {
-        let operation = project
-            .operations
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, op)| op.active)
-            .position(|(index, _)| index == project_index)
-            .ok_or("Operacion NC no activa")?;
-        self.load_generated_batch_mode(input, project, library, Some(operation), calculate)
+        stamp: IndependentSimulationStamp,
+        identity: PlaybackSession,
+        spacing_mm: f64,
+        work: &crate::nc_job::Work,
+    ) -> Result<PreparedSimulation, String> {
+        if stamp.signature != signature {
+            return Err("Procedencia NC individual incompatible".into());
+        }
+        let tool = library
+            .get(&signature.tool_id)
+            .ok_or("Fresa de simulacion no disponible")?
+            .clone();
+        if !initial.iter().all(|v| v.is_finite()) {
+            return Err("La posicion inicial CAM contiene valores invalidos".into());
+        }
+        let interpretation_span =
+            crate::diagnostics::Span::event("Worker interpretar NC individual");
+        let frame = Self::frame(project)?;
+        let trace = interpret_program(&text, Self::initial_at(initial))
+            .map_err(|error| format!("No se pudo interpretar el NC generado: {error}"))?;
+        drop(interpretation_span);
+        work.advance(2)?;
+        let _span = crate::diagnostics::Span::event("Worker preparar reproducción NC individual");
+        let moves = motion_list(&trace);
+        let timeline = MotionTimeline::from_motions(&moves)?;
+        let stops = program_stops(&trace);
+        let final_identity = FinalIdentity {
+            source: identity.source.clone(),
+            context: material_cache_context(project),
+            spacing_mm,
+            input: FinalInput::Independent {
+                stamp,
+                nc_hash: Sha256::digest(text.as_bytes()).into(),
+                initial,
+                tool,
+            },
+        };
+        Ok(PreparedSimulation {
+            playback: Playback {
+                stops,
+                trace: std::sync::Arc::new(trace),
+                moves,
+                timeline,
+                frame,
+                identity,
+            },
+            text,
+            initial,
+            final_identity,
+            batch: None,
+            signature: Some(signature),
+        })
     }
 
-    fn load_generated_batch_mode(
-        &mut self,
+    fn prepare_batch(
         input: BatchSimulationInput,
         project: &Project,
-        library: &ToolLibrary,
         selected: Option<usize>,
-        calculate: bool,
-    ) -> Result<(), String> {
+        identity: PlaybackSession,
+        spacing_mm: f64,
+        work: &crate::nc_job::Work,
+    ) -> Result<PreparedSimulation, String> {
         let BatchSimulationInput {
             batch,
             cutters,
@@ -1354,8 +1637,9 @@ impl NcPlaybackUi {
         let frame = Self::frame(project)?;
         let model = project.model.as_ref().ok_or("No hay modelo STL")?;
         let stock = project.stock.as_ref().ok_or("Define un bruto")?;
-        let interpretation_span =
-            crate::diagnostics::Span::event("UI interpretar NC conjunto y convertir coordenadas");
+        let interpretation_span = crate::diagnostics::Span::event(
+            "Worker interpretar NC conjunto y convertir coordenadas",
+        );
         let (trace, program) =
             material_program_from_generated_batch(&batch, &cutters, |work_xyz| {
                 project
@@ -1363,12 +1647,9 @@ impl NcPlaybackUi {
                     .work_to_model(stock, &model.bounds, work_xyz)
                     .map_err(|error| format!("Transformacion NC -> modelo: {error}"))
             })?;
-        let all_moves = motion_list(&trace);
         drop(interpretation_span);
-        let _span = crate::diagnostics::Span::event("UI preparar reproducción NC");
-        if all_moves.len() != program.segments().len() || tools.len() != program.intervals().len() {
-            return Err("Reproduccion NC y procedencia CAM no coinciden".into());
-        }
+        work.advance(2)?;
+        let _span = crate::diagnostics::Span::event("Worker preparar reproduccion NC");
         let range = selected
             .map(|i| {
                 program
@@ -1376,7 +1657,11 @@ impl NcPlaybackUi {
                     .ok_or("Operacion NC fuera de rango")
             })
             .transpose()?
-            .unwrap_or(0..all_moves.len());
+            .unwrap_or(0..program.segments().len());
+        let (moves, motion_count) = motion_list_range(&trace, range.clone());
+        if motion_count != program.segments().len() || tools.len() != program.intervals().len() {
+            return Err("Reproduccion NC y procedencia CAM no coinciden".into());
+        }
         let stops = program_stops(&trace)
             .into_iter()
             .filter_map(|(position, line)| {
@@ -1384,62 +1669,103 @@ impl NcPlaybackUi {
                     .then(|| (position - range.start, line))
             })
             .collect();
-        let moves: Vec<_> = all_moves
-            .into_iter()
-            .skip(range.start)
-            .take(range.len())
-            .collect();
         let timeline = MotionTimeline::from_motions(&moves)?;
-        let identity = PlaybackSession::capture(
-            project,
-            self.source_path.as_deref(),
-            self.nc_text_version.wrapping_add(1),
-        )?;
+        work.check()?;
+        let keys = material_cache_keys(project, &program, work)?;
         let nc = batch.into_nc();
-        let program = std::sync::Arc::new(program);
-        self.clear();
-        self.open = false;
-        self.reset_prefix_source(Some(identity.source.clone()));
-        self.final_request = Some(FinalIdentity {
-            source: identity.source.clone(),
-            context: material_cache_context(project),
-            spacing_mm: self.material.spacing_mm(),
-            input: FinalInput::Batch {
-                stamp: stamp.clone(),
-                operation: selected,
-            },
-        });
-        self.initial_xyz = moves
+        let initial = moves
             .first()
             .map_or(nc.required_first_move_position_work_mm, |m| {
                 m.motion.from_work_mm
             });
-        self.initial_confirmed = true;
-        self.nc_text = nc.text;
-        self.source_name = if selected.is_some() {
-            "NC de operacion sobre material acumulado".into()
-        } else {
-            "NC conjunto de LaguCAM".into()
+        let final_identity = FinalIdentity {
+            source: identity.source.clone(),
+            context: keys.0,
+            spacing_mm,
+            input: FinalInput::Batch {
+                stamp: stamp.clone(),
+                operation: selected,
+            },
         };
-        self.playback = Some(Playback {
-            stops,
-            trace,
-            moves,
-            timeline,
-            frame,
-            identity,
-        });
-        self.batch_program = Some(program);
-        self.batch_operation = selected;
-        self.batch_stamp = Some(stamp);
-        self.batch_tools = tools;
+        Ok(PreparedSimulation {
+            playback: Playback {
+                stops,
+                trace: std::sync::Arc::new(trace),
+                moves,
+                timeline,
+                frame,
+                identity,
+            },
+            text: nc.text,
+            initial,
+            final_identity,
+            signature: None,
+            batch: Some(PreparedBatch {
+                program: std::sync::Arc::new(program),
+                operation: selected,
+                stamp,
+                tools,
+                keys,
+            }),
+        })
+    }
+
+    fn publish_preparation(
+        &mut self,
+        prepared: PreparedSimulation,
+        project: &Project,
+        library: &ToolLibrary,
+        calculate: bool,
+    ) -> Result<(), String> {
+        let _span = crate::diagnostics::Span::event("UI publicar preparacion NC");
+        let PreparedSimulation {
+            mut playback,
+            text,
+            initial,
+            final_identity,
+            batch,
+            signature,
+        } = prepared;
+        self.clear();
+        self.open = false;
+        playback.identity.nc_text_version = self.nc_text_version;
+        self.reset_prefix_source(Some(final_identity.source.clone()));
+        self.final_request = Some(final_identity);
+        self.initial_xyz = initial;
+        self.initial_confirmed = true;
+        self.nc_text = text;
+        self.playback = Some(playback);
         self.compact_generated = true;
-        self.visible = false;
         self.last_source_check = Some(Instant::now());
+        if let Some(batch) = batch {
+            self.source_name = if batch.operation.is_some() {
+                "NC de operacion sobre material acumulado"
+            } else {
+                "NC conjunto de LaguCAM"
+            }
+            .into();
+            self.batch_program = Some(batch.program);
+            self.batch_operation = batch.operation;
+            self.batch_stamp = Some(batch.stamp);
+            self.batch_tools = batch.tools;
+            self.batch_keys = Some(batch.keys);
+            self.visible = false;
+        } else if let Some(signature) = signature {
+            self.material.select_source_tool(Some(&signature.tool_id));
+            self.verify_tool_id = Some(signature.tool_id.clone());
+            self.source_tool = Some(signature);
+            self.source_name = "Vista previa NC de LaguCAM".into();
+            self.proposed_start = Some(initial);
+            self.visible = true;
+            self.message =
+                "Simulacion geometrica: posicion inicial teorica CAM; no verifica la maquina"
+                    .into();
+        }
         if let Err(error) = self.prepare_final_mode(project, library, calculate) {
             self.close_compact();
             return Err(error);
         }
+        self.start_at_input = calculate;
         self.open = true;
         Ok(())
     }
@@ -1460,6 +1786,14 @@ impl NcPlaybackUi {
     }
 
     fn remember_final(&mut self) {
+        if !self.compact_progressive && self.material.final_sparse_field().is_some() {
+            if let Some(progress) = self.simulation_progress.take() {
+                if let Some(index) = progress.snapshot().active_index() {
+                    progress.advance(index + 1);
+                }
+                progress.snapshot().log("SIM", "complete");
+            }
+        }
         if !self.compact_progressive
             && let (Some(key), Some(field)) =
                 (&self.final_request, self.material.final_sparse_field())
@@ -1476,6 +1810,48 @@ impl NcPlaybackUi {
     /// usa directamente el Arc retenido; el visor repone sus regiones.
     fn prepare_final(&mut self, project: &Project, library: &ToolLibrary) -> Result<(), String> {
         self.prepare_final_mode(project, library, true)
+    }
+
+    /// El mismo camino para Inicio, Play y el arranque automatico tras calcular.
+    /// No modifica el Arc final retenido ni regenera el programa NC.
+    fn prepare_progressive(
+        &mut self,
+        project: &Project,
+        library: &ToolLibrary,
+    ) -> Result<(), String> {
+        if let (Some(program), Some(operation)) = (&self.batch_program, self.batch_operation) {
+            let (context, keys) = self
+                .batch_keys
+                .as_ref()
+                .expect("Claves NC de sesion local")
+                .clone();
+            self.material.prepare_local(
+                project,
+                program.clone(),
+                operation,
+                self.prefix_cache.clone(),
+                self.batch_stamp
+                    .clone()
+                    .expect("Procedencia NC de sesion local"),
+                context,
+                keys,
+                false,
+            )
+        } else if let Some(program) = &self.batch_program {
+            self.material
+                .prepare_batch_progressive(project, program.clone())
+        } else {
+            match self.playback.as_ref() {
+                Some(pb) => self
+                    .material
+                    .prepare_progressive_compact(project, library, &pb.trace),
+                None => Err("No hay programa NC interpretado".into()),
+            }
+        }
+    }
+
+    fn take_start_at_input(&mut self, final_ready: bool) -> bool {
+        final_ready && std::mem::take(&mut self.start_at_input)
     }
 
     fn prepare_final_mode(
@@ -1501,10 +1877,11 @@ impl NcPlaybackUi {
             return self.material.restore_compact_final(project, library, field);
         }
         if let Some(program) = &self.batch_program {
-            let (context, keys) = {
-                let _span = crate::diagnostics::Span::event("UI calcular claves NC");
-                material_cache_keys(project, program)
-            };
+            let (context, keys) = self
+                .batch_keys
+                .as_ref()
+                .ok_or("Claves NC no preparadas")?
+                .clone();
             let operation = self
                 .batch_operation
                 .unwrap_or(program.operation_count() - 1);
@@ -1649,6 +2026,38 @@ impl NcPlaybackUi {
         self.material
             .tick_compact(ctx, project, library, self.playhead);
         self.remember_final();
+        // La salida final ya esta retenida. Preparar la entrada con el mismo
+        // camino que Inicio, sin iniciar Play ni barrer de nuevo la operacion.
+        let final_ready =
+            self.material.final_sparse_field().is_some() && self.cached_final().is_some();
+        if self.take_start_at_input(final_ready) {
+            self.playing = false;
+            self.last_update = None;
+            self.material_pending_since = None;
+            self.deviation.clear();
+            match self.prepare_progressive(project, library) {
+                Ok(()) => {
+                    self.compact_progressive = true;
+                    self.show_cutter = true;
+                    self.playhead = 0.0;
+                    if let Some(pb) = &self.playback {
+                        self.program_stops.seek(&pb.stops, 0.0);
+                    }
+                }
+                Err(error) => {
+                    // Si no se puede preparar la entrada, conservar el resultado
+                    // exacto y el cursor al final, en lugar de simular un inicio.
+                    let restore = self.prepare_final(project, library);
+                    self.message = match restore {
+                        Ok(()) => format!("No se pudo cambiar la simulacion: {error}"),
+                        Err(restore_error) => {
+                            format!("No se pudo cambiar la simulacion: {error}; {restore_error}")
+                        }
+                    };
+                }
+            }
+            ctx.request_repaint();
+        }
         // Play completo vuelve al resultado exacto del barrido final, sin
         // sustituirlo por el estado temporal ni repetir su calculo.
         if self.compact_progressive
@@ -1671,7 +2080,7 @@ impl NcPlaybackUi {
         let final_ready = self.cached_final().is_some();
         let preparing = self.material.processing_progress().is_some();
         let mut start_playback = false;
-        let mut cancel_material = false;
+
         let mut close = false;
         let mut selected_progressive = self.compact_progressive;
         let mut spacing_changed = false;
@@ -1709,7 +2118,9 @@ impl NcPlaybackUi {
                             );
                         });
                         // Una sola indicacion de progreso, en el panel que posee la tarea.
-                        if let Some((label, fraction)) = self.processing_progress() {
+                        if !self.material_calculation_running()
+                            && let Some((label, fraction)) = self.processing_progress()
+                        {
                             ui.horizontal(|ui| {
                                 if fraction.is_none() {
                                     ui.spinner();
@@ -1723,9 +2134,7 @@ impl NcPlaybackUi {
                                         .show_percentage(),
                                 );
                             }
-                            if self.material_calculation_running() {
-                                cancel_material = ui.button("Cancelar").clicked();
-                            }
+
                             ctx.request_repaint_after(Duration::from_millis(80));
                         }
                         ui.add_enabled_ui(!preparing, |ui| {
@@ -1865,10 +2274,7 @@ impl NcPlaybackUi {
 
         // El cambio de modalidad reemplaza solo el material de la sesion.
         // No se reinterpreta el NC ni se regeneran operaciones CAM.
-        if cancel_material {
-            self.close_compact();
-            return close;
-        }
+
         if close {
             return true;
         }
@@ -1903,40 +2309,17 @@ impl NcPlaybackUi {
             self.deviation.clear();
             let result = if !selected_progressive {
                 self.prepare_final(project, library)
-            } else if let (Some(program), Some(operation)) =
-                (&self.batch_program, self.batch_operation)
-            {
-                let (context, keys) = {
-                    let _span = crate::diagnostics::Span::event("UI calcular claves NC");
-                    material_cache_keys(project, program)
-                };
-                self.material.prepare_local(
-                    project,
-                    program.clone(),
-                    operation,
-                    self.prefix_cache.clone(),
-                    self.batch_stamp
-                        .clone()
-                        .expect("Procedencia NC de sesion local"),
-                    context,
-                    keys,
-                    false,
-                )
-            } else if let Some(program) = &self.batch_program {
-                self.material
-                    .prepare_batch_progressive(project, program.clone())
             } else {
-                match self.playback.as_ref() {
-                    Some(pb) => self
-                        .material
-                        .prepare_progressive_compact(project, library, &pb.trace),
-                    None => Err("No hay programa NC interpretado".into()),
-                }
+                self.prepare_progressive(project, library)
             };
             self.compact_progressive = selected_progressive;
             if let Err(error) = result {
                 self.message = format!("No se pudo cambiar la simulacion: {error}");
             } else {
+                // Cambiar el paso XY es un calculo nuevo; pulsar Fin no lo es.
+                if spacing_changed {
+                    self.start_at_input = true;
+                }
                 self.playing = start_playback;
                 if self
                     .message
@@ -1983,8 +2366,12 @@ impl NcPlaybackUi {
     }
 
     fn initial_state(&self) -> NcInitialState {
+        Self::initial_at(self.initial_xyz)
+    }
+
+    fn initial_at(position_work_mm: [f64; 3]) -> NcInitialState {
         NcInitialState {
-            position_work_mm: self.initial_xyz,
+            position_work_mm,
             units: NcUnits::Millimeters,
             distance_mode: NcDistanceMode::Absolute,
             feed_mm_min: None,
@@ -2028,7 +2415,7 @@ impl NcPlaybackUi {
         self.program_stops = ProgramStops::default();
         self.playback = Some(Playback {
             stops: program_stops(&trace),
-            trace,
+            trace: std::sync::Arc::new(trace),
             moves,
             timeline,
             frame,
@@ -2753,6 +3140,21 @@ mod tests {
     }
 
     #[test]
+    fn explicit_calculation_requests_input_once_after_final_is_ready() {
+        let mut player = NcPlaybackUi::default();
+        assert!(!player.take_start_at_input(true));
+        player.start_at_input = true;
+        assert!(!player.take_start_at_input(false));
+        assert!(player.start_at_input);
+        assert!(player.take_start_at_input(true));
+        // Fin and playback completion cannot consume the same request again.
+        assert!(!player.take_start_at_input(true));
+        player.start_at_input = true;
+        player.close_compact();
+        assert!(!player.take_start_at_input(true));
+    }
+
+    #[test]
     fn compact_without_program_is_closed() {
         let mut playback = NcPlaybackUi::default();
         assert!(!playback.compact_active());
@@ -2842,6 +3244,15 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn selected_motion_interval_matches_original_display_sequence() {
+        let trace = simple();
+        let all = motion_list(&trace);
+        let (moves, count) = motion_list_range(&trace, 1..all.len());
+        assert_eq!(count, all.len());
+        assert_eq!(moves.as_slice(), &all[1..]);
     }
 
     #[test]

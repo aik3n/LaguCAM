@@ -85,7 +85,57 @@ impl PhaseProgress {
     }
 }
 
+/// Ventana no modal compartida. El cuerpo sigue perteneciendo a cada tarea.
+pub(crate) fn show_window(
+    ctx: &egui::Context,
+    title: &str,
+    id: &'static str,
+    elapsed: u64,
+    detail: &str,
+    cancelling: bool,
+    anchor: egui::Align2,
+    offset: egui::Vec2,
+    content: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut cancel = false;
+    egui::Window::new(title)
+        .id(egui::Id::unique(id))
+        .anchor(anchor, offset)
+        .resizable(false)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "Tiempo transcurrido: {:02}:{:02}:{:02}",
+                elapsed / 3600,
+                (elapsed / 60) % 60,
+                elapsed % 60
+            ));
+            if !detail.is_empty() {
+                ui.label(detail);
+            }
+            ui.separator();
+            ui.set_min_width(300.0);
+            content(ui);
+            ui.separator();
+            cancel = ui
+                .add_enabled(
+                    !cancelling,
+                    egui::Button::new(if cancelling {
+                        "Cancelando…"
+                    } else {
+                        "Cancelar"
+                    }),
+                )
+                .clicked();
+        });
+    ctx.request_repaint_after(Duration::from_millis(80));
+    cancel
+}
+
 impl PhaseSnapshot {
+    pub(crate) fn elapsed_seconds(&self) -> u64 {
+        self.elapsed.as_secs()
+    }
     pub(crate) fn active_index(&self) -> Option<usize> {
         (self.completed.len() < self.labels.len()).then_some(self.completed.len())
     }
@@ -188,6 +238,20 @@ mod tests {
             final_state.elapsed
         );
         assert_eq!(progress.snapshot().elapsed, final_state.elapsed);
+    }
+
+    #[test]
+    fn shared_timeline_can_continue_after_nc_preparation() {
+        let progress = PhaseProgress::new(&["NC", "Interpretación", "Reproducción", "Material"]);
+        progress.advance(1);
+        progress.advance(2);
+        progress.advance(3);
+        let snapshot = progress.snapshot();
+        assert_eq!(snapshot.active_index(), Some(3));
+        assert_eq!(snapshot.completed.len(), 3);
+        assert!(snapshot.elapsed >= snapshot.completed.iter().copied().sum());
+        progress.advance(4);
+        assert_eq!(progress.snapshot().active_index(), None);
     }
 
     #[test]
