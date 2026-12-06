@@ -1,21 +1,18 @@
 //! Formato de proyecto independiente de egui, de los hilos y de OpenGL.
 //! Las coordenadas originales se guardan como f64 en JSON; el STL sigue externo.
+pub use super::operation_persistence::SavedOperation;
 use crate::{
     project::{
         DEFAULT_CLEARANCE_MM, Project,
         display::{StockColor, StockDisplay, StockMode},
         model_transform::ModelTransform,
-        operations::{
-            Operation, OperationKind, OperationStatus, Operations, ParallelTestParameters,
-            nc_tool_number_valid,
-        },
+        operations::{Operations, ParallelTestParameters},
         origin::{OriginPoint, OriginReference, WorkOrigin},
         selection::Selection,
         stock::Stock,
         validate_clearance_mm,
     },
     stl::{Bounds, StlInfo},
-    tools::model::{ToolId, validate_tool_id},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -100,39 +97,6 @@ pub enum SavedPoint {
     Center,
 }
 
-fn operation_active_default() -> bool {
-    true
-}
-
-fn operation_active_is_default(value: &bool) -> bool {
-    *value
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SavedOperation {
-    pub name: String,
-    #[serde(
-        default = "operation_active_default",
-        skip_serializing_if = "operation_active_is_default"
-    )]
-    pub active: bool,
-    #[serde(
-        default = "operation_active_default",
-        skip_serializing_if = "operation_active_is_default"
-    )]
-    pub visible: bool,
-    pub kind: String,
-    pub status: String,
-    pub tool_id: Option<ToolId>,
-    /// Numero de herramienta CNC por operacion, sin asociacion automatica a biblioteca.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_number: Option<u32>,
-    pub toolpath_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parallel_test: Option<ParallelTestParameters>,
-}
-
 fn valid_bounds(min: [f64; 3], max: [f64; 3]) -> bool {
     min.iter()
         .zip(max)
@@ -195,32 +159,7 @@ impl ProjectState {
                 .operations
                 .items
                 .iter()
-                .map(|op| SavedOperation {
-                    name: op.name.clone(),
-                    active: op.active,
-                    visible: op.visible,
-                    kind: match &op.kind {
-                        OperationKind::Placeholder => "placeholder",
-                        OperationKind::ParallelTest(_) => "parallel_test",
-                    }
-                    .into(),
-                    status: match &op.kind {
-                        OperationKind::ParallelTest(_) => "not_calculated",
-                        OperationKind::Placeholder => match &op.status {
-                            OperationStatus::NotCalculated => "not_calculated",
-                            OperationStatus::Ready => "ready",
-                            OperationStatus::Error => "error",
-                        },
-                    }
-                    .into(),
-                    tool_id: op.tool_id.clone(),
-                    tool_number: op.tool_number,
-                    toolpath_id: op.toolpath_id,
-                    parallel_test: match &op.kind {
-                        OperationKind::ParallelTest(params) => Some(*params),
-                        OperationKind::Placeholder => None,
-                    },
-                })
+                .map(SavedOperation::capture)
                 .collect(),
         }
     }
@@ -265,34 +204,7 @@ impl ProjectState {
             return Err("El bruto y el modelo deben existir juntos".into());
         }
         for op in &self.operations {
-            if let Some(id) = &op.tool_id {
-                validate_tool_id(id)?;
-            }
-            if !nc_tool_number_valid(op.tool_number) {
-                return Err("Numero de herramienta CNC fuera del rango T1..T9999".into());
-            }
-            if op.name.is_empty() || op.name.len() > 4096 {
-                return Err("Nombre de operación inválido".into());
-            }
-            if !["placeholder", "parallel_test"].contains(&op.kind.as_str())
-                || !["not_calculated", "ready", "error"].contains(&op.status.as_str())
-            {
-                return Err("Tipo o estado de operación incompatible".into());
-            }
-            match op.kind.as_str() {
-                "placeholder" if op.parallel_test.is_some() => {
-                    return Err("Una operación antigua no puede incluir parámetros CAM".into());
-                }
-                "parallel_test" => {
-                    op.parallel_test
-                        .ok_or("Faltan parámetros de acabado paralelo")?
-                        .validate_with_clearance(self.clearance_mm)?;
-                    if op.toolpath_id.is_some() {
-                        return Err("La operación TEST no guarda trayectorias persistentes".into());
-                    }
-                }
-                _ => {}
-            }
+            op.validate(self.clearance_mm)?;
         }
         Ok(())
     }
@@ -354,28 +266,8 @@ impl ProjectState {
             items: self
                 .operations
                 .iter()
-                .map(|op| Operation {
-                    name: op.name.clone(),
-                    active: op.active,
-                    visible: op.visible,
-                    kind: match op.parallel_test {
-                        Some(params) => OperationKind::ParallelTest(params),
-                        None => OperationKind::Placeholder,
-                    },
-                    status: if op.kind == "parallel_test" {
-                        OperationStatus::NotCalculated
-                    } else {
-                        match op.status.as_str() {
-                            "ready" => OperationStatus::Ready,
-                            "error" => OperationStatus::Error,
-                            _ => OperationStatus::NotCalculated,
-                        }
-                    },
-                    tool_id: op.tool_id.clone(),
-                    tool_number: op.tool_number,
-                    toolpath_id: op.toolpath_id,
-                })
-                .collect(),
+                .map(SavedOperation::restore)
+                .collect::<Result<Vec<_>, String>>()?,
         };
         project.selection = Selection::Model;
         Ok(project)

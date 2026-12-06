@@ -4,6 +4,7 @@ pub mod display;
 pub mod model;
 #[allow(dead_code)] // Se conecta a visor/CAM en P1-M2.
 pub mod model_transform;
+mod operation_persistence;
 pub mod operations;
 pub mod origin;
 pub mod persistence;

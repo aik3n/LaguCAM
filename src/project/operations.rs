@@ -10,6 +10,22 @@ pub enum OperationKind {
     ParallelTest(ParallelTestParameters),
 }
 
+impl OperationKind {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Placeholder => Ok(()),
+            Self::ParallelTest(params) => params.validate(),
+        }
+    }
+
+    pub(crate) fn validate_with_clearance(&self, clearance_mm: f64) -> Result<(), String> {
+        match self {
+            Self::Placeholder => Ok(()),
+            Self::ParallelTest(params) => params.validate_with_clearance(clearance_mm),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OperationStatus {
     NotCalculated,

@@ -86,9 +86,7 @@ impl OperationEditorDraft {
         if self.name.trim().is_empty() || self.name.len() > 4096 {
             return Err("Escribe un nombre valido para la operacion".into());
         }
-        if let OperationKind::ParallelTest(p) = &self.kind {
-            p.validate()?;
-        }
+        self.kind.validate()?;
         if !crate::project::operations::nc_tool_number_valid(self.tool_number) {
             return Err("Numero CNC invalido (admitido T1..T9999)".into());
         }
@@ -375,10 +373,7 @@ impl OperationEditor {
                         }
                 ui.separator();
                 let validation = draft.validate().and_then(|()| {
-                    if let OperationKind::ParallelTest(p) = &draft.kind {
-                        p.validate_with_clearance(project.clearance_mm)?;
-                    }
-                    Ok(())
+                    draft.kind.validate_with_clearance(project.clearance_mm)
                 });
                 if let Err(error) = &validation {
                     ui.colored_label(egui::Color32::YELLOW, error.as_str());
