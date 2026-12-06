@@ -1057,6 +1057,7 @@ impl App {
             self.current_stl_path.as_deref(),
             Some(index),
             calculate,
+            self.options.memory_settings(),
         )
     }
 
@@ -1249,6 +1250,7 @@ impl App {
             self.current_stl_path.as_deref(),
             None,
             calculate,
+            self.options.memory_settings(),
         )
     }
 

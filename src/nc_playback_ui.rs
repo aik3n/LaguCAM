@@ -37,8 +37,10 @@ use cam_libre_visor::{
 use eframe::egui;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -560,24 +562,27 @@ impl ProgramStops {
     }
 }
 
+#[derive(Clone)]
 struct Playback {
-    stops: Vec<(usize, usize)>,
-    trace: std::sync::Arc<NcTrace>,
-    moves: Vec<DisplayMotion>,
-    timeline: MotionTimeline,
+    stops: Arc<Vec<(usize, usize)>>,
+    trace: Arc<NcTrace>,
+    moves: Arc<Vec<DisplayMotion>>,
+    timeline: Arc<MotionTimeline>,
     frame: WorkFrame,
     identity: PlaybackSession,
 }
 
 // Only CPU data crosses the channel. The renderer and caches remain in the UI.
+#[derive(Clone)]
 struct PreparedSimulation {
     playback: Playback,
-    text: String,
+    text: Arc<String>,
     initial: [f64; 3],
     final_identity: FinalIdentity,
     batch: Option<PreparedBatch>,
     signature: Option<ToolSignature>,
 }
+#[derive(Clone)]
 struct PreparedBatch {
     program: std::sync::Arc<MaterialProgram>,
     operation: Option<usize>,
@@ -585,6 +590,164 @@ struct PreparedBatch {
     tools: Vec<Tool>,
     keys: (MaterialCacheContext, Vec<MaterialOperationKey>),
 }
+// Retencion de datos CPU preparados, sin material ni estado de reproduccion.
+// El limite es una estimacion de las asignaciones principales, no del RSS.
+const PREPARED_NC_MAX_BYTES: usize = 1024 * 1024 * 1024;
+const PREPARED_NC_MAX_ENTRIES: usize = 8;
+
+impl PreparedSimulation {
+    fn retained_bytes(&self) -> usize {
+        fn vec_bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity().saturating_mul(std::mem::size_of::<T>())
+        }
+        let pb = &self.playback;
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.text.capacity())
+            .saturating_add(vec_bytes(&pb.trace.events))
+            .saturating_add(vec_bytes(&pb.moves))
+            .saturating_add(vec_bytes(&pb.stops))
+            .saturating_add(vec_bytes(&pb.timeline.cumulative_secs))
+            .saturating_add(16 * 1024); // margen para procedencia y metadatos
+        if let Some(batch) = &self.batch {
+            bytes = bytes
+                .saturating_add(batch.program.retained_bytes())
+                .saturating_add(vec_bytes(&batch.keys.1))
+                .saturating_add(batch.tools.len().saturating_mul(16 * 1024));
+        }
+        bytes
+    }
+
+    /// Diagnostico de las asignaciones ya existentes. No recorre el NC ni el material.
+    fn log_retained_memory(&self, total_bytes: usize, budget_bytes: usize) {
+        fn vec_bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity().saturating_mul(std::mem::size_of::<T>())
+        }
+        let pb = &self.playback;
+        let text_bytes = self.text.capacity();
+        let trace_bytes = vec_bytes(&pb.trace.events);
+        let display_bytes = vec_bytes(&pb.moves);
+        let timeline_bytes = vec_bytes(&pb.timeline.cumulative_secs);
+        let stops_bytes = vec_bytes(&pb.stops);
+        let (
+            program_bytes,
+            keys_bytes,
+            program_moves,
+            program_ops,
+            earlier_moves,
+            segment_payload_bytes,
+        ) = self.batch.as_ref().map_or((0, 0, 0, 0, 0, 0), |batch| {
+            let earlier = batch
+                .operation
+                .and_then(|op| batch.program.operation_range(op))
+                .map_or(0, |range| range.start);
+            (
+                batch.program.retained_bytes(),
+                vec_bytes(&batch.keys.1),
+                batch.program.segments().len(),
+                batch.program.operation_count(),
+                earlier,
+                std::mem::size_of_val(batch.program.segments()),
+            )
+        });
+        let accounted = text_bytes
+            .saturating_add(trace_bytes)
+            .saturating_add(display_bytes)
+            .saturating_add(timeline_bytes)
+            .saturating_add(stops_bytes)
+            .saturating_add(program_bytes)
+            .saturating_add(keys_bytes);
+        let other_estimated_bytes = total_bytes.saturating_sub(accounted);
+        crate::diagnostics::record(format!(
+            "[NC MEM] selection={:?} total_bytes={total_bytes} budget_bytes={budget_bytes} fits={} text_bytes={text_bytes} trace_bytes={trace_bytes} program_bytes={program_bytes} display_bytes={display_bytes} timeline_bytes={timeline_bytes} stops_bytes={stops_bytes} keys_bytes={keys_bytes} other_estimated_bytes={other_estimated_bytes}",
+            self.final_identity.selection(),
+            total_bytes <= budget_bytes,
+        ));
+        crate::diagnostics::record(format!(
+            "[NC MEM COUNTS] selection={:?} text_len={} text_capacity={} trace_events={} trace_capacity={} display_moves={} display_capacity={} timeline_values={} timeline_capacity={} program_ops={program_ops} program_moves={program_moves} earlier_moves={earlier_moves} segment_payload_bytes={segment_payload_bytes}",
+            self.final_identity.selection(),
+            self.text.len(),
+            self.text.capacity(),
+            pb.trace.events.len(),
+            pb.trace.events.capacity(),
+            pb.moves.len(),
+            pb.moves.capacity(),
+            pb.timeline.cumulative_secs.len(),
+            pb.timeline.cumulative_secs.capacity(),
+        ));
+    }
+}
+
+struct PreparedNcEntry {
+    revision: crate::nc_job::Revision,
+    prepared: PreparedSimulation,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct PreparedNcCache {
+    entries: VecDeque<PreparedNcEntry>, // LRU: el mas reciente al final
+    budget: usize,
+}
+
+impl PreparedNcCache {
+    fn bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .fold(0usize, |n, e| n.saturating_add(e.bytes))
+    }
+
+    fn set_budget(&mut self, budget: usize) {
+        self.budget = budget.min(PREPARED_NC_MAX_BYTES);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.entries.len() > PREPARED_NC_MAX_ENTRIES || self.bytes() > self.budget {
+            self.entries.pop_front();
+        }
+    }
+
+    fn retain(&mut self, mut current: impl FnMut(&PreparedNcEntry) -> bool) {
+        self.entries.retain(|entry| current(entry));
+    }
+
+    fn get(&mut self, revision: &crate::nc_job::Revision) -> Option<PreparedSimulation> {
+        let index = self.entries.iter().position(|e| &e.revision == revision)?;
+        let entry = self.entries.remove(index)?;
+        let prepared = entry.prepared.clone(); // Arc: no copiar texto, traza ni movimientos
+        self.entries.push_back(entry);
+        Some(prepared)
+    }
+
+    fn insert(&mut self, revision: crate::nc_job::Revision, prepared: &PreparedSimulation) {
+        // Una sola version por seleccion. No desalojar otros resultados por una
+        // entrada que por si sola no cabe.
+        let selection = prepared.final_identity.selection();
+        self.retain(|entry| entry.prepared.final_identity.selection() != selection);
+        let bytes = prepared.retained_bytes();
+        prepared.log_retained_memory(bytes, self.budget);
+        if bytes > self.budget {
+            crate::diagnostics::record(format!(
+                "[NC PREPARED] cache=skip bytes={bytes} budget={}",
+                self.budget
+            ));
+            return;
+        }
+        self.entries.push_back(PreparedNcEntry {
+            revision,
+            prepared: prepared.clone(),
+            bytes,
+        });
+        self.trim();
+        crate::diagnostics::record(format!(
+            "[NC PREPARED] retained={} bytes={} budget={}",
+            self.entries.len(),
+            self.bytes(),
+            self.budget
+        ));
+    }
+}
+
 struct PendingPreparation {
     job: crate::nc_job::Job<PreparedSimulation>,
     selection: crate::project::selection::Selection,
@@ -695,6 +858,7 @@ pub struct NcPlaybackUi {
     compact_generated: bool,
     compact_progressive: bool,
     preparation: Option<PendingPreparation>,
+    prepared_nc: PreparedNcCache,
     simulation_progress: Option<std::sync::Arc<crate::task_progress::PhaseProgress>>,
     // La apertura siempre inicia en pausa; una seleccion solo recupera cache.
     start_at_input: Option<InputPreparation>,
@@ -719,7 +883,7 @@ pub struct NcPlaybackUi {
     nc_text_version: u64,
     source_path: Option<PathBuf>,
     last_source_check: Option<Instant>,
-    nc_text: String,
+    nc_text: Arc<String>,
     source_name: String,
     proposed_start: Option<[f64; 3]>,
     initial_xyz: [f64; 3],
@@ -752,6 +916,7 @@ impl Default for NcPlaybackUi {
             panel_error: None,
             compact_generated: false,
             preparation: None,
+            prepared_nc: PreparedNcCache::default(),
             simulation_progress: None,
             start_at_input: None,
             batch_keys: None,
@@ -768,7 +933,7 @@ impl Default for NcPlaybackUi {
             nc_text_version: 0,
             source_path: None,
             last_source_check: None,
-            nc_text: String::new(),
+            nc_text: Arc::new(String::new()),
             source_name: String::new(),
             proposed_start: None,
             initial_xyz: [0.0; 3],
@@ -1287,7 +1452,7 @@ impl NcPlaybackUi {
         self.playhead = 0.0;
         self.initial_confirmed = false;
         self.proposed_start = None;
-        self.nc_text.clear();
+        self.nc_text = Arc::new(String::new());
         self.source_name.clear();
         self.message.clear();
     }
@@ -1299,6 +1464,13 @@ impl NcPlaybackUi {
         library: &ToolLibrary,
         source_path: Option<&Path>,
     ) {
+        if self.source_path.as_deref() != source_path {
+            self.prepared_nc.entries.clear();
+        } else {
+            self.prepared_nc.retain(|entry| {
+                entry.prepared.playback.identity.model_session == project.model_session
+            });
+        }
         self.source_path = source_path.map(Path::to_path_buf);
         if self
             .prefix_source
@@ -1428,7 +1600,7 @@ impl NcPlaybackUi {
             .select_source_tool(Some(&tool_signature.tool_id));
         self.verify_tool_id = Some(tool_signature.tool_id.clone());
         self.source_tool = Some(tool_signature);
-        self.nc_text = text;
+        self.nc_text = Arc::new(text);
         self.source_name = "Vista previa NC de LaguCAM".into();
         self.proposed_start = Some(first_cam_position);
         self.open = true;
@@ -1446,6 +1618,7 @@ impl NcPlaybackUi {
         source_path: Option<&Path>,
         index: Option<usize>,
         calculate: bool,
+        memory: crate::options::MemorySettings,
     ) -> Result<(), String> {
         use crate::{
             nc_job::{Job, Revision, Scope},
@@ -1459,6 +1632,38 @@ impl NcPlaybackUi {
         }
         let scope = Scope::Prefix(index);
         let revision = Revision::capture(project, results, library, post, scope);
+        // Reusar la preferencia global, sin introducir una opcion nueva.
+        // Un fallo al consultar memoria desactiva la retencion, no la simulacion.
+        self.prepared_nc
+            .set_budget(memory.budget_bytes().unwrap_or(0) / 4);
+        self.prepared_nc.retain(|entry| {
+            entry.revision.current(project, results, library, post)
+                && entry
+                    .prepared
+                    .playback
+                    .identity
+                    .is_current(project, source_path, 0)
+        });
+        if let Some(mut prepared) = self.prepared_nc.get(&revision) {
+            // El paso XY solo pertenece al material. El NC interpretado no cambia.
+            let valid = prepared.final_identity.setup_current(
+                project,
+                source_path,
+                prepared.final_identity.spacing_mm,
+            ) && prepared
+                .final_identity
+                .operations_current(project, results, library, post)
+                && Self::frame(project).is_ok_and(|frame| frame == prepared.playback.frame)
+                && prepared.playback.identity.source.samples_current();
+            if valid {
+                prepared.final_identity.spacing_mm = self.material.spacing_mm();
+                crate::diagnostics::record("[NC PREPARED] cache=hit");
+                self.panel_error = None;
+                return self.publish_preparation(prepared, project, library, calculate);
+            }
+            self.prepared_nc.retain(|entry| entry.revision != revision);
+        }
+        crate::diagnostics::record("[NC PREPARED] cache=miss");
         let results = scope.snapshot(project, results);
         let project = project.clone();
         let library = library.clone();
@@ -1581,6 +1786,10 @@ impl NcPlaybackUi {
                 {
                     return Err("Preparacion NC obsoleta; resultado descartado".into());
                 }
+                // Retener solo una preparacion completa y vigente. Incluso si el
+                // usuario cambio de seleccion, los datos CPU siguen siendo validos.
+                self.prepared_nc
+                    .insert(pending.job.revision.clone(), &prepared);
                 // Implicit cache restoration follows the visible selection; explicit
                 // material calculations can finish even with the panel closed.
                 if !pending.calculate
@@ -1648,14 +1857,14 @@ impl NcPlaybackUi {
         };
         Ok(PreparedSimulation {
             playback: Playback {
-                stops,
-                trace: std::sync::Arc::new(trace),
-                moves,
-                timeline,
+                stops: Arc::new(stops),
+                trace: Arc::new(trace),
+                moves: Arc::new(moves),
+                timeline: Arc::new(timeline),
                 frame,
                 identity,
             },
-            text,
+            text: Arc::new(text),
             initial,
             final_identity,
             batch: None,
@@ -1732,14 +1941,14 @@ impl NcPlaybackUi {
         };
         Ok(PreparedSimulation {
             playback: Playback {
-                stops,
-                trace: std::sync::Arc::new(trace),
-                moves,
-                timeline,
+                stops: Arc::new(stops),
+                trace: Arc::new(trace),
+                moves: Arc::new(moves),
+                timeline: Arc::new(timeline),
                 frame,
                 identity,
             },
-            text: nc.text,
+            text: Arc::new(nc.text),
             initial,
             final_identity,
             signature: None,
@@ -2411,7 +2620,7 @@ impl NcPlaybackUi {
             || "Archivo NC".into(),
             |name| name.to_string_lossy().into_owned(),
         );
-        self.nc_text = text;
+        self.nc_text = Arc::new(text);
         self.open = true;
         self.message =
             "Archivo cargado. Introduce la posicion inicial conocida y pulsa Interpretar NC."
@@ -2468,10 +2677,10 @@ impl NcPlaybackUi {
             PlaybackSession::capture(project, self.source_path.as_deref(), self.nc_text_version)?;
         self.program_stops = ProgramStops::default();
         self.playback = Some(Playback {
-            stops: program_stops(&trace),
-            trace: std::sync::Arc::new(trace),
-            moves,
-            timeline,
+            stops: Arc::new(program_stops(&trace)),
+            trace: Arc::new(trace),
+            moves: Arc::new(moves),
+            timeline: Arc::new(timeline),
             frame,
             identity,
         });
@@ -3168,7 +3377,7 @@ mod tests {
     fn technical_nc_preview_does_not_block_compact_simulation() {
         let mut playback = NcPlaybackUi {
             open: true,
-            nc_text: "G21\nM30\n".into(),
+            nc_text: Arc::new("G21\nM30\n".into()),
             ..Default::default()
         };
         assert!(!playback.simulation_open());
@@ -3210,6 +3419,103 @@ mod tests {
     }
 
     #[test]
+    fn prepared_nc_cache_shares_large_buffers_and_evicts_lru() {
+        use crate::nc_job::{Revision, Scope};
+        let path = std::env::temp_dir().join(format!(
+            "lagucam_prepared_nc_{}_{}.stl",
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut bytes = vec![0u8; 134];
+        bytes[80..84].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        let bounds = Bounds {
+            min: [0.0; 3],
+            max: [4.0; 3],
+        };
+        let project = Project {
+            model: Some(ModelReference {
+                name: "cache.stl".into(),
+                bounds,
+                raw_bounds: bounds,
+                triangles: 1,
+                size_bytes: 134,
+            }),
+            stock: Some(Stock::from_bounds(&bounds)),
+            ..Project::default()
+        };
+        let post = crate::post_ui::PostUi::test_default();
+        let results = crate::cam_results::CamResults::default();
+        let library = ToolLibrary::default();
+        let mut player = NcPlaybackUi {
+            source_path: Some(path.clone()),
+            nc_text: Arc::new("G21\nG90\nG94\nS8000 M3\nG0 X1 Y0 Z5\nF600 G1 Z0\nM5\nM30\n".into()),
+            initial_xyz: [0.0, 0.0, 5.0],
+            initial_confirmed: true,
+            ..NcPlaybackUi::default()
+        };
+        player.interpret(&project).unwrap();
+        let playback = player.playback.take().unwrap();
+        let profile = post.profiles_for_export().into_iter().next().unwrap();
+        let tool = Tool::blank(crate::tools::model::ToolKind::BallNose);
+        let signature = ToolSignature {
+            tool_id: tool.id.clone(),
+            geometry_hash: [0; 32],
+        };
+        let mut prepared = PreparedSimulation {
+            text: player.nc_text.clone(),
+            initial: player.initial_xyz,
+            final_identity: FinalIdentity {
+                source: playback.identity.source.clone(),
+                context: material_cache_context(&project),
+                spacing_mm: 0.1,
+                input: FinalInput::Independent {
+                    stamp: IndependentSimulationStamp {
+                        index: 0,
+                        result_id: 1,
+                        active: false,
+                        tool_number: None,
+                        signature: signature.clone(),
+                        profile,
+                    },
+                    nc_hash: [0; 32],
+                    initial: player.initial_xyz,
+                    tool,
+                },
+            },
+            playback,
+            batch: None,
+            signature: Some(signature),
+        };
+        let mut cache = PreparedNcCache::default();
+        let size = prepared.retained_bytes();
+        cache.set_budget(size * 2);
+        let revision =
+            |i| Revision::capture(&project, &results, &library, &post, Scope::Prefix(Some(i)));
+        for i in 0..2 {
+            if let FinalInput::Independent { stamp, .. } = &mut prepared.final_identity.input {
+                stamp.index = i;
+            }
+            cache.insert(revision(i), &prepared);
+        }
+        let hit = cache.get(&revision(0)).unwrap();
+        assert!(Arc::ptr_eq(&hit.text, &prepared.text));
+        assert!(Arc::ptr_eq(&hit.playback.trace, &prepared.playback.trace));
+        assert!(Arc::ptr_eq(&hit.playback.moves, &prepared.playback.moves));
+        assert!(Arc::ptr_eq(
+            &hit.playback.timeline,
+            &prepared.playback.timeline
+        ));
+        cache.set_budget(size);
+        assert!(cache.get(&revision(1)).is_none());
+        assert!(cache.get(&revision(0)).is_some());
+        cache.set_budget(0);
+        assert!(cache.entries.is_empty());
+        assert!(!hit.playback.moves.is_empty()); // la sesion sobrevive al desalojo
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn compact_without_program_is_closed() {
         let mut playback = NcPlaybackUi::default();
         assert!(!playback.compact_active());
@@ -3246,7 +3552,7 @@ mod tests {
         };
         let mut player = NcPlaybackUi {
             source_path: Some(path.clone()),
-            nc_text: "G21\nG90\nG94\nS8000 M3\nG0 X1 Y0 Z5\nF600 G1 Z0\nM5\nM30\n".into(),
+            nc_text: Arc::new("G21\nG90\nG94\nS8000 M3\nG0 X1 Y0 Z5\nF600 G1 Z0\nM5\nM30\n".into()),
             initial_xyz: [0.0, 0.0, 5.0],
             initial_confirmed: true,
             ..NcPlaybackUi::default()

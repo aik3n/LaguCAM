@@ -132,6 +132,27 @@ pub struct MaterialProgram {
 }
 
 impl MaterialProgram {
+    /// Memoria de las asignaciones principales retenidas por un programa.
+    /// No incluye el asignador ni el resto del estado de simulacion.
+    pub fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.segments
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<CutSegment>()),
+            )
+            .saturating_add(
+                self.intervals
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<CutterInterval>()),
+            )
+            .saturating_add(
+                self.operation_ranges
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
+            )
+    }
+
     pub fn segments(&self) -> &[CutSegment] {
         &self.segments
     }
