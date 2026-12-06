@@ -127,10 +127,203 @@ pub struct CutterInterval {
     pub cutter: CutterSpec,
 }
 
+/// Segmento NC continuo: el origen se recupera del extremo anterior.
+/// Los metadatos siguen siendo independientes del husillo y del tipo de movimiento.
+#[derive(Clone, Copy, Debug)]
+struct StoredCutSegment {
+    to_model_mm: [f64; 3],
+    spindle_on: bool,
+    rapid: bool,
+    nc_line: u32,
+}
+
+impl StoredCutSegment {
+    #[inline]
+    fn decode(&self, from_model_mm: [f64; 3]) -> CutSegment {
+        CutSegment {
+            from_model_mm,
+            to_model_mm: self.to_model_mm,
+            spindle_on: self.spindle_on,
+            rapid: self.rapid,
+            nc_line: self.nc_line,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SegmentStorage {
+    Full(Vec<CutSegment>),
+    Continuous {
+        initial: [f64; 3],
+        points: Vec<StoredCutSegment>,
+    },
+}
+
+/// Vista inmutable de segmentos, sin asignaciones ni descompresion masiva.
+/// La primera posicion de una subvista es el extremo anterior a su rango.
+#[derive(Clone, Copy, Debug)]
+pub struct MaterialSegments<'a> {
+    data: SegmentView<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SegmentView<'a> {
+    Full(&'a [CutSegment]),
+    Continuous {
+        initial: [f64; 3],
+        points: &'a [StoredCutSegment],
+    },
+}
+
+impl<'a> MaterialSegments<'a> {
+    #[inline]
+    pub fn len(self) -> usize {
+        match self.data {
+            SegmentView::Full(segments) => segments.len(),
+            SegmentView::Continuous { points, .. } => points.len(),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get(self, index: usize) -> Option<CutSegment> {
+        match self.data {
+            SegmentView::Full(segments) => segments.get(index).copied(),
+            SegmentView::Continuous { initial, points } => {
+                let point = points.get(index)?;
+                let from = if index == 0 {
+                    initial
+                } else {
+                    points[index - 1].to_model_mm
+                };
+                Some(point.decode(from))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn at(self, index: usize) -> CutSegment {
+        self.get(index).expect("Indice de segmento NC valido")
+    }
+
+    pub fn iter(self) -> impl ExactSizeIterator<Item = CutSegment> + 'a {
+        (0..self.len()).map(move |index| self.at(index))
+    }
+
+    pub fn range(self, range: std::ops::Range<usize>) -> Option<Self> {
+        let data = match self.data {
+            SegmentView::Full(segments) => SegmentView::Full(segments.get(range)?),
+            SegmentView::Continuous { initial, points } => {
+                let view = points.get(range.clone())?;
+                let initial = if range.start == 0 {
+                    initial
+                } else {
+                    points[range.start - 1].to_model_mm
+                };
+                SegmentView::Continuous {
+                    initial,
+                    points: view,
+                }
+            }
+        };
+        Some(Self { data })
+    }
+
+    /// Bytes logicos de los segmentos visibles; la cache cuenta el buffer entero.
+    pub fn payload_bytes(self) -> usize {
+        match self.data {
+            SegmentView::Full(segments) => std::mem::size_of_val(segments),
+            SegmentView::Continuous { points, .. } => std::mem::size_of_val(points),
+        }
+    }
+}
+
+impl SegmentStorage {
+    fn new(count: usize, compact: bool) -> Result<Self, String> {
+        let error = |_| "Memoria insuficiente para preparar los segmentos NC".to_owned();
+        if compact {
+            let mut points = Vec::new();
+            points.try_reserve_exact(count).map_err(error)?;
+            Ok(Self::Continuous {
+                initial: [0.0; 3],
+                points,
+            })
+        } else {
+            let mut segments = Vec::new();
+            segments.try_reserve_exact(count).map_err(error)?;
+            Ok(Self::Full(segments))
+        }
+    }
+
+    fn view(&self) -> MaterialSegments<'_> {
+        MaterialSegments {
+            data: match self {
+                Self::Full(segments) => SegmentView::Full(segments),
+                Self::Continuous { initial, points } => SegmentView::Continuous {
+                    initial: *initial,
+                    points,
+                },
+            },
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.view().len()
+    }
+
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Full(segments) => segments
+                .capacity()
+                .saturating_mul(std::mem::size_of::<CutSegment>()),
+            Self::Continuous { points, .. } => points
+                .capacity()
+                .saturating_mul(std::mem::size_of::<StoredCutSegment>()),
+        }
+    }
+
+    fn push(&mut self, segment: CutSegment, total: usize) -> Result<(), String> {
+        if let Self::Continuous { initial, points } = self {
+            if points.is_empty() {
+                *initial = segment.from_model_mm;
+            }
+            let previous = points.last().map_or(*initial, |point| point.to_model_mm);
+            if previous.map(f64::to_bits) == segment.from_model_mm.map(f64::to_bits) {
+                points.push(StoredCutSegment {
+                    to_model_mm: segment.to_model_mm,
+                    spindle_on: segment.spindle_on,
+                    rapid: segment.rapid,
+                    nc_line: segment.nc_line,
+                });
+                return Ok(());
+            }
+            // Una conversion FnMut ajena puede ser discontinua. Preservar todos
+            // sus valores originales, incluido el signo del cero, sin rechazarlos.
+            let mut full = Vec::new();
+            full.try_reserve_exact(total)
+                .map_err(|_| "Memoria insuficiente para segmentos NC discontinuos")?;
+            let mut from = *initial;
+            for point in points.iter() {
+                full.push(point.decode(from));
+                from = point.to_model_mm;
+            }
+            *self = Self::Full(full);
+        }
+        match self {
+            Self::Full(segments) => segments.push(segment),
+            Self::Continuous { .. } => unreachable!("Formato de segmentos NC"),
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct MaterialProgram {
     // El buffer es inmutable; un prefijo no puede leer el sufijo retenido.
-    segments: Arc<Vec<CutSegment>>,
+    segments: Arc<SegmentStorage>,
     segment_count: usize,
     intervals: Vec<CutterInterval>,
     // Generated CAM: incoming link + own path. Cutter intervals remain independent.
@@ -142,11 +335,8 @@ impl MaterialProgram {
     /// No incluye el asignador ni el resto del estado de simulacion.
     pub fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(
-                self.segments
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<CutSegment>()),
-            )
+            .saturating_add(std::mem::size_of::<SegmentStorage>())
+            .saturating_add(self.segments.retained_bytes())
             .saturating_add(
                 self.intervals
                     .capacity()
@@ -159,8 +349,11 @@ impl MaterialProgram {
             )
     }
 
-    pub fn segments(&self) -> &[CutSegment] {
-        &self.segments[..self.segment_count]
+    pub fn segments(&self) -> MaterialSegments<'_> {
+        self.segments
+            .view()
+            .range(0..self.segment_count)
+            .expect("Prefijo NC valido")
     }
 
     /// Vista de un prefijo CAM completo. Comparte las asignaciones grandes y
@@ -205,11 +398,12 @@ impl MaterialProgram {
     }
     pub fn into_parts(self) -> (Vec<CutSegment>, Vec<CutterInterval>) {
         let segments = match Arc::try_unwrap(self.segments) {
-            Ok(mut segments) => {
+            Ok(SegmentStorage::Full(mut segments)) => {
                 segments.truncate(self.segment_count);
                 segments
             }
-            Err(shared) => shared[..self.segment_count].to_vec(),
+            Ok(storage) => storage.view().iter().take(self.segment_count).collect(),
+            Err(shared) => shared.view().iter().take(self.segment_count).collect(),
         };
         (segments, self.intervals)
     }
@@ -221,7 +415,7 @@ pub fn segments_from_trace(
     trace: &NcTrace,
     to_model: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
 ) -> Result<Vec<CutSegment>, String> {
-    Ok(convert_material_trace(trace, to_model, None, false)?
+    Ok(convert_material_trace(trace, to_model, None, false, false)?
         .into_parts()
         .0)
 }
@@ -254,7 +448,7 @@ pub fn material_program_from_trace(
             }
         }
     }
-    convert_material_trace(trace, to_model, Some((initial_cutter, &table)), false)
+    convert_material_trace(trace, to_model, Some((initial_cutter, &table)), false, true)
 }
 
 /// Generated CAM uses operation provenance, not controller tool-change events.
@@ -288,7 +482,7 @@ pub fn material_program_from_generated_batch(
         },
     )
     .map_err(|error| error.to_string())?;
-    let mut program = convert_material_trace(&trace, to_model, None, true)?;
+    let mut program = convert_material_trace(&trace, to_model, None, true, true)?;
     let mut cursor = 0usize;
     let mut previous_end = 0usize;
     program
@@ -313,7 +507,7 @@ pub fn material_program_from_generated_batch(
             .ok_or("Intervalo NC fuera de rango")?;
         let movements = program
             .segments()
-            .get(cursor..end)
+            .range(cursor..end)
             .ok_or("Faltan movimientos NC de la operacion")?;
         if movements
             .iter()
@@ -349,6 +543,7 @@ fn convert_material_trace(
         &std::collections::BTreeMap<u32, CutterSpec>,
     )>,
     use_cam_provenance: bool,
+    compact: bool,
 ) -> Result<MaterialProgram, String> {
     trace.validate().map_err(|error| error.to_string())?;
     let mut spindle_on = trace.initial.spindle_mode != NcSpindleMode::Stopped;
@@ -360,10 +555,7 @@ fn convert_material_trace(
     if motion_count > MAX_SIM_MOVES {
         return Err("Los segmentos NC superan el presupuesto de 1 GiB de simulacion".into());
     }
-    let mut segments = Vec::new();
-    segments
-        .try_reserve_exact(motion_count)
-        .map_err(|_| "Memoria insuficiente para preparar los segmentos NC".to_owned())?;
+    let mut segments = SegmentStorage::new(motion_count, compact)?;
     let mut intervals: Vec<CutterInterval> = Vec::new();
     let mut selected = trace.initial.tool_number;
     let mut active = tools.and_then(|(initial, _)| initial.map(|c| (None, c)));
@@ -443,18 +635,21 @@ fn convert_material_trace(
                         });
                     }
                 }
-                segments.push(CutSegment {
-                    from_model_mm,
-                    to_model_mm,
-                    spindle_on,
-                    rapid: motion.kind == NcMotionKind::Rapid,
-                    nc_line: u32::try_from(event.source_line).map_err(|_| {
-                        format!(
-                            "Linea {}: numero de linea NC fuera de rango",
-                            event.source_line
-                        )
-                    })?,
-                });
+                segments.push(
+                    CutSegment {
+                        from_model_mm,
+                        to_model_mm,
+                        spindle_on,
+                        rapid: motion.kind == NcMotionKind::Rapid,
+                        nc_line: u32::try_from(event.source_line).map_err(|_| {
+                            format!(
+                                "Linea {}: numero de linea NC fuera de rango",
+                                event.source_line
+                            )
+                        })?,
+                    },
+                    motion_count,
+                )?;
             }
             _ => {}
         }
@@ -908,11 +1103,11 @@ mod tests {
                 },
             ]
         );
-        assert!(p.segments()[0].spindle_on);
-        assert!(p.segments()[1].rapid && !p.segments()[1].spindle_on);
-        assert_eq!(p.segments()[1].nc_line, 9);
-        assert_eq!(p.segments()[0].from_model_mm, [10.0, 0.0, 10.0]);
-        assert_eq!(p.segments()[3].to_model_mm, [14.0, 0.0, 10.0]);
+        assert!(p.segments().at(0).spindle_on);
+        assert!(p.segments().at(1).rapid && !p.segments().at(1).spindle_on);
+        assert_eq!(p.segments().at(1).nc_line, 9);
+        assert_eq!(p.segments().at(0).from_model_mm, [10.0, 0.0, 10.0]);
+        assert_eq!(p.segments().at(3).to_model_mm, [14.0, 0.0, 10.0]);
         assert!(segments_from_trace(&trace, Ok).is_err());
     }
 
@@ -999,8 +1194,8 @@ mod tests {
         let cutter = tool(CutterShape::Flat);
         let p = material_program_from_trace(&trace, Some(cutter), &[], Ok).unwrap();
         assert_eq!(
-            p.segments(),
-            segments_from_trace(&trace, Ok).unwrap().as_slice()
+            p.segments().iter().collect::<Vec<_>>(),
+            segments_from_trace(&trace, Ok).unwrap()
         );
         assert_eq!(
             p.intervals(),
@@ -1257,7 +1452,8 @@ mod tests {
                 material_program_from_generated_batch(&prefix_nc, &cutters[..1], Ok).unwrap();
             let prefix = full.prefix(1).unwrap();
             assert!(Arc::ptr_eq(&prefix.segments, &full.segments));
-            assert_eq!(prefix.segments(), short.segments());
+            assert!(prefix.segments().iter().eq(short.segments().iter()));
+            assert!(matches!(&*full.segments, SegmentStorage::Continuous { .. }));
             assert_eq!(prefix.intervals(), short.intervals());
             assert_eq!(prefix.operation_count(), 1);
             assert_eq!(prefix.operation_range(1), None);
@@ -1275,10 +1471,59 @@ mod tests {
                 .filter(|e| matches!(e.kind, NcEventKind::Motion(_)));
             assert!(a.eq(b));
             let (segments, intervals) = prefix.into_parts();
-            assert_eq!(segments.as_slice(), short.segments());
+            assert!(segments.iter().copied().eq(short.segments().iter()));
             assert_eq!(intervals.as_slice(), short.intervals());
             assert_eq!(full.operation_count(), 2);
         }
+    }
+
+    #[test]
+    fn compact_material_views_preserve_bits_and_fallback_for_discontinuity() {
+        let trace = interval_trace(
+            "G21 G90 G94\nS8000 M3\nF600 G1 X1\nG1 X2\nM5\nG0 Z9\nM30\n",
+            None,
+        );
+        let mut count = 0;
+        let raw = convert_material_trace(&trace, Ok, None, false, false).unwrap();
+        let packed = convert_material_trace(&trace, Ok, None, false, true).unwrap();
+        assert_eq!(std::mem::size_of::<StoredCutSegment>(), 32);
+        assert!(matches!(
+            &*packed.segments,
+            SegmentStorage::Continuous { .. }
+        ));
+        assert_eq!(packed.segments().payload_bytes(), 3 * 32);
+        for (actual, expected) in packed.segments().iter().zip(raw.segments().iter()) {
+            assert_eq!(actual, expected);
+            assert_eq!(
+                actual.from_model_mm.map(f64::to_bits),
+                expected.from_model_mm.map(f64::to_bits)
+            );
+            assert_eq!(
+                actual.to_model_mm.map(f64::to_bits),
+                expected.to_model_mm.map(f64::to_bits)
+            );
+            count += 1;
+        }
+        assert_eq!(count, 3);
+        for start in 0..=3 {
+            let view = packed.segments().range(start..3).unwrap();
+            assert!(view.iter().eq(raw.segments().iter().skip(start)));
+            assert!(view.get(view.len()).is_none());
+        }
+        assert!(packed.segments().range(0..4).is_none());
+        assert!(packed.segments().range(2..1).is_none());
+        let convert = || {
+            let mut calls = 0;
+            move |mut xyz: [f64; 3]| -> Result<[f64; 3], String> {
+                calls += 1;
+                xyz[0] += calls as f64 * 0.125;
+                Ok(xyz)
+            }
+        };
+        let full = convert_material_trace(&trace, convert(), None, false, false).unwrap();
+        let fallback = convert_material_trace(&trace, convert(), None, false, true).unwrap();
+        assert!(matches!(&*fallback.segments, SegmentStorage::Full(_)));
+        assert!(fallback.segments().iter().eq(full.segments().iter()));
     }
 
     #[test]
@@ -1297,7 +1542,7 @@ mod tests {
         assert_eq!(a.operation_range(1), b.operation_range(1));
         assert_eq!(a.intervals()[0].cutter, cutters[0]);
         assert_eq!(a.intervals()[1].cutter, cutters[1]);
-        for (x, y) in a.segments().iter().zip(b.segments()) {
+        for (x, y) in a.segments().iter().zip(b.segments().iter()) {
             assert_eq!(x.from_model_mm, y.from_model_mm);
             assert_eq!(x.to_model_mm, y.to_model_mm);
             assert_eq!(x.rapid, y.rapid);

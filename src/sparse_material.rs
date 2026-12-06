@@ -6,7 +6,7 @@
 //! Esta fase NO sustituye material_sim en la UI.
 use crate::cam_geometry::generic_contact::line_max;
 use crate::material_sim::{
-    CutSegment, CutterShape, CutterSpec, MAX_SIM_MOVES, MaterialProgram, StockBox,
+    CutSegment, CutterShape, CutterSpec, MAX_SIM_MOVES, MaterialProgram, MaterialSegments, StockBox,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -178,8 +178,43 @@ impl ValidatedPlaybackProgram {
     }
 }
 
-fn validate_playback_coordinates(segments: &[CutSegment]) -> Result<(), String> {
-    for segment in segments {
+/// Internal indexed read interface. Generic dispatch keeps raw CAM slices
+/// specialized, without allocating a decompressed NC vector for the sweep.
+trait SegmentRead: Copy + Send + Sync {
+    fn segment_count(self) -> usize;
+    fn segment_at(self, index: usize) -> CutSegment;
+    fn segments_empty(self) -> bool {
+        self.segment_count() == 0
+    }
+    fn segment_iter(self) -> impl ExactSizeIterator<Item = CutSegment> {
+        (0..self.segment_count()).map(move |index| self.segment_at(index))
+    }
+}
+
+impl<T: AsRef<[CutSegment]> + Sync + ?Sized> SegmentRead for &T {
+    #[inline]
+    fn segment_count(self) -> usize {
+        self.as_ref().len()
+    }
+    #[inline]
+    fn segment_at(self, index: usize) -> CutSegment {
+        self.as_ref()[index]
+    }
+}
+
+impl SegmentRead for MaterialSegments<'_> {
+    #[inline]
+    fn segment_count(self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn segment_at(self, index: usize) -> CutSegment {
+        self.at(index)
+    }
+}
+
+fn validate_playback_coordinates(segments: impl SegmentRead) -> Result<(), String> {
+    for segment in segments.segment_iter() {
         if segment
             .from_model_mm
             .iter()
@@ -266,16 +301,19 @@ fn hf_pass_direction(m: &CutSegment) -> Option<(usize, bool)> {
     }
 }
 
-fn hf_classify_passes(segments: &[CutSegment], cancel: &AtomicBool) -> Result<HfPassStats, String> {
+fn hf_classify_passes(
+    segments: impl SegmentRead,
+    cancel: &AtomicBool,
+) -> Result<HfPassStats, String> {
     let mut stats = HfPassStats::default();
     let mut i = 0;
-    while i < segments.len() {
+    while i < segments.segment_count() {
         if cancel.load(Ordering::Relaxed) {
             return Err("Analisis de pasadas cancelado".into());
         }
-        let Some((axis, reverse)) = hf_pass_direction(&segments[i]) else {
+        let Some((axis, reverse)) = hf_pass_direction(&segments.segment_at(i)) else {
             stats.other_moves += 1;
-            if segments[i].rapid {
+            if segments.segment_at(i).rapid {
                 stats.rapid_moves += 1;
             }
             i += 1;
@@ -283,9 +321,9 @@ fn hf_classify_passes(segments: &[CutSegment], cancel: &AtomicBool) -> Result<Hf
         };
         let start = i;
         i += 1;
-        while i < segments.len()
-            && segments[i - 1].to_model_mm == segments[i].from_model_mm
-            && hf_pass_direction(&segments[i]) == Some((axis, reverse))
+        while i < segments.segment_count()
+            && segments.segment_at(i - 1).to_model_mm == segments.segment_at(i).from_model_mm
+            && hf_pass_direction(&segments.segment_at(i)) == Some((axis, reverse))
         {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Analisis de pasadas cancelado".into());
@@ -311,7 +349,7 @@ const HF_MIN_AUTO_MOVES: usize = 64;
 
 fn hf_select_monotone(
     shape: CutterShape,
-    segments: &[CutSegment],
+    segments: impl SegmentRead,
     cancel: &AtomicBool,
     mode: &str,
 ) -> Result<(bool, bool), String> {
@@ -326,13 +364,14 @@ fn hf_select_monotone(
         "1" | "verify" => Ok((true, true)),
         "hybrid" => Ok((true, false)),
         _ => {
-            if segments.len() < HF_MIN_AUTO_MOVES {
+            if segments.segment_count() < HF_MIN_AUTO_MOVES {
                 return Ok((false, false));
             }
             let stats = hf_classify_passes(segments, cancel)?;
             let compatible = stats.moves[0] + stats.moves[1];
             Ok((
-                compatible >= HF_MIN_AUTO_MOVES && compatible >= segments.len().div_ceil(2),
+                compatible >= HF_MIN_AUTO_MOVES
+                    && compatible >= segments.segment_count().div_ceil(2),
                 false,
             ))
         }
@@ -466,9 +505,9 @@ fn hf_mono_value(
     Ok(-bounds.lower)
 }
 
-struct HfMonoRow<'a> {
+struct HfMonoRow<'a, S: SegmentRead> {
     ids: &'a [u32],
-    segments: &'a [CutSegment],
+    segments: S,
     profile: &'a crate::cam_geometry::tool_profile::CutterProfile,
     cancel: &'a AtomicBool,
     axis: usize,
@@ -485,14 +524,14 @@ struct HfMonoRow<'a> {
     calls: u64,
 }
 
-impl HfMonoRow<'_> {
-    fn segment(&self, i: usize) -> &CutSegment {
+impl<S: SegmentRead> HfMonoRow<'_, S> {
+    fn segment(&self, i: usize) -> CutSegment {
         let j = if self.reverse {
             self.ids.len() - 1 - i
         } else {
             i
         };
-        &self.segments[self.ids[j] as usize]
+        self.segments.segment_at(self.ids[j] as usize)
     }
     fn sample(&self, j: usize) -> f64 {
         self.origin + (self.first + j) as f64 * self.spacing
@@ -540,7 +579,7 @@ impl HfMonoRow<'_> {
                 return Err("Calculo final cancelado".into());
             }
             self.calls += 1;
-            let v = hf_mono_value(self.profile, self.segment(i), p, self.bottom)?;
+            let v = hf_mono_value(self.profile, &self.segment(i), p, self.bottom)?;
             if v < best {
                 best = v;
                 winner = Some(i);
@@ -938,11 +977,11 @@ impl MaterialPrefixCache {
         if cancel.load(Ordering::Relaxed) {
             return Err("Operacion cancelada".into());
         }
-        if segments.is_empty() {
+        if segments.segments_empty() {
             return Err("Operacion sin movimientos".into());
         }
         if let Some(field) = self.restore(completed + 1)? {
-            progress.store(segments.len(), Ordering::Relaxed);
+            progress.store(segments.segment_count(), Ordering::Relaxed);
             return Ok((field, true));
         }
         let mut field = self
@@ -999,13 +1038,16 @@ impl MaterialPrefixCache {
         }
         let mut end = 0;
         for span in spans {
-            if span.range.start != end || span.range.end <= end || span.range.end > segments.len() {
+            if span.range.start != end
+                || span.range.end <= end
+                || span.range.end > segments.segment_count()
+            {
                 return Err("Intervalos de herramienta NC invalidos".into());
             }
             span.cutter.validate()?;
             end = span.range.end;
         }
-        if end != segments.len() {
+        if end != segments.segment_count() {
             return Err("Intervalos NC incompletos".into());
         }
         if cancel.load(Ordering::Relaxed) {
@@ -1042,7 +1084,12 @@ impl MaterialPrefixCache {
                     return Err("Intervalo NC incompleto o cancelado".into());
                 }
                 let local = AtomicUsize::new(0);
-                field.apply_operation_with_cutter(span.cutter, &segments[a..b], cancel, &local)?;
+                field.apply_operation_with_cutter_progress(
+                    span.cutter,
+                    segments.range(a..b).ok_or("Intervalo NC fuera de rango")?,
+                    cancel,
+                    &local,
+                )?;
                 cursor = b;
                 progress.store(b, Ordering::Relaxed);
             }
@@ -1137,7 +1184,7 @@ impl SparseMaterial {
 
     fn calculate_final_progress(
         &mut self,
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         progress: &dyn SweepProgress,
     ) -> Result<(), String> {
@@ -1148,18 +1195,18 @@ impl SparseMaterial {
         {
             return Err("El calculo final requiere un bruto nuevo".into());
         }
-        if segments.len() > MAX_SIM_MOVES {
+        if segments.segment_count() > MAX_SIM_MOVES {
             return Err("El programa NC excede el limite de movimientos".into());
         }
         if std::env::var_os("LAGUCAM_HEIGHTFIELD_PASS_DIAG").is_some_and(|v| v == "1") {
             let start = std::time::Instant::now();
             let s = hf_classify_passes(segments, cancel)?;
             let compatible = s.moves[0] + s.moves[1];
-            let percent = 100.0 * compatible as f64 / segments.len().max(1) as f64;
+            let percent = 100.0 * compatible as f64 / segments.segment_count().max(1) as f64;
             eprintln!(
                 "[HF PASSES] seconds={:.6} moves={} min_segments={} x_passes={} y_passes={} x_moves={} y_moves={} x_reverse={} y_reverse={} x_longest={} y_longest={} short_moves={} other_moves={} rapid_moves={} compatible={} compatible_pct={percent:.4}",
                 start.elapsed().as_secs_f64(),
-                segments.len(),
+                segments.segment_count(),
                 HF_MIN_PASS_SEGMENTS,
                 s.passes[0],
                 s.passes[1],
@@ -1179,7 +1226,7 @@ impl SparseMaterial {
         // chronological reference. Small programs avoid index construction.
         let tiled_mode = std::env::var("LAGUCAM_HEIGHTFIELD_TILED").unwrap_or_default();
         let automatic = tiled_mode != "0" && tiled_mode != "1";
-        if tiled_mode == "1" || (automatic && segments.len() >= HF_MIN_AUTO_MOVES) {
+        if tiled_mode == "1" || (automatic && segments.segment_count() >= HF_MIN_AUTO_MOVES) {
             match self.calculate_final_tiled(segments, cancel, progress) {
                 Ok(()) => return Ok(()),
                 // The indexed candidate is private until success. Only known
@@ -1195,7 +1242,7 @@ impl SparseMaterial {
         } else {
             eprintln!(
                 "[HF SELECT] algorithm=sequential reason=small_or_explicit moves={}",
-                segments.len()
+                segments.segment_count()
             );
         }
         // Also keep the chronological path transactional on failure.
@@ -1207,7 +1254,7 @@ impl SparseMaterial {
 
     fn calculate_final_sequential(
         &mut self,
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         progress: &dyn SweepProgress,
     ) -> Result<(), String> {
@@ -1224,15 +1271,15 @@ impl SparseMaterial {
                 self.config.stock,
                 self.cells,
                 self.spacing,
-                segments.len()
+                segments.segment_count()
             );
         }
         progress.store(0, Ordering::Relaxed);
-        for (index, segment) in segments.iter().enumerate() {
+        for (index, segment) in segments.segment_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Calculo final cancelado".into());
             }
-            self.apply_profiled(segment, 0.0, 1.0, diag.as_mut(), prune, spatial)?;
+            self.apply_profiled(&segment, 0.0, 1.0, diag.as_mut(), prune, spatial)?;
             progress.store(index + 1, Ordering::Relaxed);
             if (index + 1) % 64 == 0 {
                 let tick = enabled.then(std::time::Instant::now);
@@ -1245,8 +1292,8 @@ impl SparseMaterial {
         if cancel.load(Ordering::Relaxed) {
             return Err("Calculo final cancelado".into());
         }
-        self.cursor = segments.len() as f64;
-        self.replayed_moves = segments.len();
+        self.cursor = segments.segment_count() as f64;
+        self.replayed_moves = segments.segment_count();
         let tick = enabled.then(std::time::Instant::now);
         self.trim_snapshots()?;
         if let (Some(mut d), Some(t)) = (diag, tick) {
@@ -1260,7 +1307,7 @@ impl SparseMaterial {
             };
             eprintln!(
                 "[HF FINAL] seconds={elapsed:.6} moves={} candidates={} updates={} optimizer_calls={} optimizer_pruned={} prune={prune} spatial={spatial} optimizer_samples={} optimizer_estimated_s={estimated_optimizer_s:.6} budget_s={:.6} tiles={} height_bytes={} spatial_groups={} spatial_groups_pruned={} spatial_candidates_pruned={}",
-                segments.len(),
+                segments.segment_count(),
                 d.candidates,
                 d.updates,
                 d.optimizer_calls,
@@ -1283,7 +1330,7 @@ impl SparseMaterial {
     /// by the general and monotone paths.
     fn calculate_final_tiled(
         &mut self,
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         progress: &dyn SweepProgress,
     ) -> Result<(), String> {
@@ -1294,7 +1341,7 @@ impl SparseMaterial {
 
     fn calculate_final_tiled_impl(
         &mut self,
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         progress: &dyn SweepProgress,
         hierarchical: bool,
@@ -1316,7 +1363,7 @@ impl SparseMaterial {
             } else {
                 "tiled"
             },
-            segments.len()
+            segments.segment_count()
         );
         if hybrid {
             self.calculate_final_tiled_experiment(
@@ -1335,7 +1382,7 @@ impl SparseMaterial {
 
     fn calculate_final_tiled_workers(
         &mut self,
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         progress: &dyn SweepProgress,
         hierarchical: bool,
@@ -1353,7 +1400,7 @@ impl SparseMaterial {
 
     fn calculate_final_tiled_mode(
         &mut self,
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         progress: &dyn SweepProgress,
         hierarchical: bool,
@@ -1373,7 +1420,7 @@ impl SparseMaterial {
 
     fn calculate_final_tiled_experiment(
         &mut self,
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         progress: &dyn SweepProgress,
         hierarchical: bool,
@@ -1385,7 +1432,7 @@ impl SparseMaterial {
             || self.operation_mode
             || self.cursor != 0.0
             || !self.tiles.is_empty()
-            || segments.len() > MAX_SIM_MOVES
+            || segments.segment_count() > MAX_SIM_MOVES
         {
             return Err("Estado inicial o longitud NC invalida".into());
         }
@@ -1416,7 +1463,7 @@ impl SparseMaterial {
                 q.floor() as usize
             }
         };
-        for (i, segment) in segments.iter().enumerate() {
+        for (i, segment) in segments.segment_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Indice NC cancelado".into());
             }
@@ -1486,7 +1533,7 @@ impl SparseMaterial {
         if enabled {
             eprintln!(
                 "[HF INDEX] seconds={index_s:.6} moves={} tiles={} refs={refs} index_payload_bytes={index_bytes}",
-                segments.len(),
+                segments.segment_count(),
                 index.len()
             );
         }
@@ -1663,8 +1710,8 @@ impl SparseMaterial {
             return Err("Calculo final cancelado".into());
         }
         candidate.trim_snapshots()?;
-        candidate.cursor = segments.len() as f64;
-        candidate.replayed_moves = segments.len();
+        candidate.cursor = segments.segment_count() as f64;
+        candidate.replayed_moves = segments.segment_count();
         if let Some(d) = diag {
             if hierarchical {
                 eprintln!(
@@ -1685,7 +1732,7 @@ impl SparseMaterial {
             eprintln!(
                 "[HF TILED] seconds={:.6} index_s={index_s:.6} moves={} refs={refs} candidates={} updates={} optimizer_calls={} optimizer_pruned={} spatial_candidates_pruned={} height_bytes={}",
                 start.elapsed().as_secs_f64(),
-                segments.len(),
+                segments.segment_count(),
                 d.candidates,
                 d.updates,
                 d.optimizer_calls,
@@ -1708,7 +1755,7 @@ impl SparseMaterial {
             };
             eprintln!(
                 "[HF MONOTONE PERF] moves={} index_s={index_s:.6} hybrid_s={:.6} reference_s={:.6} compare_s={:.6} speedup={speedup:.4} total_s={:.6} reference_diag={enabled} workers={workers} verify={verify} timing=worker_sum",
-                segments.len(),
+                segments.segment_count(),
                 s.hybrid_s,
                 s.reference_s,
                 s.compare_s,
@@ -1746,7 +1793,7 @@ impl SparseMaterial {
             );
         }
         *self = candidate;
-        progress.store(segments.len(), Ordering::Relaxed);
+        progress.store(segments.segment_count(), Ordering::Relaxed);
         Ok(())
     }
 
@@ -1757,7 +1804,7 @@ impl SparseMaterial {
         &mut self,
         key: Key,
         ids: &[u32],
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         diag: &mut Option<FinalDiagnostics>,
         hierarchical: bool,
@@ -1815,10 +1862,10 @@ impl SparseMaterial {
                 mono.compare_s += tick.elapsed().as_secs_f64();
             } else {
                 let completed = done.fetch_add(ids.len(), Ordering::Relaxed) + ids.len();
-                let scaled =
-                    ((completed as u128 * segments.len() as u128) / refs.max(1) as u128) as usize;
+                let scaled = ((completed as u128 * segments.segment_count() as u128)
+                    / refs.max(1) as u128) as usize;
                 progress.fetch_max(
-                    scaled.min(segments.len().saturating_sub(1)),
+                    scaled.min(segments.segment_count().saturating_sub(1)),
                     Ordering::Relaxed,
                 );
             }
@@ -1854,7 +1901,7 @@ impl SparseMaterial {
         &mut self,
         key: Key,
         ids: &[u32],
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         diag: &mut Option<FinalDiagnostics>,
         hierarchical: bool,
@@ -1870,11 +1917,11 @@ impl SparseMaterial {
         }
         let advance = |n: usize| {
             let completed = done.fetch_add(n, Ordering::Relaxed) + n;
-            let scaled =
-                ((completed as u128 * segments.len() as u128) / refs.max(1) as u128) as usize;
+            let scaled = ((completed as u128 * segments.segment_count() as u128)
+                / refs.max(1) as u128) as usize;
             // Another worker may publish a later value before this one.
             progress.fetch_max(
-                scaled.min(segments.len().saturating_sub(1)),
+                scaled.min(segments.segment_count().saturating_sub(1)),
                 Ordering::Relaxed,
             );
         };
@@ -1898,7 +1945,7 @@ impl SparseMaterial {
                     return Err("Calculo final cancelado".into());
                 }
                 self.apply_profiled_region(
-                    &segments[id as usize],
+                    &segments.segment_at(id as usize),
                     0.0,
                     1.0,
                     diag.as_mut(),
@@ -1926,7 +1973,7 @@ impl SparseMaterial {
         &mut self,
         key: Key,
         ids: &[u32],
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         hierarchical: bool,
         prune: bool,
@@ -1957,7 +2004,7 @@ impl SparseMaterial {
                 return Err("Calculo final cancelado".into());
             }
             let start = i;
-            let m = &segments[ids[i] as usize];
+            let m = &segments.segment_at(ids[i] as usize);
             let Some((axis, reverse)) = hf_pass_direction(m) else {
                 general.push(ids[i]);
                 i += 1;
@@ -1968,14 +2015,14 @@ impl SparseMaterial {
             i += 1;
             while i < ids.len()
                 && ids[i - 1].checked_add(1) == Some(ids[i])
-                && segments[ids[i - 1] as usize].to_model_mm
-                    == segments[ids[i] as usize].from_model_mm
-                && hf_pass_direction(&segments[ids[i] as usize]) == Some((axis, reverse))
+                && segments.segment_at(ids[i - 1] as usize).to_model_mm
+                    == segments.segment_at(ids[i] as usize).from_model_mm
+                && hf_pass_direction(&segments.segment_at(ids[i] as usize)) == Some((axis, reverse))
             {
                 if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
                     return Err("Calculo final cancelado".into());
                 }
-                let m = &segments[ids[i] as usize];
+                let m = &segments.segment_at(ids[i] as usize);
                 z_min = z_min
                     .min(m.from_model_mm[2] - stock.min_mm[2])
                     .min(m.to_model_mm[2] - stock.min_mm[2]);
@@ -2036,8 +2083,10 @@ impl SparseMaterial {
             let axis = run.axis;
             let transverse = 1 - axis;
             let pass = &ids[run.begin..run.end];
-            let a = segments[pass[0] as usize].from_model_mm;
-            let b = segments[*pass.last().unwrap() as usize].to_model_mm;
+            let a = segments.segment_at(pass[0] as usize).from_model_mm;
+            let b = segments
+                .segment_at(*pass.last().unwrap() as usize)
+                .to_model_mm;
             let scale = a
                 .iter()
                 .chain(b.iter())
@@ -2061,7 +2110,7 @@ impl SparseMaterial {
                         return Err("Calculo final cancelado".into());
                     }
                     self.apply_profiled_region(
-                        &segments[id as usize],
+                        &segments.segment_at(id as usize),
                         0.0,
                         1.0,
                         None,
@@ -2086,7 +2135,7 @@ impl SparseMaterial {
                     if cancel.load(Ordering::Relaxed) {
                         return Err("Calculo final cancelado".into());
                     }
-                    let m = &segments[id as usize];
+                    let m = &segments.segment_at(id as usize);
                     let a = m.from_model_mm;
                     let b: [f64; 3] = std::array::from_fn(|j| a[j] + (m.to_model_mm[j] - a[j]));
                     let z = (a[2] - stock.min_mm[2]).min(b[2] - stock.min_mm[2]);
@@ -2239,7 +2288,7 @@ impl SparseMaterial {
                                 return Err("Calculo final cancelado".into());
                             }
                             self.apply_profiled_region(
-                                &segments[id as usize],
+                                &segments.segment_at(id as usize),
                                 0.0,
                                 1.0,
                                 None,
@@ -2316,7 +2365,7 @@ impl SparseMaterial {
         &mut self,
         key: Key,
         ids: &[u32],
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         diag: &mut Option<FinalDiagnostics>,
         spatial: bool,
@@ -2330,9 +2379,9 @@ impl SparseMaterial {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Calculo final cancelado".into());
             }
-            let a = segments[id as usize].from_model_mm;
-            let b: [f64; 3] =
-                std::array::from_fn(|j| a[j] + (segments[id as usize].to_model_mm[j] - a[j]));
+            let segment = segments.segment_at(id as usize);
+            let a = segment.from_model_mm;
+            let b: [f64; 3] = std::array::from_fn(|j| a[j] + (segment.to_model_mm[j] - a[j]));
             entries.push(HfEntry {
                 id,
                 lo: std::array::from_fn(|j| a[j].min(b[j])),
@@ -2404,7 +2453,7 @@ impl SparseMaterial {
         id: usize,
         nodes: &[HfNode],
         entries: &[HfEntry],
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         key: Key,
         rect: SampleRect,
         radius: f64,
@@ -2503,7 +2552,7 @@ impl SparseMaterial {
                 let effective = (stats.effective_radius && scale < 1e100 && guard.is_finite())
                     .then_some((*top, guard));
                 self.apply_profiled_region(
-                    &segments[e.id as usize],
+                    &segments.segment_at(e.id as usize),
                     0.0,
                     1.0,
                     diag.as_mut(),
@@ -2549,7 +2598,7 @@ impl SparseMaterial {
     fn apply_operation_with_cutter_progress(
         &mut self,
         cutter: CutterSpec,
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         cancel: &AtomicBool,
         progress: &dyn SweepProgress,
     ) -> Result<(), String> {
@@ -2560,7 +2609,7 @@ impl SparseMaterial {
         {
             return Err("El material de operaciones no admite historial NC activo".into());
         }
-        if segments.len() > MAX_SIM_MOVES {
+        if segments.segment_count() > MAX_SIM_MOVES {
             return Err("La operacion excede el limite de movimientos".into());
         }
         progress.store(0, Ordering::Relaxed);
@@ -2578,7 +2627,7 @@ impl SparseMaterial {
         operation_config.cutter = cutter;
         let previous_bytes = self.tiles.len().saturating_mul(TILE_BYTES);
         let scratch_mib = self.budget_bytes().saturating_sub(previous_bytes) / (1024 * 1024);
-        if segments.len() >= HF_MIN_AUTO_MOVES && scratch_mib > 0 {
+        if segments.segment_count() >= HF_MIN_AUTO_MOVES && scratch_mib > 0 {
             let mut envelope_config = operation_config;
             envelope_config.height_budget_mib = scratch_mib;
             let mut envelope = Self::new(envelope_config)?;
@@ -2617,11 +2666,11 @@ impl SparseMaterial {
             replayed_moves: 0,
             operation_mode: true,
         };
-        for (index, segment) in segments.iter().enumerate() {
+        for (index, segment) in segments.segment_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Operacion cancelada".into());
             }
-            candidate.apply(segment, 0.0, 1.0)?;
+            candidate.apply(&segment, 0.0, 1.0)?;
             if (index + 1) % 64 == 0 {
                 candidate.check_operation_budget(self)?;
             }
@@ -2731,7 +2780,7 @@ impl SparseMaterial {
             return Err("Calculo final cancelado".into());
         }
         let segments = program.segments();
-        if segments.len() > MAX_SIM_MOVES {
+        if segments.segment_count() > MAX_SIM_MOVES {
             return Err("El programa NC excede el limite de movimientos".into());
         }
         // Defensive validation before any sweep, even though MaterialProgram
@@ -2743,14 +2792,14 @@ impl SparseMaterial {
             }
             if interval.range.start != end
                 || interval.range.end <= end
-                || interval.range.end > segments.len()
+                || interval.range.end > segments.segment_count()
             {
                 return Err("Intervalos de herramienta NC invalidos".into());
             }
             interval.cutter.validate()?;
             end = interval.range.end;
         }
-        if end != segments.len() {
+        if end != segments.segment_count() {
             return Err("Intervalos de herramienta NC incompletos".into());
         }
         let mut candidate = Self::new(self.config)?;
@@ -2767,12 +2816,17 @@ impl SparseMaterial {
             };
             candidate.apply_operation_with_cutter_progress(
                 interval.cutter,
-                &segments[interval.range.clone()],
+                segments
+                    .range(interval.range.clone())
+                    .ok_or("Intervalo NC fuera de rango")?,
                 cancel,
                 &interval_progress,
             )?;
             progress.store(
-                interval.range.end.min(segments.len().saturating_sub(1)),
+                interval
+                    .range
+                    .end
+                    .min(segments.segment_count().saturating_sub(1)),
                 Ordering::Relaxed,
             );
         }
@@ -2781,10 +2835,10 @@ impl SparseMaterial {
         }
         candidate.trim_snapshots()?;
         candidate.operation_mode = true;
-        candidate.cursor = segments.len() as f64;
-        candidate.replayed_moves = segments.len();
+        candidate.cursor = segments.segment_count() as f64;
+        candidate.replayed_moves = segments.segment_count();
         *self = candidate;
-        progress.store(segments.len(), Ordering::Relaxed);
+        progress.store(segments.segment_count(), Ordering::Relaxed);
         Ok(())
     }
 
@@ -3473,7 +3527,11 @@ impl SparseMaterial {
             .operation_range(operation)
             .ok_or("Operacion NC fuera de rango")?;
         self.seek_impl(
-            &program.0.segments()[range.clone()],
+            program
+                .0
+                .segments()
+                .range(range.clone())
+                .ok_or("Operacion NC fuera de rango")?,
             target,
             false,
             Some((program, range.start)),
@@ -3498,7 +3556,7 @@ impl SparseMaterial {
 
     fn seek_impl(
         &mut self,
-        segments: &[CutSegment],
+        segments: impl SegmentRead,
         target: f64,
         validate_all: bool,
         program: Option<(&ValidatedPlaybackProgram, usize)>,
@@ -3506,9 +3564,9 @@ impl SparseMaterial {
         if self.operation_mode {
             return Err("El material de operaciones no admite reproduccion NC".into());
         }
-        if segments.len() > MAX_SIM_MOVES
+        if segments.segment_count() > MAX_SIM_MOVES
             || !target.is_finite()
-            || !(0.0..=segments.len() as f64).contains(&target)
+            || !(0.0..=segments.segment_count() as f64).contains(&target)
         {
             return Err("Posicion de reproduccion NC invalida".into());
         }
@@ -3559,19 +3617,19 @@ impl SparseMaterial {
                 0.0
             };
             let cutter = program.and_then(|(p, offset)| p.cutter_at((index + offset) as f64));
-            self.apply_playback_move(&segments[index], start, 1.0, cutter)?;
+            self.apply_playback_move(&segments.segment_at(index), start, 1.0, cutter)?;
             if (index + 1) % self.config.checkpoint_every == 0 {
                 self.remember(index + 1)?;
             }
         }
-        if fraction > 0.0 && completed < segments.len() {
+        if fraction > 0.0 && completed < segments.segment_count() {
             let start = if forward && completed == baseline {
                 self.cursor.fract()
             } else {
                 0.0
             };
             let cutter = program.and_then(|(p, offset)| p.cutter_at((completed + offset) as f64));
-            self.apply_playback_move(&segments[completed], start, fraction, cutter)?;
+            self.apply_playback_move(&segments.segment_at(completed), start, fraction, cutter)?;
         }
         self.cursor = target;
         if rewinding {
@@ -5376,7 +5434,7 @@ mod tests {
         {
             reference.config.cutter = cutter;
             reference
-                .apply_profiled(m, 0.0, 1.0, None, false, false)
+                .apply_profiled(&m, 0.0, 1.0, None, false, false)
                 .unwrap();
         }
         assert_eq!(actual.height_fingerprint(), reference.height_fingerprint());
@@ -5389,7 +5447,7 @@ mod tests {
         assert_eq!(actual.stats().cursor, 4.0);
         assert_eq!(actual.stats().replayed_moves, 4);
         assert!(actual.snapshots.is_empty());
-        assert!(actual.seek(p.segments(), 0.0).is_err());
+        assert!(actual.seek_impl(p.segments(), 0.0, true, None).is_err());
         assert!(!actual.take_dirty_regions().is_empty());
     }
 
@@ -5411,10 +5469,74 @@ mod tests {
             .calculate_final_program(&p, &cancel, &progress)
             .unwrap();
         reference
-            .calculate_final(p.segments(), &cancel, &progress)
+            .calculate_final_progress(&p.segments().iter().collect::<Vec<_>>(), &cancel, &progress)
             .unwrap();
         assert_eq!(actual.height_fingerprint(), reference.height_fingerprint());
         assert_eq!(progress.load(Ordering::Relaxed), 80);
+    }
+
+    #[test]
+    fn compact_nc_matches_raw_sweep_and_fractional_playback() {
+        use crate::cam_geometry::tool_profile::CutterGeometry;
+        use std::fmt::Write;
+        let mut cfg = config(
+            CutterShape::Profile(CutterGeometry::ConicalBall {
+                diameter_model: 2.0,
+                tip_sphere_radius_model: 0.1,
+                included_angle_deg: 9.0,
+            }),
+            0.25,
+        );
+        cfg.cutter.cutting_length_mm = 30.0;
+        let mut nc = String::from("G21\nG90\nG94\nS8000 M3\nF600\n");
+        for i in 1..=128 {
+            writeln!(&mut nc, "G1 X{:.3}", 2.0 + i as f64 * 0.125).unwrap();
+        }
+        nc.push_str("M5\nM30\n");
+        let p = Arc::new(multi_nc_program(
+            &nc,
+            [2.0, 5.0, 3.0],
+            &[],
+            Some(cfg.cutter),
+        ));
+        let packed = p.segments();
+        let raw = packed.iter().collect::<Vec<_>>();
+        assert_eq!(packed.payload_bytes(), 128 * 32);
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut reference = SparseMaterial::new(cfg).unwrap();
+        reference
+            .calculate_final_sequential(&raw, &cancel, &progress)
+            .unwrap();
+        let mut sequential = SparseMaterial::new(cfg).unwrap();
+        sequential
+            .calculate_final_sequential(packed, &cancel, &progress)
+            .unwrap();
+        assert_eq!(
+            reference.height_fingerprint(),
+            sequential.height_fingerprint()
+        );
+        for (hybrid, workers) in [(false, 1), (true, 2)] {
+            let mut a = SparseMaterial::new(cfg).unwrap();
+            let mut b = SparseMaterial::new(cfg).unwrap();
+            a.calculate_final_tiled_experiment(
+                &raw, &cancel, &progress, true, workers, hybrid, false,
+            )
+            .unwrap();
+            b.calculate_final_tiled_experiment(
+                packed, &cancel, &progress, true, workers, hybrid, false,
+            )
+            .unwrap();
+            assert_eq!(a.height_fingerprint(), b.height_fingerprint());
+        }
+        let validated = ValidatedPlaybackProgram::new(p.clone()).unwrap();
+        let mut a = SparseMaterial::new(cfg).unwrap();
+        let mut b = SparseMaterial::new(cfg).unwrap();
+        for target in [12.5, 80., 17.25, 0., 128.] {
+            a.seek(&raw, target).unwrap();
+            b.seek_program(&validated, target).unwrap();
+            assert_eq!(a.height_fingerprint(), b.height_fingerprint());
+        }
     }
 
     #[test]
@@ -5622,7 +5744,7 @@ mod tests {
                 } else {
                     ball
                 };
-                reference.apply(motion, 0., fraction).unwrap();
+                reference.apply(&motion, 0., fraction).unwrap();
             }
             for y in 0..actual.cells[1] {
                 for x in 0..actual.cells[0] {

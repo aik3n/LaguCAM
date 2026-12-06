@@ -93,7 +93,13 @@ fn material_cache_keys(
             }
             hash.update(format!("{:?}", interval.cutter).as_bytes());
             hash.update(((end - start) as u64).to_le_bytes());
-            for (offset, movement) in program.segments()[start..end].iter().enumerate() {
+            for (offset, movement) in program
+                .segments()
+                .range(start..end)
+                .ok_or("Intervalo NC fuera de rango")?
+                .iter()
+                .enumerate()
+            {
                 if offset % 4096 == 0 {
                     work.check()?;
                 }
@@ -915,7 +921,7 @@ impl PreparedSimulation {
                 batch.program.segments().len(),
                 batch.program.operation_count(),
                 earlier,
-                std::mem::size_of_val(batch.program.segments()),
+                batch.program.segments().payload_bytes(),
             )
         });
         let accounted = text_bytes
