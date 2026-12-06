@@ -185,6 +185,7 @@ struct App {
     nc_batch_export: cam_combined_nc::NcBatchExportUi,
     nc_playback_ui: nc_playback_ui::NcPlaybackUi,
     cam: cam_session::CamSession,
+    operation_editor: operation_editor::OperationEditor,
     test_parallel: test_parallel::TestParallelPanel,
     pending_cam_command: Option<project_ui::OperationCommand>,
     batch_calculation: Option<cam_batch::BatchCalculation>,
@@ -265,6 +266,7 @@ impl App {
             nc_batch_export: cam_combined_nc::NcBatchExportUi::default(),
             nc_playback_ui: nc_playback_ui::NcPlaybackUi::default(),
             cam: cam_session::CamSession::default(),
+            operation_editor: operation_editor::OperationEditor::default(),
             test_parallel: test_parallel::TestParallelPanel::default(),
             pending_cam_command: None,
             batch_calculation: None,
@@ -336,6 +338,7 @@ impl App {
         self.pivot_press = PivotPress::default();
         self.opening_project = opening;
         self.cam.clear_source();
+        self.operation_editor.clear_source();
         self.test_parallel.clear_source();
         self.pending_cam_command = None;
         self.batch_calculation = None;
@@ -620,6 +623,7 @@ impl App {
         match action {
             FileAction::New => {
                 self.cam.clear_source();
+                self.operation_editor.clear_source();
                 self.test_parallel.clear_source();
                 self.pending_cam_command = None;
                 self.batch_calculation = None;
@@ -723,6 +727,7 @@ impl App {
             let Some(mut stl_path) = doc.resolve_stl(&path) else {
                 let restored = doc.state.restore(String::new(), None)?;
                 self.cam.clear_source();
+                self.operation_editor.clear_source();
                 self.test_parallel.clear_source();
                 self.pending_cam_command = None;
                 self.batch_calculation = None;
@@ -2099,7 +2104,7 @@ impl eframe::App for App {
         {
             use project::operations::remap_index_after_move;
             self.cam.operation_moved(from, to);
-            self.test_parallel.operation_moved(from, to);
+            self.operation_editor.operation_moved(from, to);
             if let Some(batch) = self.batch_calculation.as_mut() {
                 batch.remap_after_move(from, to);
             }
@@ -2142,15 +2147,13 @@ impl eframe::App for App {
             }
         }
         if let Some(index) = self.panels.take_edit_operation() {
-            self.test_parallel.open_editor(index, &self.project);
+            self.operation_editor.open_editor(index, &self.project);
         }
-        self.test_parallel.show_editor(
+        self.operation_editor.show_editor(
             &mut self.cam,
             ui.ctx(),
             &mut self.project,
-            self.current_stl_path.as_deref(),
             &self.tool_library,
-            enabled,
         );
         if open_docked || open_floating {
             self.file_dialog(ui.ctx().clone());
