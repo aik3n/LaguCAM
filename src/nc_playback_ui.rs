@@ -2615,11 +2615,18 @@ impl NcPlaybackUi {
                                     {
                                         close = true;
                                     }
+                                    // Preparacion progresiva: mismo espacio con o sin trabajo.
+                                    if preparing && self.compact_progressive {
+                                        ui.add(egui::Spinner::new().size(16.0));
+                                    } else {
+                                        let _ = ui.allocate_space(egui::vec2(16.0, 16.0));
+                                    }
                                 },
                             );
                         });
                         // Una sola indicacion de progreso, en el panel que posee la tarea.
                         if !self.material_calculation_running()
+                            && !(preparing && self.compact_progressive)
                             && let Some((label, fraction)) = self.processing_progress()
                         {
                             ui.horizontal(|ui| {
