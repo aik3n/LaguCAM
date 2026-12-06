@@ -105,16 +105,62 @@ mod material_requirement_tests {
 
 /// Detalles tipados; el resultado comun no depende de campos del raster.
 /// Despacho estatico: al incorporar otra estrategia se amplian las variantes.
+#[derive(Clone, Debug)]
+pub(crate) struct RoughingResultDetails {
+    pub(crate) geometry_step_mm: Option<f64>,
+    pub(crate) skipped_interior: usize,
+    pub(crate) elapsed_seconds: f64,
+}
+
+impl RoughingResultDetails {
+    pub(crate) fn full_text(&self) -> String {
+        format!(
+            "[CAM ROUGHING] engine={} geometry_step_mm={:?} skipped_interior={} total_s={:.6}",
+            if self.geometry_step_mm.is_some() {
+                "Z-grid"
+            } else {
+                "BVH"
+            },
+            self.geometry_step_mm,
+            self.skipped_interior,
+            self.elapsed_seconds
+        )
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum StrategyResultDetails {
     Parallel(parallel::result::ParallelResultDetails),
+    #[allow(dead_code, reason = "Pendiente de conectar el worker de desbaste")]
+    Roughing(RoughingResultDetails),
 }
 
 impl StrategyResultDetails {
-    /// Solo para los consumidores que conocen la estrategia paralelo.
-    pub(crate) fn parallel(&self) -> &parallel::result::ParallelResultDetails {
+    pub(crate) fn parallel(&self) -> Option<&parallel::result::ParallelResultDetails> {
         match self {
-            Self::Parallel(details) => details,
+            Self::Parallel(details) => Some(details),
+            Self::Roughing(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod roughing_result_tests {
+    use super::*;
+
+    #[test]
+    fn roughing_does_not_expose_parallel_details() {
+        let details = RoughingResultDetails {
+            geometry_step_mm: Some(0.25),
+            skipped_interior: 3,
+            elapsed_seconds: 1.0,
+        };
+        assert!(details.full_text().contains("skipped_interior=3"));
+        assert!(details.full_text().contains("engine=Z-grid"));
+        assert!(
+            StrategyResultDetails::Roughing(details)
+                .parallel()
+                .is_none()
+        );
     }
 }

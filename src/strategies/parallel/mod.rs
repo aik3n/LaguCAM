@@ -752,7 +752,9 @@ fn compute_with_workers_cached(
         format!("{cache_diagnostics}\n{engine_diagnostics}\n{contact_diagnostics}"),
     )?;
     eprintln!("{}", calculation_report.perf_text());
-    let StrategyResultDetails::Parallel(details) = &mut outcome.details;
+    let StrategyResultDetails::Parallel(details) = &mut outcome.details else {
+        return Err("Resultado inesperado: se esperaba acabado paralelo".into());
+    };
     details.calculation_report = Some(calculation_report);
     Ok(outcome)
 }
@@ -1106,7 +1108,9 @@ fn compute_zgrid(
         diagnostics,
     )?;
     eprintln!("{}", calculation_report.perf_text());
-    let StrategyResultDetails::Parallel(details) = &mut outcome.details;
+    let StrategyResultDetails::Parallel(details) = &mut outcome.details else {
+        return Err("Resultado inesperado: se esperaba acabado paralelo".into());
+    };
     details.calculation_report = Some(calculation_report);
     Ok(outcome)
 }
@@ -1488,15 +1492,45 @@ mod operation_to_solver_tests {
             )
             .unwrap();
             // El mismo contacto debe atravesar la conversión a trayectoria sin cambiar Z.
-            let nominal_z = original.details.parallel().toolpath.segments[0].points[0][2];
-            let roughing_z = roughing.details.parallel().toolpath.segments[0].points[0][2];
+            let nominal_z = original
+                .details
+                .parallel()
+                .expect("Resultado de acabado paralelo")
+                .toolpath
+                .segments[0]
+                .points[0][2];
+            let roughing_z = roughing
+                .details
+                .parallel()
+                .expect("Resultado de acabado paralelo")
+                .toolpath
+                .segments[0]
+                .points[0][2];
             assert_eq!(
-                roughing.details.parallel().toolpath.raster_passes,
-                roughing.details.parallel().lines_count
+                roughing
+                    .details
+                    .parallel()
+                    .expect("Resultado de acabado paralelo")
+                    .toolpath
+                    .raster_passes,
+                roughing
+                    .details
+                    .parallel()
+                    .expect("Resultado de acabado paralelo")
+                    .lines_count
             );
             assert_eq!(
-                roughing.details.parallel().toolpath.samples_per_pass,
-                roughing.details.parallel().samples_per_line
+                roughing
+                    .details
+                    .parallel()
+                    .expect("Resultado de acabado paralelo")
+                    .toolpath
+                    .samples_per_pass,
+                roughing
+                    .details
+                    .parallel()
+                    .expect("Resultado de acabado paralelo")
+                    .samples_per_line
             );
             assert!((nominal_z - 5.0).abs() <= 1.0e-6, "{cutter:?}: {nominal_z}");
             assert!(
@@ -1632,18 +1666,33 @@ mod raster_pipeline_tests {
                 1,
             )
             .unwrap();
-            assert_eq!(result.details.parallel().contacts, plan.total());
+            assert_eq!(
+                result
+                    .details
+                    .parallel()
+                    .expect("Resultado de acabado paralelo")
+                    .contacts,
+                plan.total()
+            );
             assert_eq!(progress.load(Ordering::Relaxed), plan.total());
             let report = result
                 .details
                 .parallel()
+                .expect("Resultado de acabado paralelo")
                 .calculation_report
                 .as_ref()
                 .unwrap();
             assert_eq!(report.engine(), "Z-grid");
             assert_eq!(report.workers, 1);
             assert_eq!(report.queries, plan.total());
-            assert_eq!(report.hits, result.details.parallel().contacts);
+            assert_eq!(
+                report.hits,
+                result
+                    .details
+                    .parallel()
+                    .expect("Resultado de acabado paralelo")
+                    .contacts
+            );
             let text = report.full_text();
             for key in [
                 "[CAM PARAMETERS]",
@@ -1659,6 +1708,7 @@ mod raster_pipeline_tests {
                 result
                     .details
                     .parallel()
+                    .expect("Resultado de acabado paralelo")
                     .toolpath
                     .segments
                     .iter()
@@ -1714,11 +1764,19 @@ mod raster_pipeline_tests {
                         1,
                     )
                     .unwrap();
-                    assert_eq!(result.details.parallel().contacts, configured.total());
+                    assert_eq!(
+                        result
+                            .details
+                            .parallel()
+                            .expect("Resultado de acabado paralelo")
+                            .contacts,
+                        configured.total()
+                    );
                     assert!(
                         result
                             .details
                             .parallel()
+                            .expect("Resultado de acabado paralelo")
                             .toolpath
                             .segments
                             .iter()
@@ -1822,18 +1880,43 @@ mod raster_pipeline_tests {
                         8,
                     )
                     .unwrap();
-                    assert_eq!(a.details.parallel().toolpath, b.details.parallel().toolpath);
+                    assert_eq!(
+                        a.details
+                            .parallel()
+                            .expect("Resultado de acabado paralelo")
+                            .toolpath,
+                        b.details
+                            .parallel()
+                            .expect("Resultado de acabado paralelo")
+                            .toolpath
+                    );
                     assert_eq!(a.linked, b.linked);
-                    assert_eq!(a.details.parallel().contacts, b.details.parallel().contacts);
+                    assert_eq!(
+                        a.details
+                            .parallel()
+                            .expect("Resultado de acabado paralelo")
+                            .contacts,
+                        b.details
+                            .parallel()
+                            .expect("Resultado de acabado paralelo")
+                            .contacts
+                    );
                     assert_eq!(p1.load(Ordering::Relaxed), plan.total());
                     assert_eq!(p8.load(Ordering::Relaxed), plan.total());
                     for (x, y) in a
                         .details
                         .parallel()
+                        .expect("Resultado de acabado paralelo")
                         .toolpath
                         .segments
                         .iter()
-                        .zip(&b.details.parallel().toolpath.segments)
+                        .zip(
+                            &b.details
+                                .parallel()
+                                .expect("Resultado de acabado paralelo")
+                                .toolpath
+                                .segments,
+                        )
                     {
                         for (p, q) in x.points.iter().zip(&y.points) {
                             assert_eq!(p.map(f64::to_bits), q.map(f64::to_bits));
@@ -1921,22 +2004,48 @@ mod raster_pipeline_tests {
                     2,
                 )
                 .unwrap();
-                assert_eq!(a.details.parallel().toolpath, b.details.parallel().toolpath);
+                assert_eq!(
+                    a.details
+                        .parallel()
+                        .expect("Resultado de acabado paralelo")
+                        .toolpath,
+                    b.details
+                        .parallel()
+                        .expect("Resultado de acabado paralelo")
+                        .toolpath
+                );
                 assert_eq!(a.linked, b.linked);
-                assert_eq!(a.details.parallel().contacts, b.details.parallel().contacts);
+                assert_eq!(
+                    a.details
+                        .parallel()
+                        .expect("Resultado de acabado paralelo")
+                        .contacts,
+                    b.details
+                        .parallel()
+                        .expect("Resultado de acabado paralelo")
+                        .contacts
+                );
                 assert_eq!(p1.load(Ordering::Relaxed), plan.total());
                 assert_eq!(p2.load(Ordering::Relaxed), plan.total());
                 for (outcome, workers) in [(&a, 1usize), (&b, 2usize)] {
                     let report = outcome
                         .details
                         .parallel()
+                        .expect("Resultado de acabado paralelo")
                         .calculation_report
                         .as_ref()
                         .unwrap();
                     assert_eq!(report.engine(), "BVH");
                     assert_eq!(report.workers, workers);
                     assert_eq!(report.queries, plan.total());
-                    assert_eq!(report.hits, outcome.details.parallel().contacts);
+                    assert_eq!(
+                        report.hits,
+                        outcome
+                            .details
+                            .parallel()
+                            .expect("Resultado de acabado paralelo")
+                            .contacts
+                    );
                     let text = report.full_text();
                     for key in [
                         "[CAM PARAMETERS]",
@@ -1951,10 +2060,17 @@ mod raster_pipeline_tests {
                 for (x, y) in a
                     .details
                     .parallel()
+                    .expect("Resultado de acabado paralelo")
                     .toolpath
                     .segments
                     .iter()
-                    .zip(&b.details.parallel().toolpath.segments)
+                    .zip(
+                        &b.details
+                            .parallel()
+                            .expect("Resultado de acabado paralelo")
+                            .toolpath
+                            .segments,
+                    )
                 {
                     for (p, q) in x.points.iter().zip(&y.points) {
                         assert_eq!(p.map(f64::to_bits), q.map(f64::to_bits));
@@ -2030,24 +2146,87 @@ mod raster_pipeline_tests {
         )
         .unwrap();
         assert_eq!(
-            normal.details.parallel().contacts,
-            alternating.details.parallel().contacts
+            normal
+                .details
+                .parallel()
+                .expect("Resultado de acabado paralelo")
+                .contacts,
+            alternating
+                .details
+                .parallel()
+                .expect("Resultado de acabado paralelo")
+                .contacts
         );
-        assert_eq!(normal.details.parallel().contacts, 4);
-        assert_eq!(normal.details.parallel().toolpath.segments.len(), 2);
-        assert_eq!(alternating.details.parallel().toolpath.segments.len(), 2);
         assert_eq!(
-            normal.details.parallel().toolpath.segments[0].points,
-            alternating.details.parallel().toolpath.segments[0].points
+            normal
+                .details
+                .parallel()
+                .expect("Resultado de acabado paralelo")
+                .contacts,
+            4
         );
-        let forward = &normal.details.parallel().toolpath.segments[1].points;
-        let backwards = &alternating.details.parallel().toolpath.segments[1].points;
+        assert_eq!(
+            normal
+                .details
+                .parallel()
+                .expect("Resultado de acabado paralelo")
+                .toolpath
+                .segments
+                .len(),
+            2
+        );
+        assert_eq!(
+            alternating
+                .details
+                .parallel()
+                .expect("Resultado de acabado paralelo")
+                .toolpath
+                .segments
+                .len(),
+            2
+        );
+        assert_eq!(
+            normal
+                .details
+                .parallel()
+                .expect("Resultado de acabado paralelo")
+                .toolpath
+                .segments[0]
+                .points,
+            alternating
+                .details
+                .parallel()
+                .expect("Resultado de acabado paralelo")
+                .toolpath
+                .segments[0]
+                .points
+        );
+        let forward = &normal
+            .details
+            .parallel()
+            .expect("Resultado de acabado paralelo")
+            .toolpath
+            .segments[1]
+            .points;
+        let backwards = &alternating
+            .details
+            .parallel()
+            .expect("Resultado de acabado paralelo")
+            .toolpath
+            .segments[1]
+            .points;
         assert_eq!(
             backwards,
             &forward.iter().copied().rev().collect::<Vec<_>>()
         );
         assert_eq!(
-            alternating.details.parallel().toolpath.segments[1].first_sample,
+            alternating
+                .details
+                .parallel()
+                .expect("Resultado de acabado paralelo")
+                .toolpath
+                .segments[1]
+                .first_sample,
             1
         );
         assert!(

@@ -11,8 +11,6 @@ use crate::cam_session::validation_operation_status;
 use crate::operation_editor::OperationEditor;
 use crate::operation_editor::validation_label;
 #[cfg(test)]
-use crate::strategies::StrategyResultDetails;
-#[cfg(test)]
 use crate::strategies::parallel::params::ParallelTestParameters as Parameters;
 use crate::strategies::parallel::result::ParallelCalculationReport;
 #[cfg(test)]
@@ -20,6 +18,7 @@ use crate::strategies::parallel::result::ParallelResultDetails;
 use crate::strategies::parallel::{
     CAM_PHASES, SamplingPlan, compute_cached, ensure_geometry_supported,
 };
+use crate::strategies::{RoughingResultDetails, StrategyResultDetails};
 
 #[cfg(test)]
 use crate::stl::Bounds;
@@ -60,10 +59,24 @@ use std::{
 // Solo visualizacion: nunca modifica los contactos ni los movimientos NC.
 const CAM_PREVIEW_MOVE_BUDGET: usize = 50_000;
 
+enum CamReportDetails {
+    Parallel(ParallelCalculationReport),
+    Roughing(RoughingResultDetails),
+}
+
+impl CamReportDetails {
+    fn full_text(&self) -> String {
+        match self {
+            Self::Parallel(report) => report.full_text(),
+            Self::Roughing(report) => report.full_text(),
+        }
+    }
+}
+
 struct NamedCamReport {
     operation: String,
     validation: String,
-    report: ParallelCalculationReport,
+    report: CamReportDetails,
 }
 
 impl NamedCamReport {
@@ -208,7 +221,38 @@ impl TestParallelPanel {
             .first()
             .map(|issue| format!(" Detalle: {}", issue.detail))
             .unwrap_or_default();
-        let details = outcome.details.parallel();
+        let Some(details) = outcome.details.parallel() else {
+            let StrategyResultDetails::Roughing(details) = &outcome.details else {
+                unreachable!()
+            };
+            let message = format!(
+                "Desbaste: {} movimientos de corte, {} tramos interiores omitidos. Validacion: {}.{}",
+                outcome.validation.cutting_moves,
+                details.skipped_interior,
+                validation_label(&outcome.validation),
+                first_issue
+            );
+            let report = CamReportDetails::Roughing(details.clone());
+            if self.report_group_pending {
+                self.last_reports.clear();
+                self.report_group_pending = false;
+            }
+            let operation = project
+                .operations
+                .items
+                .get(index)
+                .map_or_else(|| format!("Operación {}", index + 1), |op| op.name.clone());
+            self.last_reports.push(NamedCamReport {
+                operation,
+                validation: format!("{}{}", validation_label(&outcome.validation), first_issue),
+                report,
+            });
+            self.operation_report = None;
+            self.report_open = show_report;
+            self.report_copied = false;
+            cam.set_message(message);
+            return;
+        };
         let message = format!(
             "{} pasadas, {} puntos por pasada, {} contactos. {}. Aproximacion Z={:.3}, despeje Z={:.3}. Validacion: {}.{}",
             details.lines_count,
@@ -233,7 +277,7 @@ impl TestParallelPanel {
             self.last_reports.push(NamedCamReport {
                 operation,
                 validation: format!("{}{}", validation_label(&outcome.validation), first_issue),
-                report,
+                report: CamReportDetails::Parallel(report),
             });
             self.operation_report = None;
             self.report_open = show_report;
@@ -272,13 +316,16 @@ impl TestParallelPanel {
             .results()
             .get(&index)
             .ok_or("No hay resumen vigente para esta operacion")?;
-        let report = outcome
-            .details
-            .parallel()
-            .calculation_report
-            .as_ref()
-            .cloned()
-            .ok_or("No hay resumen para esta operacion")?;
+        let report = match &outcome.details {
+            StrategyResultDetails::Parallel(details) => CamReportDetails::Parallel(
+                details
+                    .calculation_report
+                    .as_ref()
+                    .cloned()
+                    .ok_or("No hay resumen para esta operacion")?,
+            ),
+            StrategyResultDetails::Roughing(details) => CamReportDetails::Roughing(details.clone()),
+        };
         let first_issue = outcome
             .validation
             .issues
@@ -325,7 +372,30 @@ impl TestParallelPanel {
                     .show(ui, |ui| {
                         for (i, entry) in entries.iter().enumerate() {
                             ui.push_id(i, |ui| {
-                                let r = &entry.report;
+                                let r = match &entry.report {
+                                    CamReportDetails::Parallel(r) => r,
+                                    CamReportDetails::Roughing(r) => {
+                                        ui.strong(entry.operation.as_str());
+                                        ui.heading(format!("{:.2} s", r.elapsed_seconds));
+                                        ui.label(format!(
+                                            "Motor: {}",
+                                            if r.geometry_step_mm.is_some() {
+                                                "Z-grid"
+                                            } else {
+                                                "BVH"
+                                            }
+                                        ));
+                                        ui.label(format!(
+                                            "Tramos interiores omitidos: {}",
+                                            r.skipped_interior
+                                        ));
+                                        ui.label(entry.validation.as_str());
+                                        ui.collapsing("Detalles técnicos", |ui| {
+                                            ui.monospace(entry.full_text());
+                                        });
+                                        return;
+                                    }
+                                };
                                 let t = &r.timings;
                                 ui.strong(entry.operation.as_str());
                                 ui.heading(format!("{:.2} s", t.total));
@@ -1026,7 +1096,10 @@ mod validation_integration_tests {
                 .iter()
                 .any(|x| x.move_index == Some(0))
         );
-        assert_eq!(result.details.parallel().toolpath.contact_points, 2);
+        assert_eq!(
+            result.details.parallel().unwrap().toolpath.contact_points,
+            2
+        );
         assert_ne!(result.linked, untouched); // la alteracion proviene solo del test
     }
 
