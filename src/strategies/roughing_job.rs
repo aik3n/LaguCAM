@@ -1,6 +1,7 @@
 //! Adaptacion de desbaste a la ejecucion CAM comun, sin editor propio.
 use super::{
     RoughingResultDetails, StrategyResultDetails,
+    layers::LevelPlan,
     roughing_bvh::{self, RoughingBvhParams},
     roughing_params::RoughingParameters,
 };
@@ -79,10 +80,11 @@ pub(crate) fn start(
     };
     let triangles = model.triangles as usize;
     let size = model.size_bytes;
+    let (workspace, levels) = roughing_bvh::workspace_estimate(&p)?;
     let budget = cam
         .memory()
         .budget_bytes()?
-        .checked_sub(roughing_bvh::workspace_estimate(&p)?)
+        .checked_sub(workspace)
         .ok_or("Presupuesto insuficiente para las trayectorias de desbaste")?;
     if budget < 32 * MIB {
         return Err("Presupuesto insuficiente para la geometria de desbaste".into());
@@ -104,6 +106,7 @@ pub(crate) fn start(
                 size,
                 triangles,
                 &p,
+                levels,
                 conditions,
                 step,
                 affine,
@@ -132,6 +135,7 @@ fn calculate(
     size: u64,
     triangles: usize,
     p: &RoughingBvhParams,
+    levels: LevelPlan,
     conditions: CuttingConditions,
     step: Option<f64>,
     affine: Option<GeometryAffine>,
@@ -168,7 +172,7 @@ fn calculate(
             .checked_sub(source.grid().bytes())
             .ok_or("Presupuesto de kernel insuficiente")?;
         prepared();
-        let plan = roughing_bvh::compute_zgrid(source.grid(), p, kernel_budget, cancel)?;
+        let plan = roughing_bvh::compute_zgrid(source.grid(), p, levels, kernel_budget, cancel)?;
         source.check_source()?;
         (plan, CachedSource::Grid(source))
     } else {
@@ -199,7 +203,7 @@ fn calculate(
             return Err("El STL no coincide con el modelo abierto".into());
         }
         prepared();
-        let plan = roughing_bvh::compute_bvh(&mut solver, p, cancel)?;
+        let plan = roughing_bvh::compute_bvh(&mut solver, p, levels, cancel)?;
         solver.release_read_cache();
         (plan, CachedSource::Bvh(solver, report))
     };

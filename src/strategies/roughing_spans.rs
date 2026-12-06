@@ -110,7 +110,7 @@ impl RowBounds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strategies::layers::descending_levels;
+    use crate::strategies::layers::LevelPlan;
 
     #[test]
     fn reuses_bounds_for_descending_levels_and_preserves_gaps() {
@@ -120,7 +120,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(values.next(), None);
-        let levels = descending_levels(0., -15., 5.).unwrap();
+        let levels: Vec<_> = LevelPlan::new(0., -15., 5.).unwrap().iter().collect();
         assert_eq!(row.spans_at(levels[0]).unwrap(), vec![[0., 5.]]);
         assert_eq!(
             row.spans_at(levels[1]).unwrap(),
@@ -329,7 +329,7 @@ pub(crate) struct LateralPlan {
     pub(crate) skipped_interior: usize,
 }
 
-/// Desbaste desde el bruto inicial. Los niveles se generan aqui para que no
+/// Desbaste desde el bruto inicial. El plan de niveles validado garantiza que no
 /// se pueda omitir una capa superior. Las filas deben compartir herramienta,
 /// direccion y dominio. Las consultas de RowBounds deben ser conservadoras.
 /// No acredita longitud de filo, fijaciones, mango ni redondeo del NC.
@@ -342,22 +342,20 @@ pub(crate) fn plan_lateral(
     stock_min: [f64; 3],
     stock_max: [f64; 3],
     model_top: f64,
-    bottom_z: f64,
-    stepdown: f64,
+    levels: super::layers::LevelPlan,
     gap: f64,
     approach_mm: f64,
     clearance_mm: f64,
     zigzag: bool,
 ) -> Result<LateralPlan, String> {
-    use super::layers::descending_levels;
     use cam_libre_visor::toolpath_links::{PlannedMove, PlannedMoveKind as K, PlannedToolpath};
     if stock_min
         .iter()
         .zip(stock_max)
         .any(|(a, b)| !a.is_finite() || !b.is_finite() || *a >= b)
         || !model_top.is_finite()
-        || !bottom_z.is_finite()
-        || bottom_z < stock_min[2]
+        || levels.top_z().to_bits() != stock_max[2].to_bits()
+        || levels.bottom_z() < stock_min[2]
         || !gap.is_finite()
         || gap <= 0.0
         || !approach_mm.is_finite()
@@ -379,8 +377,6 @@ pub(crate) fn plan_lateral(
     if !clearance_z.is_finite() || !(reference_z < approach_z && approach_z < clearance_z) {
         return Err("Alturas del plan lateral fuera de rango".into());
     }
-    let levels = descending_levels(stock_max[2], bottom_z, stepdown)
-        .map_err(|e| format!("Niveles de desbaste: {e:?}"))?;
     let mut moves = Vec::<PlannedMove>::new();
     let mut skipped_interior = 0usize;
     let mut pass_index = 0usize;
@@ -390,7 +386,7 @@ pub(crate) fn plan_lateral(
     let margin = (r + gap).next_up();
     let left = (stock_min[axis] - margin).next_down();
     let right = (stock_max[axis] + margin).next_up();
-    for z in levels {
+    for z in levels.iter() {
         for (i, row) in rows.iter().enumerate() {
             let spans = row.lateral_spans(stock_min, stock_max, z, gap, !zigzag || i % 2 == 0)?;
             skipped_interior = skipped_interior
@@ -472,7 +468,8 @@ mod lateral_plan_tests {
     const MIN: [f64; 3] = [0., 0., -10.];
     const MAX: [f64; 3] = [10., 10., 0.];
     fn plan(rows: &[RowBounds], bottom: f64, zigzag: bool) -> LateralPlan {
-        plan_lateral(rows, MIN, MAX, 0., bottom, 5., 1., 2., 5., zigzag).unwrap()
+        let levels = super::super::layers::LevelPlan::new(MAX[2], bottom, 5.).unwrap();
+        plan_lateral(rows, MIN, MAX, 0., levels, 1., 2., 5., zigzag).unwrap()
     }
     #[test]
     fn full_rows_descend_outside_and_alternate() {
@@ -555,6 +552,10 @@ mod lateral_plan_tests {
         assert!(p.validation.issues.iter().any(|issue| issue.code
             == cam_libre_visor::toolpath_validation::IssueCode::EmptyOperation
             && issue.severity == cam_libre_visor::toolpath_validation::Severity::Warning));
-        assert!(plan_lateral(&[], MIN, MAX, 0., -5., 5., 1., 2., 5., false).is_err());
+        let levels = super::super::layers::LevelPlan::new(MAX[2], -5., 5.).unwrap();
+        assert!(plan_lateral(&[], MIN, MAX, 0., levels, 1., 2., 5., false).is_err());
+        let mismatched = super::super::layers::LevelPlan::new(1., -5., 5.).unwrap();
+        let row = build_flat_row(&[-3., 13.], 5., true, 2., 0., |_| Ok(None)).unwrap();
+        assert!(plan_lateral(&[row], MIN, MAX, 0., mismatched, 1., 2., 5., false).is_err());
     }
 }

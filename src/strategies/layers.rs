@@ -9,74 +9,142 @@ pub(crate) enum LayerError {
     InvalidInput,
     TooManyLevels,
     ArithmeticRange,
-    InsufficientMemory,
 }
 
-/// Cotas descendentes desde `top_z` (excluida) hasta `bottom_z` (incluida).
-/// `stepdown` es positivo; el ultimo nivel puede ser parcial.
-/// No decide las cotas del bruto ni la profundidad admisible de la fresa.
-/// No acumula restas de coma flotante entre niveles.
-#[allow(
-    dead_code,
-    reason = "Se integrara en la estrategia de desbaste en D2/D3"
-)]
-pub(crate) fn descending_levels(
+/// Plan inmutable de cotas descendentes, sin almacenamiento por nivel.
+/// Excluye top_z e incluye bottom_z; conserva el calculo f64 original.
+/// La construccion valida la secuencia completa una sola vez, sin asignar memoria.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LevelPlan {
     top_z: f64,
     bottom_z: f64,
     stepdown: f64,
-) -> Result<Vec<f64>, LayerError> {
-    if !top_z.is_finite()
-        || !bottom_z.is_finite()
-        || !stepdown.is_finite()
-        || stepdown <= 0.0
-        || bottom_z > top_z
-    {
-        return Err(LayerError::InvalidInput);
-    }
-    if top_z == bottom_z {
-        return Ok(Vec::new());
-    }
-    let span = top_z - bottom_z;
-    if !span.is_finite() {
-        return Err(LayerError::ArithmeticRange);
-    }
-    let estimate = (span / stepdown).ceil().max(1.0);
-    if !estimate.is_finite() || estimate > MAX_LEVELS as f64 {
-        return Err(LayerError::TooManyLevels);
-    }
-    let mut levels = Vec::new();
-    levels
-        .try_reserve_exact(estimate as usize)
-        .map_err(|_| LayerError::InsufficientMemory)?;
-    let mut previous = top_z;
-    for i in 1..=MAX_LEVELS {
-        let distance = i as f64 * stepdown;
-        let z = if distance >= span {
-            bottom_z
-        } else {
-            (top_z - distance).max(bottom_z)
+    span: f64,
+    count: usize,
+}
+
+impl LevelPlan {
+    pub(crate) fn new(top_z: f64, bottom_z: f64, stepdown: f64) -> Result<Self, LayerError> {
+        if !top_z.is_finite()
+            || !bottom_z.is_finite()
+            || !stepdown.is_finite()
+            || stepdown <= 0.0
+            || bottom_z > top_z
+        {
+            return Err(LayerError::InvalidInput);
+        }
+        let span = top_z - bottom_z;
+        let mut plan = Self {
+            top_z,
+            bottom_z,
+            stepdown,
+            span,
+            count: 0,
         };
-        if !z.is_finite() || z >= previous {
+        if top_z == bottom_z {
+            return Ok(plan);
+        }
+        if !span.is_finite() {
             return Err(LayerError::ArithmeticRange);
         }
-        // Una reserva adicional puede ser necesaria por redondeo del cociente.
-        if levels.len() == levels.capacity() {
-            levels
-                .try_reserve(1)
-                .map_err(|_| LayerError::InsufficientMemory)?;
+        let estimate = (span / stepdown).ceil().max(1.0);
+        if !estimate.is_finite() || estimate > MAX_LEVELS as f64 {
+            return Err(LayerError::TooManyLevels);
         }
-        levels.push(z);
-        if z == bottom_z {
-            return Ok(levels);
+        // No usar ceil como longitud exacta: el redondeo puede adelantar o
+        // retrasar la ultima cota. Comprobar la misma secuencia que antes.
+        let mut previous = top_z;
+        for i in 1..=MAX_LEVELS {
+            let z = plan.z_at(i);
+            if !z.is_finite() || z >= previous {
+                return Err(LayerError::ArithmeticRange);
+            }
+            if z == bottom_z {
+                plan.count = i;
+                return Ok(plan);
+            }
+            previous = z;
         }
-        previous = z;
+        Err(LayerError::TooManyLevels)
     }
-    Err(LayerError::TooManyLevels)
+
+    fn z_at(self, i: usize) -> f64 {
+        let distance = i as f64 * self.stepdown;
+        if distance >= self.span {
+            self.bottom_z
+        } else {
+            (self.top_z - distance).max(self.bottom_z)
+        }
+    }
+
+    pub(crate) fn len(self) -> usize {
+        self.count
+    }
+    pub(crate) fn top_z(self) -> f64 {
+        self.top_z
+    }
+    pub(crate) fn bottom_z(self) -> f64 {
+        self.bottom_z
+    }
+
+    pub(crate) fn matches(self, top_z: f64, bottom_z: f64, stepdown: f64) -> bool {
+        self.top_z.to_bits() == top_z.to_bits()
+            && self.bottom_z.to_bits() == bottom_z.to_bits()
+            && self.stepdown.to_bits() == stepdown.to_bits()
+    }
+
+    /// Las cotas ya verificadas se reproducen con la misma formula, sin Vec.
+    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = f64> {
+        (0..self.count).map(move |i| self.z_at(i + 1))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn descending_levels(top: f64, bottom: f64, step: f64) -> Result<Vec<f64>, LayerError> {
+        LevelPlan::new(top, bottom, step).map(|p| p.iter().collect())
+    }
+
+    #[test]
+    fn immutable_plan_counts_and_replays_exact_levels() {
+        let cases = [
+            (0.0, -72.18, 6.0),
+            (7.25, -2.13, 0.37),
+            (0.0, -0.3, 0.1),
+            (100.0, -2.0, 0.125),
+            (12.0, 11.0, 5.0),
+            (12.0, 12.0, 5.0),
+            (1.0, -0.1, 0.1),
+            (10.0, 9.0, 0.3333333333333333),
+        ];
+        for (top, bottom, step) in cases {
+            let plan = LevelPlan::new(top, bottom, step).unwrap();
+            assert!(plan.matches(top, bottom, step));
+            assert!(!plan.matches(top, bottom, step * 2.0));
+            let mut reference = Vec::new();
+            if top != bottom {
+                let span = top - bottom;
+                for i in 1..=MAX_LEVELS {
+                    let distance = i as f64 * step;
+                    let z = if distance >= span {
+                        bottom
+                    } else {
+                        (top - distance).max(bottom)
+                    };
+                    reference.push(z.to_bits());
+                    if z == bottom {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(plan.len(), reference.len());
+            assert_eq!(plan.iter().len(), plan.len());
+            assert_eq!(plan.iter().map(f64::to_bits).collect::<Vec<_>>(), reference);
+            assert_eq!(plan.iter().map(f64::to_bits).collect::<Vec<_>>(), reference);
+        }
+    }
 
     #[test]
     fn partial_last_level() {

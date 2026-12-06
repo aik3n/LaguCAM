@@ -1,6 +1,9 @@
 //! Adaptadores de desbaste plano sobre geometria BVH o Z-grid ya preparada.
 //! Sin UI, cache de proyecto, postprocesado ni simulacion.
-use super::roughing_spans::{LateralPlan, build_flat_row, plan_lateral};
+use super::{
+    layers::LevelPlan,
+    roughing_spans::{LateralPlan, build_flat_row, plan_lateral},
+};
 use cam_libre_visor::cam_geometry::contact_solver::{ContactQuery, ContactSolver, CutterGeometry};
 use cam_libre_visor::cam_geometry::zgrid::{Grid, PhaseBank};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,7 +66,7 @@ fn coordinates(lo: f64, hi: f64, n: usize) -> Result<Vec<f64>, String> {
 
 /// Estimacion defensiva de memoria de filas, niveles y movimientos.
 /// No es un limite RSS; se reserva antes de entregar presupuesto al motor.
-pub(crate) fn workspace_estimate(p: &RoughingBvhParams) -> Result<usize, String> {
+pub(crate) fn workspace_estimate(p: &RoughingBvhParams) -> Result<(usize, LevelPlan), String> {
     let axis = if p.along_x { 0 } else { 1 };
     let across = 1 - axis;
     let margin = (p.diameter * 0.5 + p.gap).next_up();
@@ -73,15 +76,14 @@ pub(crate) fn workspace_estimate(p: &RoughingBvhParams) -> Result<usize, String>
         p.longitudinal_step,
     )?;
     let ny = intervals(p.stock_min[across], p.stock_max[across], p.lateral_step)? + 1;
-    let levels = super::layers::descending_levels(p.stock_max[2], p.bottom_z, p.stepdown)
-        .map_err(|e| format!("Niveles de desbaste: {e:?}"))?
-        .len();
+    let levels = LevelPlan::new(p.stock_max[2], p.bottom_z, p.stepdown)
+        .map_err(|e| format!("Niveles de desbaste: {e:?}"))?;
     let queries = nx
         .checked_mul(ny)
         .filter(|n| *n <= MAX_QUERIES)
         .ok_or("Limite de consultas de desbaste")?;
     let row_levels = ny
-        .checked_mul(levels)
+        .checked_mul(levels.len())
         .filter(|n| *n <= MAX_ROW_LEVELS)
         .ok_or("Limite de niveles de desbaste")?;
     // Cada fila puede tener como maximo dos tramos accesibles desde los extremos.
@@ -96,10 +98,11 @@ pub(crate) fn workspace_estimate(p: &RoughingBvhParams) -> Result<usize, String>
     let move_bytes = moves
         .checked_mul(2 * std::mem::size_of::<cam_libre_visor::toolpath_links::PlannedMove>())
         .ok_or("Memoria de movimientos fuera de rango")?;
-    row_bytes
+    let bytes = row_bytes
         .checked_add(move_bytes)
         .and_then(|v| v.checked_add(64 * 1024 * 1024))
-        .ok_or_else(|| "Memoria de desbaste fuera de rango".into())
+        .ok_or("Memoria de desbaste fuera de rango")?;
+    Ok((bytes, levels))
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
@@ -116,9 +119,10 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
 pub(crate) fn compute_bvh(
     solver: &mut ContactSolver,
     p: &RoughingBvhParams,
+    levels: LevelPlan,
     cancelled: &AtomicBool,
 ) -> Result<LateralPlan, String> {
-    compute_with_query(p, cancelled, |q, _| {
+    compute_with_query(p, levels, cancelled, |q, _| {
         solver
             .solve(q, cancelled)
             .map(|h| h.tip_z_model)
@@ -132,11 +136,12 @@ pub(crate) fn compute_bvh(
 pub(crate) fn compute_zgrid(
     grid: &Grid,
     p: &RoughingBvhParams,
+    levels: LevelPlan,
     kernel_budget: usize,
     cancelled: &AtomicBool,
 ) -> Result<LateralPlan, String> {
     let mut bank = None;
-    compute_with_query(p, cancelled, |q, max_diameter| {
+    compute_with_query(p, levels, cancelled, |q, max_diameter| {
         check_cancelled(cancelled)?;
         let CutterGeometry::Flat { diameter_model } = q.cutter else {
             return Err("Envolvente no plana".into());
@@ -161,6 +166,7 @@ pub(crate) fn compute_zgrid(
 
 fn compute_with_query(
     p: &RoughingBvhParams,
+    levels: LevelPlan,
     cancelled: &AtomicBool,
     mut query: impl FnMut(ContactQuery, f64) -> Result<Option<f64>, String>,
 ) -> Result<LateralPlan, String> {
@@ -190,8 +196,9 @@ fn compute_with_query(
     {
         return Err("Parametros geometricos de desbaste invalidos".into());
     }
-    let levels = super::layers::descending_levels(p.stock_max[2], p.bottom_z, p.stepdown)
-        .map_err(|e| format!("Niveles de desbaste: {e:?}"))?;
+    if !levels.matches(p.stock_max[2], p.bottom_z, p.stepdown) {
+        return Err("Plan de niveles incompatible con el desbaste".into());
+    }
     let axis = if p.along_x { 0 } else { 1 };
     let across = 1 - axis;
     let margin = (p.diameter * 0.5 + p.gap).next_up();
@@ -244,8 +251,7 @@ fn compute_with_query(
         p.stock_min,
         p.stock_max,
         p.model_top,
-        p.bottom_z,
-        p.stepdown,
+        levels,
         p.gap,
         p.approach_mm,
         p.clearance_mm,
@@ -317,7 +323,10 @@ mod tests {
         };
         let (mut solver, _) = ContactSolver::open_stl(&file.0, limits, &cancel).unwrap();
         let p = params();
-        let result = compute_bvh(&mut solver, &p, &cancel).unwrap();
+        let (_, levels) = workspace_estimate(&p).unwrap();
+        let result = compute_bvh(&mut solver, &p, levels, &cancel).unwrap();
+        let wrong = LevelPlan::new(p.stock_max[2], p.bottom_z, p.stepdown * 2.0).unwrap();
+        assert!(compute_bvh(&mut solver, &p, wrong, &cancel).is_err());
         let cuts: Vec<_> = result
             .path
             .moves
@@ -332,7 +341,7 @@ mod tests {
             assert!(m.from[2] == -5. || m.from[2] == -10.);
         }
         cancel.store(true, Ordering::Relaxed);
-        assert!(compute_bvh(&mut solver, &p, &cancel).is_err());
+        assert!(compute_bvh(&mut solver, &p, levels, &cancel).is_err());
     }
     #[test]
     fn real_zgrid_strip_blocks_crossing_and_stays_within_bvh_cuts() {
@@ -341,7 +350,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let source = GridSource::open(&file.0, 0.25, 16 * 1024 * 1024, None, &cancel).unwrap();
         let p = params();
-        let result = compute_zgrid(source.grid(), &p, 32 * 1024 * 1024, &cancel).unwrap();
+        let (_, levels) = workspace_estimate(&p).unwrap();
+        let result = compute_zgrid(source.grid(), &p, levels, 32 * 1024 * 1024, &cancel).unwrap();
         let cuts: Vec<_> = result
             .path
             .moves
@@ -360,7 +370,7 @@ mod tests {
             cache_bytes: 50 * 1024,
         };
         let (mut solver, _) = ContactSolver::open_stl(&file.0, limits, &cancel).unwrap();
-        let reference = compute_bvh(&mut solver, &p, &cancel).unwrap();
+        let reference = compute_bvh(&mut solver, &p, levels, &cancel).unwrap();
         for m in cuts {
             assert!(reference.path.moves.iter().any(|r| {
                 r.kind == K::Cutting
@@ -370,9 +380,9 @@ mod tests {
                     && r.from[0].max(r.to[0]) >= m.from[0].max(m.to[0])
             }));
         }
-        assert!(compute_zgrid(source.grid(), &p, 1, &cancel).is_err());
+        assert!(compute_zgrid(source.grid(), &p, levels, 1, &cancel).is_err());
         cancel.store(true, Ordering::Relaxed);
-        assert!(compute_zgrid(source.grid(), &p, 32 * 1024 * 1024, &cancel).is_err());
+        assert!(compute_zgrid(source.grid(), &p, levels, 32 * 1024 * 1024, &cancel).is_err());
     }
 
     #[test]
