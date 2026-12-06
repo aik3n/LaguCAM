@@ -3,28 +3,7 @@ use cam_libre_visor::cam_contract::CuttingConditions;
 use cam_libre_visor::toolpath::RasterPattern;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TestAreaXY {
-    pub x_min: f64,
-    pub x_max: f64,
-    pub y_min: f64,
-    pub y_max: f64,
-}
-
-impl TestAreaXY {
-    pub fn validate(self) -> Result<(), String> {
-        if ![self.x_min, self.x_max, self.y_min, self.y_max]
-            .iter()
-            .all(|v| v.is_finite())
-            || self.x_min >= self.x_max
-            || self.y_min >= self.y_max
-        {
-            return Err("Zona XY invalida: minimo inferior al maximo y valores finitos".into());
-        }
-        Ok(())
-    }
-}
+use crate::project::operations::AreaXY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,8 +27,6 @@ pub struct ParallelTestParameters {
         skip_serializing_if = "approach_is_default"
     )]
     pub approach_mm: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub area_xy: Option<TestAreaXY>,
 }
 
 /// Representacion de disco v3. F/S conservan su ubicacion historica en
@@ -77,7 +54,7 @@ pub struct SavedParallelParameters {
     )]
     pub approach_mm: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub area_xy: Option<TestAreaXY>,
+    pub area_xy: Option<AreaXY>, // Solo migracion de proyectos anteriores.
 }
 
 impl SavedParallelParameters {
@@ -93,7 +70,7 @@ impl SavedParallelParameters {
             spindle_rpm: conditions.spindle_rpm,
             pass_pattern: p.pass_pattern,
             approach_mm: p.approach_mm,
-            area_xy: p.area_xy,
+            area_xy: None,
         }
     }
 
@@ -107,7 +84,6 @@ impl SavedParallelParameters {
             offset_z_mm: self.offset_z_mm,
             pass_pattern: self.pass_pattern,
             approach_mm: self.approach_mm,
-            area_xy: self.area_xy,
         }
     }
 
@@ -134,7 +110,6 @@ pub(crate) struct ParallelCalculationInputs {
     offset_z_mm: f64,
     pass_pattern: RasterPattern,
     approach_mm: f64,
-    area_xy: Option<TestAreaXY>,
 }
 
 impl From<ParallelTestParameters> for ParallelCalculationInputs {
@@ -147,7 +122,6 @@ impl From<ParallelTestParameters> for ParallelCalculationInputs {
             offset_z_mm: p.offset_z_mm,
             pass_pattern: p.pass_pattern,
             approach_mm: p.approach_mm,
-            area_xy: p.area_xy,
         }
     }
 }
@@ -174,7 +148,6 @@ impl Default for ParallelTestParameters {
             offset_z_mm: 0.0,
             pass_pattern: RasterPattern::Unidirectional,
             approach_mm: default_approach_mm(),
-            area_xy: None,
         }
     }
 }
@@ -207,9 +180,6 @@ impl ParallelTestParameters {
             || self.approach_mm >= 1_000_000.0
         {
             return Err("Altura de aproximacion invalida".into());
-        }
-        if let Some(area) = self.area_xy {
-            area.validate()?;
         }
         Ok(())
     }

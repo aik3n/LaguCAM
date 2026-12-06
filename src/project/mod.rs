@@ -81,11 +81,9 @@ impl Project {
         self.model.as_mut().expect("Modelo verificado").bounds = bounds;
         self.stock = Some(stock);
         for operation in &mut self.operations.items {
-            if let operations::OperationKind::ParallelTest(params) = &mut operation.kind {
-                // La region XY anterior no identifica la misma zona de la pieza.
-                params.area_xy = None;
-                operation.status = operations::OperationStatus::NotCalculated;
-            } else if matches!(&operation.kind, operations::OperationKind::Roughing(_)) {
+            // La region XY anterior no identifica la misma zona de la pieza.
+            operation.area.xy = None;
+            if !matches!(&operation.kind, operations::OperationKind::Placeholder) {
                 operation.status = operations::OperationStatus::NotCalculated;
             }
         }

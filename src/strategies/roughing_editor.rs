@@ -86,24 +86,6 @@ pub(crate) fn show_strategy_fields(
     });
 }
 
-pub(crate) fn show_area_fields(
-    ui: &mut egui::Ui,
-    p: &mut RoughingParameters,
-    units: WorkUnits,
-    running: bool,
-) {
-    ui.small("Area XY: bruto completo.");
-    ui.add_enabled_ui(!running, |ui| {
-        operation_editor_grid(ui, "roughing_area", |ui| {
-            operation_editor_label(ui, "Profundidad total:");
-            units.drag_mm_sized(ui, &mut p.depth_mm, 0.1, Some((0.01, 1_000_000.0)), 112.0);
-            ui.label(units.symbol());
-            ui.end_row();
-        });
-        ui.small("Medida desde la cara superior del bruto.");
-    });
-}
-
 pub(crate) fn show_motion_fields(
     ui: &mut egui::Ui,
     p: &mut RoughingParameters,

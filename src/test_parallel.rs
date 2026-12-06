@@ -117,6 +117,10 @@ impl TestParallelPanel {
             .items
             .get(index)
             .ok_or("La operacion ya no existe")?;
+        operation
+            .kind
+            .validate_area_for_calculation(operation.area)?;
+        let area_xy = operation.area.xy;
         let params = match &operation.kind {
             OperationKind::ParallelTest(params) => *params,
             OperationKind::Placeholder => return Err("Selecciona primero una estrategia".into()),
@@ -157,11 +161,12 @@ impl TestParallelPanel {
         cam.prepare_geometry_cache(&provenance);
         let mut effective = params;
         effective.diameter = tool.diameter_model();
-        let plan = SamplingPlan::for_project(model.bounds, effective, project.clearance_mm)?
-            .with_conditions(conditions)?
-            .with_geometry(cam.geometry_step_mm())?
-            .with_stock(project.stock.as_ref())?
-            .with_memory_budget(cam.memory().budget_bytes()?, model.triangles)?;
+        let plan =
+            SamplingPlan::for_project(model.bounds, effective, area_xy, project.clearance_mm)?
+                .with_conditions(conditions)?
+                .with_geometry(cam.geometry_step_mm())?
+                .with_stock(project.stock.as_ref())?
+                .with_memory_budget(cam.memory().budget_bytes()?, model.triangles)?;
         eprintln!("{}", plan.memory_log(model.triangles)?);
         let path = path.to_path_buf();
         let expected_size = model.size_bytes;

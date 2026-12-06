@@ -1,13 +1,15 @@
 //! Persistencia de una operacion CAM: datos comunes y despacho tipado de estrategia.
 //! El formato JSON v3 se mantiene; el proyecto no conoce los detalles de cada conversion.
-use super::operations::{Operation, OperationKind, OperationStatus, nc_tool_number_valid};
+use super::operations::{
+    AreaZ, Operation, OperationArea, OperationKind, OperationStatus, nc_tool_number_valid,
+};
 use crate::strategies::parallel::params::SavedParallelParameters;
 use crate::strategies::roughing_params::RoughingParameters;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedRoughing {
-    parameters: RoughingParameters,
+    parameters: SavedRoughingParameters,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cutting_feed_mm_min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -15,7 +17,55 @@ pub struct SavedRoughing {
 }
 use crate::tools::model::{ToolId, validate_tool_id};
 use cam_libre_visor::cam_contract::CuttingConditions;
+use cam_libre_visor::toolpath::RasterPattern;
 use serde::{Deserialize, Serialize};
+
+/// Adaptador de disco: depth_mm anterior se lee, pero nunca pertenece a la estrategia viva.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedRoughingParameters {
+    stepover: f64,
+    longitudinal: f64,
+    stepdown: f64,
+    allowance_mm: f64,
+    lateral_gap_mm: f64,
+    approach_mm: f64,
+    along_x: bool,
+    pass_pattern: RasterPattern,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    depth_mm: Option<f64>,
+}
+
+impl From<RoughingParameters> for SavedRoughingParameters {
+    fn from(p: RoughingParameters) -> Self {
+        Self {
+            stepover: p.stepover,
+            longitudinal: p.longitudinal,
+            stepdown: p.stepdown,
+            allowance_mm: p.allowance_mm,
+            lateral_gap_mm: p.lateral_gap_mm,
+            approach_mm: p.approach_mm,
+            along_x: p.along_x,
+            pass_pattern: p.pass_pattern,
+            depth_mm: None,
+        }
+    }
+}
+
+impl SavedRoughingParameters {
+    fn parameters(self) -> RoughingParameters {
+        RoughingParameters {
+            stepover: self.stepover,
+            longitudinal: self.longitudinal,
+            stepdown: self.stepdown,
+            allowance_mm: self.allowance_mm,
+            lateral_gap_mm: self.lateral_gap_mm,
+            approach_mm: self.approach_mm,
+            along_x: self.along_x,
+            pass_pattern: self.pass_pattern,
+        }
+    }
+}
 
 fn operation_active_default() -> bool {
     true
@@ -40,6 +90,8 @@ pub struct SavedOperation {
     )]
     pub visible: bool,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<OperationArea>,
     pub status: String,
     pub tool_id: Option<ToolId>,
     /// Numero de herramienta CNC por operacion, sin asociacion automatica a biblioteca.
@@ -65,7 +117,7 @@ impl SavedOperation {
                 "roughing",
                 None,
                 Some(SavedRoughing {
-                    parameters: *params,
+                    parameters: (*params).into(),
                     cutting_feed_mm_min: op.conditions.feed_mm_min,
                     spindle_rpm: op.conditions.spindle_rpm,
                 }),
@@ -85,6 +137,7 @@ impl SavedOperation {
             active: op.active,
             visible: op.visible,
             kind: kind.into(),
+            area: (op.area != OperationArea::default()).then_some(op.area),
             status: status.into(),
             tool_id: op.tool_id.clone(),
             tool_number: op.tool_number,
@@ -101,9 +154,39 @@ impl SavedOperation {
             ("parallel_test", Some(params), None) => {
                 Ok(OperationKind::ParallelTest(params.parameters()))
             }
-            ("roughing", None, Some(params)) => Ok(OperationKind::Roughing(params.parameters)),
+            ("roughing", None, Some(params)) => {
+                Ok(OperationKind::Roughing(params.parameters.parameters()))
+            }
             _ => Err("Tipo o parametros de operacion incompatibles".into()),
         }
+    }
+
+    /// Los proyectos previos contienen XY y profundidad dentro de su estrategia.
+    /// No aceptar valores contradictorios entre el formato comun y el legado.
+    fn decoded_area(&self) -> Result<OperationArea, String> {
+        let legacy_xy = self.parallel_test.and_then(|p| p.area_xy);
+        let legacy_z = self
+            .roughing
+            .and_then(|p| p.parameters.depth_mm)
+            .map(|d| AreaZ {
+                top_depth_mm: 0.0,
+                bottom_depth_mm: d,
+            });
+        let area = if let Some(area) = self.area {
+            if (legacy_xy.is_some() && area.xy != legacy_xy)
+                || (legacy_z.is_some() && area.z != legacy_z)
+            {
+                return Err("Area comun y limites legados contradictorios".into());
+            }
+            area
+        } else {
+            OperationArea {
+                xy: legacy_xy,
+                z: legacy_z,
+            }
+        };
+        area.validate()?;
+        Ok(area)
     }
 
     fn decoded_conditions(&self) -> CuttingConditions {
@@ -141,6 +224,7 @@ impl SavedOperation {
         self.decoded_status()?;
         let kind = self.decoded_kind()?;
         kind.validate_with_clearance(clearance_mm)?;
+        self.decoded_area()?;
         self.decoded_conditions()
             .validate_optional()
             .map_err(|e| e.to_string())?;
@@ -165,6 +249,7 @@ impl SavedOperation {
             active: self.active,
             visible: self.visible,
             kind,
+            area: self.decoded_area()?,
             conditions: self.decoded_conditions(),
             status,
             tool_id: self.tool_id.clone(),
@@ -180,11 +265,41 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn migrates_legacy_xy_and_roughing_depth_to_common_area() {
+        let mut ops = crate::project::operations::Operations::default();
+        let i = ops.add_new().unwrap();
+        let op = &mut ops.items[i];
+        op.kind = OperationKind::ParallelTest(Default::default());
+        let mut wire = serde_json::to_value(SavedOperation::capture(op)).unwrap();
+        wire["parallel_test"]["area_xy"] = json!({"x_min":1.,"x_max":9.,"y_min":2.,"y_max":8.});
+        let saved: SavedOperation = serde_json::from_value(wire).unwrap();
+        let restored = saved.restore().unwrap();
+        assert_eq!(restored.area.xy.unwrap().x_min, 1.);
+        let new_wire = serde_json::to_value(SavedOperation::capture(&restored)).unwrap();
+        assert!(new_wire["parallel_test"].get("area_xy").is_none());
+        assert_eq!(new_wire["area"]["xy"]["x_max"], json!(9.));
+        op.kind = OperationKind::Roughing(Default::default());
+        let mut wire = serde_json::to_value(SavedOperation::capture(op)).unwrap();
+        wire["roughing"]["parameters"]["depth_mm"] = json!(17.5);
+        let saved: SavedOperation = serde_json::from_value(wire.clone()).unwrap();
+        let restored = saved.restore().unwrap();
+        assert_eq!(restored.area.z.unwrap().bottom_depth_mm, 17.5);
+        let new_wire = serde_json::to_value(SavedOperation::capture(&restored)).unwrap();
+        assert!(new_wire["roughing"]["parameters"].get("depth_mm").is_none());
+        assert_eq!(new_wire["area"]["z"]["bottom_depth_mm"], json!(17.5));
+        wire["area"] = json!({"z":{"top_depth_mm":0.,"bottom_depth_mm":5.}});
+        let conflicting: SavedOperation = serde_json::from_value(wire).unwrap();
+        assert!(conflicting.validate(10.).is_err());
+        assert!(conflicting.restore().is_err());
+    }
+
+    #[test]
     fn roughing_roundtrip_and_reject_mixed_payload() {
         let mut ops = crate::project::operations::Operations::default();
         let i = ops.add_new().unwrap();
         let op = &mut ops.items[i];
         op.kind = OperationKind::Roughing(Default::default());
+        op.area.z = Some(AreaZ::default());
         op.conditions.feed_mm_min = Some(1234.0);
         op.status = OperationStatus::Ready;
         let mut saved = SavedOperation::capture(op);
@@ -195,6 +310,7 @@ mod tests {
         let decoded: SavedOperation = serde_json::from_value(wire).unwrap();
         let restored = decoded.restore().unwrap();
         assert_eq!(restored.kind, op.kind);
+        assert_eq!(restored.area, op.area);
         assert_eq!(restored.conditions, op.conditions);
         assert_eq!(restored.status, OperationStatus::NotCalculated);
         saved.parallel_test = Some(SavedParallelParameters::from_parts(

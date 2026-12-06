@@ -73,12 +73,12 @@ mod material_requirement_tests {
     use super::*;
 
     #[test]
-    fn roughing_identity_changes_with_depth() {
+    fn roughing_identity_changes_with_stepdown() {
         let p = roughing_params::RoughingParameters::default();
         let a = StrategyCalculationInputs::from_kind(&OperationKind::Roughing(p)).unwrap();
         let b = StrategyCalculationInputs::from_kind(&OperationKind::Roughing(
             roughing_params::RoughingParameters {
-                depth_mm: p.depth_mm + 1.0,
+                stepdown: p.stepdown + 1.0,
                 ..p
             },
         ))

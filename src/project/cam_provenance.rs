@@ -31,6 +31,7 @@ pub struct CamProvenance {
     stock_size: [f64; 3],
     tool: ToolSignature,
     calculation: StrategyCalculationInputs,
+    area: super::operations::OperationArea,
     clearance_mm: f64,
     geometry_step_mm: Option<f64>,
     version: u32,
@@ -63,6 +64,9 @@ impl CamProvenance {
         operation
             .kind
             .validate_with_clearance(project.clearance_mm)?;
+        operation
+            .kind
+            .validate_area_for_calculation(operation.area)?;
         calculation.material_requirement().ensure_supported()?;
         if operation.tool_id.as_deref() != Some(tool.tool_id.as_str()) {
             return Err("La herramienta CAM no coincide con la operacion".into());
@@ -95,6 +99,7 @@ impl CamProvenance {
             stock_size: stock.size,
             tool,
             calculation,
+            area: operation.area,
             clearance_mm: project.clearance_mm,
             geometry_step_mm,
             version: calculation.version(),
@@ -138,6 +143,7 @@ impl CamProvenance {
             || stock.size != self.stock_size
             || self.clearance_mm != project.clearance_mm
             || self.calculation != calculation
+            || self.area != op.area
             || !signature_current(library, op.tool_id.as_deref(), &self.tool)
         {
             return false;
@@ -321,6 +327,23 @@ mod tests {
         assert!(grid.is_current(&project, 0, &library, Some(0.025)));
         assert!(!grid.is_current(&project, 0, &library, Some(0.05)));
         assert!(!grid.is_current(&project, 0, &library, None));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn operation_area_expires_trajectory_not_target_geometry() {
+        let (mut project, library, path, stamp) = sample_fixture();
+        assert!(stamp.is_current(&project, 0, &library, None));
+        project.operations.items[0].area.xy = Some(crate::project::operations::AreaXY {
+            x_min: 0.,
+            x_max: 1.,
+            y_min: 0.,
+            y_max: 1.,
+        });
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        assert!(stamp.target_geometry_current(&project, None));
+        project.operations.items[0].area = Default::default();
+        assert!(stamp.is_current(&project, 0, &library, None));
         fs::remove_file(path).unwrap();
     }
 

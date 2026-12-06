@@ -1,13 +1,92 @@
 //! Operaciones CAM: definiciones persistentes, independientes del visor y de OpenGL.
 pub use crate::strategies::parallel::params::ParallelTestParameters;
-#[cfg(test)]
-use crate::strategies::parallel::params::TestAreaXY;
 use crate::strategies::roughing_params::RoughingParameters;
 use crate::tools::model::ToolId;
 use cam_libre_visor::cam_contract::CuttingConditions;
 #[cfg(test)]
 use cam_libre_visor::toolpath::RasterPattern;
+use serde::{Deserialize, Serialize};
+/// Region XY en coordenadas del modelo transformado (mm), no del cero CNC.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AreaXY {
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+}
 
+impl AreaXY {
+    pub fn validate(self) -> Result<(), String> {
+        if ![self.x_min, self.x_max, self.y_min, self.y_max]
+            .iter()
+            .all(|v| v.is_finite())
+            || self.x_min >= self.x_max
+            || self.y_min >= self.y_max
+        {
+            return Err("Zona XY invalida: minimo inferior al maximo y valores finitos".into());
+        }
+        Ok(())
+    }
+}
+
+/// Profundidades positivas medidas desde la cara superior del bruto.
+/// Definir una cota inicial inferior no acredita material ya eliminado.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AreaZ {
+    pub top_depth_mm: f64,
+    pub bottom_depth_mm: f64,
+}
+
+impl Default for AreaZ {
+    fn default() -> Self {
+        Self {
+            top_depth_mm: 0.0,
+            bottom_depth_mm: 5.0,
+        }
+    }
+}
+
+impl AreaZ {
+    pub fn validate(self) -> Result<(), String> {
+        if !self.top_depth_mm.is_finite()
+            || !self.bottom_depth_mm.is_finite()
+            || self.top_depth_mm < 0.0
+            || self.bottom_depth_mm <= self.top_depth_mm
+            || self.bottom_depth_mm > 1_000_000.0
+        {
+            return Err(
+                "Limites Z invalidos: profundidad inicial >= 0 y final mayor que inicial".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Dominio de mecanizado solicitado por la operacion, independiente del algoritmo.
+/// None en XY significa extension completa segun la referencia de la estrategia.
+/// None en Z significa sin limites Z explicitos, no una cota de mecanizado.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationArea {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xy: Option<AreaXY>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<AreaZ>,
+}
+
+impl OperationArea {
+    pub fn validate(self) -> Result<(), String> {
+        if let Some(xy) = self.xy {
+            xy.validate()?;
+        }
+        if let Some(z) = self.z {
+            z.validate()?;
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum OperationKind {
     Placeholder,
@@ -31,6 +110,32 @@ impl OperationKind {
             Self::Roughing(params) => params.validate_with_clearance(clearance_mm),
         }
     }
+    /// Las capacidades de cada motor no amplian ni ignoran silenciosamente el area.
+    /// Los limites no soportados pueden guardarse, pero no calcularse.
+    pub(crate) fn validate_area_for_calculation(&self, area: OperationArea) -> Result<(), String> {
+        area.validate()?;
+        match self {
+            Self::Placeholder => Ok(()),
+            Self::ParallelTest(_) => {
+                if area.z.is_some() {
+                    return Err("El acabado paralelo aun no admite limites Z explicitos".into());
+                }
+                Ok(())
+            }
+            Self::Roughing(_) => {
+                if area.xy.is_some() {
+                    return Err("El desbaste actual requiere el bruto completo en XY".into());
+                }
+                let z = area.z.ok_or("Define los limites Z del desbaste")?;
+                if z.top_depth_mm != 0.0 {
+                    return Err(
+                        "El desbaste actual debe comenzar en la cara superior del bruto".into(),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +151,7 @@ pub struct Operation {
     pub active: bool,
     pub visible: bool,
     pub kind: OperationKind,
+    pub area: OperationArea,
     /// Condiciones de corte por operacion, independientes de la estrategia geometrica.
     pub conditions: CuttingConditions,
     pub status: OperationStatus,
@@ -116,6 +222,7 @@ impl Operations {
             active: true,
             visible: true,
             kind: OperationKind::Placeholder,
+            area: OperationArea::default(),
             conditions: CuttingConditions::default(),
             status: OperationStatus::NotCalculated,
             tool_id: None,
@@ -149,6 +256,7 @@ impl Operations {
             active: true,
             visible: true,
             kind: OperationKind::ParallelTest(ParallelTestParameters::default()),
+            area: OperationArea::default(),
             conditions: default_cutting_conditions(),
             status: OperationStatus::NotCalculated,
             tool_id: None,
@@ -236,37 +344,108 @@ mod tests {
 }
 
 #[cfg(test)]
-mod test_area_xy_compatibility {
+mod operation_area_tests {
     use super::*;
 
     #[test]
-    fn area_optional_and_old_parameters_remain_valid() {
-        let defaults = ParallelTestParameters::default();
-        let serialized = serde_json::to_value(defaults).unwrap();
-        assert!(serialized.get("area_xy").is_none());
-        let restored: ParallelTestParameters = serde_json::from_value(serialized).unwrap();
-        assert_eq!(restored.area_xy, None);
+    fn common_area_roundtrips_and_strategy_has_no_area() {
+        let area = OperationArea {
+            xy: Some(AreaXY {
+                x_min: 0.,
+                x_max: 10.,
+                y_min: 0.,
+                y_max: 20.,
+            }),
+            z: Some(AreaZ::default()),
+        };
+        let wire = serde_json::to_value(area).unwrap();
+        assert_eq!(serde_json::from_value::<OperationArea>(wire).unwrap(), area);
+        assert_eq!(
+            serde_json::from_str::<OperationArea>("{}").unwrap(),
+            OperationArea::default()
+        );
+        assert!(
+            serde_json::to_value(ParallelTestParameters::default())
+                .unwrap()
+                .get("area_xy")
+                .is_none()
+        );
+        assert!(
+            serde_json::to_value(RoughingParameters::default())
+                .unwrap()
+                .get("depth_mm")
+                .is_none()
+        );
+        let mut ops = Operations::default();
+        let i = ops.add_new().unwrap();
+        ops.items[i].area = area;
+        ops.items[i].kind = OperationKind::ParallelTest(Default::default());
+        ops.items[i].kind = OperationKind::Roughing(Default::default());
+        assert_eq!(ops.items[i].area, area);
     }
 
     #[test]
     fn rejects_non_finite_or_inverted_area() {
-        let mut p = ParallelTestParameters {
-            area_xy: Some(TestAreaXY {
-                x_min: 1.0,
-                x_max: 0.0,
-                y_min: 0.0,
-                y_max: 1.0,
+        let mut area = OperationArea {
+            xy: Some(AreaXY {
+                x_min: 1.,
+                x_max: 0.,
+                y_min: 0.,
+                y_max: 1.,
             }),
-            ..Default::default()
+            z: None,
         };
-        assert!(p.validate().is_err());
-        p.area_xy = Some(TestAreaXY {
-            x_min: 0.0,
-            x_max: 1.0,
+        assert!(area.validate().is_err());
+        area.xy = Some(AreaXY {
+            x_min: 0.,
+            x_max: 1.,
             y_min: f64::NAN,
-            y_max: 1.0,
+            y_max: 1.,
         });
-        assert!(p.validate().is_err());
+        assert!(area.validate().is_err());
+        area.xy = None;
+        for z in [
+            AreaZ {
+                top_depth_mm: -1.,
+                bottom_depth_mm: 5.,
+            },
+            AreaZ {
+                top_depth_mm: 5.,
+                bottom_depth_mm: 5.,
+            },
+            AreaZ {
+                top_depth_mm: 0.,
+                bottom_depth_mm: f64::INFINITY,
+            },
+        ] {
+            area.z = Some(z);
+            assert!(area.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn unimplemented_area_is_not_silently_ignored() {
+        let parallel = OperationKind::ParallelTest(Default::default());
+        let roughing = OperationKind::Roughing(Default::default());
+        let mut area = OperationArea::default();
+        assert!(parallel.validate_area_for_calculation(area).is_ok());
+        assert!(roughing.validate_area_for_calculation(area).is_err());
+        area.z = Some(AreaZ::default());
+        assert!(parallel.validate_area_for_calculation(area).is_err());
+        assert!(roughing.validate_area_for_calculation(area).is_ok());
+        area.z = Some(AreaZ {
+            top_depth_mm: 1.,
+            bottom_depth_mm: 5.,
+        });
+        assert!(roughing.validate_area_for_calculation(area).is_err());
+        area.z = Some(AreaZ::default());
+        area.xy = Some(AreaXY {
+            x_min: 0.,
+            x_max: 1.,
+            y_min: 0.,
+            y_max: 1.,
+        });
+        assert!(roughing.validate_area_for_calculation(area).is_err());
     }
 }
 

@@ -349,6 +349,7 @@ mod tests {
             active,
             visible: true,
             kind: OperationKind::ParallelTest(Default::default()),
+            area: Default::default(),
             conditions: crate::project::operations::default_cutting_conditions(),
             status: OperationStatus::Ready,
             tool_id: None,

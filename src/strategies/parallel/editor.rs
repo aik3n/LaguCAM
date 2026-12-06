@@ -1,14 +1,13 @@
 //! Editor del acabado paralelo: parametros propios y estimacion de calculo.
 //! No posee el borrador general, los resultados ni el ciclo de vida CAM.
 use super::{
-    GIB, SamplingPlan, ensure_geometry_supported,
-    params::{ParallelTestParameters as Parameters, TestAreaXY},
+    GIB, SamplingPlan, ensure_geometry_supported, params::ParallelTestParameters as Parameters,
 };
 use crate::{
     cam_session::CamSession,
     operation_editor::{operation_editor_grid, operation_editor_label},
     project::Project,
-    stl::Bounds,
+    project::operations::AreaXY,
     tools::{cam_adapter::resolve_cutter, model::ToolLibrary},
     work_units::WorkUnits,
 };
@@ -92,60 +91,6 @@ pub(crate) fn show_strategy_fields(
     });
 }
 
-pub(crate) fn show_area_fields(
-    ui: &mut egui::Ui,
-    p: &mut Parameters,
-    units: WorkUnits,
-    running: bool,
-    model_bounds: Option<Bounds>,
-) {
-    ui.add_enabled_ui(!running, |ui| {
-        let mut limited = p.area_xy.is_some();
-        ui.checkbox(&mut limited, "Limitar zona XY");
-        if limited != p.area_xy.is_some() {
-            p.area_xy = if limited {
-                model_bounds.map(|bounds| TestAreaXY {
-                    x_min: bounds.min[0],
-                    x_max: bounds.max[0],
-                    y_min: bounds.min[1],
-                    y_max: bounds.max[1],
-                })
-            } else {
-                None
-            };
-        }
-        if let Some(area) = p.area_xy.as_mut() {
-            ui.small(format!(
-                "Limites del modelo transformado, en {}.",
-                units.symbol()
-            ));
-            operation_editor_grid(ui, "editor_area_xy", |ui| {
-                operation_editor_label(ui, "X min:");
-                units.drag_mm_sized(ui, &mut area.x_min, 0.1, None, 112.0);
-                ui.label(units.symbol());
-                ui.end_row();
-                operation_editor_label(ui, "X max:");
-                units.drag_mm_sized(ui, &mut area.x_max, 0.1, None, 112.0);
-                ui.label(units.symbol());
-                ui.end_row();
-                operation_editor_label(ui, "Y min:");
-                units.drag_mm_sized(ui, &mut area.y_min, 0.1, None, 112.0);
-                ui.label(units.symbol());
-                ui.end_row();
-                operation_editor_label(ui, "Y max:");
-                units.drag_mm_sized(ui, &mut area.y_max, 0.1, None, 112.0);
-                ui.label(units.symbol());
-                ui.end_row();
-            });
-            if let Err(error) = area.validate() {
-                ui.colored_label(egui::Color32::YELLOW, error);
-            }
-        } else {
-            ui.small("Se utilizara el rectangulo completo del modelo STL.");
-        }
-    });
-}
-
 pub(crate) fn show_motion_fields(
     ui: &mut egui::Ui,
     p: &mut Parameters,
@@ -175,6 +120,7 @@ pub(crate) fn show_motion_fields(
 pub(crate) fn show_estimate(
     ui: &mut egui::Ui,
     p: &Parameters,
+    area_xy: Option<AreaXY>,
     project: &Project,
     tool_id: Option<&str>,
     tool_library: &ToolLibrary,
@@ -188,7 +134,7 @@ pub(crate) fn show_estimate(
                 let mut effective = *p;
                 // El diametro serializado es legado: no es fuente CAM.
                 effective.diameter = resolved.diameter_model();
-                SamplingPlan::for_project(bounds, effective, project.clearance_mm)
+                SamplingPlan::for_project(bounds, effective, area_xy, project.clearance_mm)
                     .and_then(|plan| plan.with_geometry(cam.geometry_step_mm()))
                     .and_then(|plan| plan.with_stock(project.stock.as_ref()))
                     .and_then(|plan| {

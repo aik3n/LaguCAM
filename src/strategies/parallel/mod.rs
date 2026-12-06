@@ -5,9 +5,8 @@ pub mod params;
 pub(crate) mod result;
 
 use self::params::ParallelTestParameters as Parameters;
-#[cfg(test)]
-use self::params::TestAreaXY;
 use self::result::{ParallelCalculationReport, ParallelResultDetails, ParallelTimings};
+use crate::project::operations::AreaXY;
 use crate::{
     cam_geometry_cache::{CachedSource, GeometryCache},
     cam_results::CamResult,
@@ -84,12 +83,13 @@ fn count_positions(span: f64, step: f64) -> Result<usize, String> {
 impl SamplingPlan {
     #[cfg(test)]
     fn new(bounds: Bounds, params: Parameters) -> Result<Self, String> {
-        Self::for_project(bounds, params, crate::project::DEFAULT_CLEARANCE_MM)
+        Self::for_project(bounds, params, None, crate::project::DEFAULT_CLEARANCE_MM)
     }
 
     pub(crate) fn for_project(
         bounds: Bounds,
         params: Parameters,
+        area_xy: Option<AreaXY>,
         clearance_mm: f64,
     ) -> Result<Self, String> {
         if !bounds
@@ -106,7 +106,8 @@ impl SamplingPlan {
         params.validate_with_clearance(clearance_mm)?;
         let model_bounds = bounds;
         let mut bounds = bounds;
-        if let Some(area) = params.area_xy {
+        if let Some(area) = area_xy {
+            area.validate()?;
             if area.x_min < bounds.min[0]
                 || area.x_max > bounds.max[0]
                 || area.y_min < bounds.min[1]
@@ -1249,7 +1250,6 @@ mod tests {
                 offset_z_mm: 0.0,
                 pass_pattern: RasterPattern::Unidirectional,
                 approach_mm: 2.0,
-                area_xy: None,
             },
         )
         .unwrap();
@@ -1272,7 +1272,6 @@ mod tests {
                 offset_z_mm: 0.0,
                 pass_pattern: RasterPattern::Unidirectional,
                 approach_mm: 2.0,
-                area_xy: None,
             },
         )
         .unwrap();
@@ -1332,22 +1331,24 @@ mod test_area_xy_sampling {
     #[test]
     fn limited_area_uses_exact_new_boundaries() {
         let p = Parameters {
-            area_xy: Some(TestAreaXY {
-                x_min: 2.0,
-                x_max: 7.0,
-                y_min: 12.0,
-                y_max: 15.0,
-            }),
             stepover: 4.0,
             longitudinal: 3.0,
             ..Default::default()
         };
-        let plan = SamplingPlan::new(
+        let xy = AreaXY {
+            x_min: 2.,
+            x_max: 7.,
+            y_min: 12.,
+            y_max: 15.,
+        };
+        let plan = SamplingPlan::for_project(
             Bounds {
-                min: [0.0, 10.0, -4.0],
-                max: [10.0, 16.0, 9.0],
+                min: [0., 10., -4.],
+                max: [10., 16., 9.],
             },
             p,
+            Some(xy),
+            crate::project::DEFAULT_CLEARANCE_MM,
         )
         .unwrap();
         assert_eq!((plan.lines, plan.samples), (2, 3));
@@ -1357,22 +1358,21 @@ mod test_area_xy_sampling {
 
     #[test]
     fn area_outside_stl_is_not_silently_clipped() {
-        let p = Parameters {
-            area_xy: Some(TestAreaXY {
-                x_min: -1.0,
-                x_max: 7.0,
-                y_min: 12.0,
-                y_max: 15.0,
-            }),
-            ..Default::default()
+        let xy = AreaXY {
+            x_min: -1.,
+            x_max: 7.,
+            y_min: 12.,
+            y_max: 15.,
         };
         assert!(
-            SamplingPlan::new(
+            SamplingPlan::for_project(
                 Bounds {
-                    min: [0.0, 10.0, -4.0],
-                    max: [10.0, 16.0, 9.0]
+                    min: [0., 10., -4.],
+                    max: [10., 16., 9.]
                 },
-                p,
+                Parameters::default(),
+                Some(xy),
+                crate::project::DEFAULT_CLEARANCE_MM,
             )
             .unwrap_err()
             .contains("limites")
