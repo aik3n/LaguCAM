@@ -244,7 +244,7 @@ fn fixture(length: f64, width: f64, ys: &[f64], case: usize) {
                 to_model_mm: w[1],
                 spindle_on: true,
                 rapid: false,
-                nc_line: moves.len() + i + 1,
+                nc_line: u32::try_from(moves.len() + i + 1).unwrap(),
             })
             .collect();
         moves.extend(pass.iter().cloned());

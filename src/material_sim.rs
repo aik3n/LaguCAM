@@ -107,7 +107,8 @@ pub struct CutSegment {
     pub to_model_mm: [f64; 3],
     pub spindle_on: bool,
     pub rapid: bool,
-    pub nc_line: usize,
+    // El texto NC admitido no supera 512 MiB; la linea fisica cabe en u32.
+    pub nc_line: u32,
 }
 
 /// Explicit binding from a program T number to nominal cutter geometry.
@@ -314,7 +315,10 @@ pub fn material_program_from_generated_batch(
             .segments()
             .get(cursor..end)
             .ok_or("Faltan movimientos NC de la operacion")?;
-        if movements.iter().any(|m| !span.lines.contains(&m.nc_line)) {
+        if movements
+            .iter()
+            .any(|m| !span.lines.contains(&(m.nc_line as usize)))
+        {
             return Err("Movimientos NC fuera de su operacion de origen".into());
         }
         if span.own_motion_count == 0 || span.own_motion_count > span.motion_count {
@@ -444,7 +448,12 @@ fn convert_material_trace(
                     to_model_mm,
                     spindle_on,
                     rapid: motion.kind == NcMotionKind::Rapid,
-                    nc_line: event.source_line,
+                    nc_line: u32::try_from(event.source_line).map_err(|_| {
+                        format!(
+                            "Linea {}: numero de linea NC fuera de rango",
+                            event.source_line
+                        )
+                    })?,
                 });
             }
             _ => {}
@@ -1144,6 +1153,41 @@ mod tests {
         assert!(segs[0].spindle_on);
         assert_eq!(segs[0].nc_line, 5);
     }
+    #[test]
+    fn cut_segment_compact_line_preserves_coordinates_and_checks_range() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<CutSegment>(), 56);
+        let mut trace = interval_trace("G21 G90 G94\nG0 X1\nM30\n", None);
+        // A synthetically large source line checks the conversion boundary;
+        // real interpreted programs are limited to 512 MiB of NC text.
+        for event in &mut trace.events {
+            event.source_line = u32::MAX as usize;
+        }
+        let segments = segments_from_trace(&trace, Ok).unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].nc_line, u32::MAX);
+        assert_eq!(
+            segments[0].from_model_mm.map(f64::to_bits),
+            [0.0_f64, 0.0, 10.0].map(f64::to_bits)
+        );
+        assert_eq!(
+            segments[0].to_model_mm.map(f64::to_bits),
+            [1.0_f64, 0.0, 10.0].map(f64::to_bits)
+        );
+        assert!(segments[0].rapid);
+        assert!(!segments[0].spindle_on);
+        if let Ok(line) = usize::try_from(u64::from(u32::MAX) + 1) {
+            for event in &mut trace.events {
+                event.source_line = line;
+            }
+            assert!(
+                segments_from_trace(&trace, Ok)
+                    .unwrap_err()
+                    .contains("fuera de rango")
+            );
+        }
+    }
+
     fn provenance_batch(with_m6: bool) -> crate::nc_post::GeneratedBatchNc {
         provenance_batch_count(with_m6, 2)
     }

@@ -3602,7 +3602,7 @@ mod tests {
                 to_model_mm: [x + 0.125, 2., 3.],
                 spindle_on: true,
                 rapid: false,
-                nc_line: i + 1,
+                nc_line: u32::try_from(i + 1).unwrap(),
             });
         }
         assert_eq!(
@@ -3639,7 +3639,7 @@ mod tests {
                 to_model_mm: [1., 1., 3.],
                 spindle_on: true,
                 rapid: false,
-                nc_line: 129 + i,
+                nc_line: u32::try_from(129 + i).unwrap(),
             });
         }
         assert_eq!(
@@ -3733,7 +3733,7 @@ mod tests {
                     to_model_mm: std::array::from_fn(|j| b[j] + offset[j]),
                     spindle_on: !rapid,
                     rapid,
-                    nc_line: moves.len() + 1,
+                    nc_line: u32::try_from(moves.len() + 1).unwrap(),
                 });
             };
             // Cross tile boundaries with exact continuity and opposite directions.
@@ -3935,7 +3935,7 @@ mod tests {
                     to_model_mm: [(i + 1) as f64, y, 2.0],
                     spindle_on: true,
                     rapid: false,
-                    nc_line: moves.len() + 1,
+                    nc_line: u32::try_from(moves.len() + 1).unwrap(),
                 });
             }
         }
@@ -4068,7 +4068,7 @@ mod tests {
                     to_model_mm: p(i + 1),
                     spindle_on: true,
                     rapid: false,
-                    nc_line: moves.len() + 1,
+                    nc_line: u32::try_from(moves.len() + 1).unwrap(),
                 });
             }
         }
@@ -4137,7 +4137,7 @@ mod tests {
                     to_model_mm: point(i + 1),
                     spindle_on: true,
                     rapid: false,
-                    nc_line: moves.len() + 1,
+                    nc_line: u32::try_from(moves.len() + 1).unwrap(),
                 });
             }
         }
@@ -4235,7 +4235,7 @@ mod tests {
                     to_model_mm: point(i + 1),
                     spindle_on: true,
                     rapid: false,
-                    nc_line: moves.len() + 1,
+                    nc_line: u32::try_from(moves.len() + 1).unwrap(),
                 });
             }
         }
@@ -4244,7 +4244,7 @@ mod tests {
             to_model_mm: [40., 40., 3.],
             spindle_on: true,
             rapid: true,
-            nc_line: moves.len() + 1,
+            nc_line: u32::try_from(moves.len() + 1).unwrap(),
         });
         let cancel = AtomicBool::new(false);
         let progress = AtomicUsize::new(0);
@@ -4335,7 +4335,7 @@ mod tests {
                     to_model_mm: std::array::from_fn(|j| b[j] + cfg.stock.min_mm[j]),
                     spindle_on: true,
                     rapid: false,
-                    nc_line: i + 1,
+                    nc_line: u32::try_from(i + 1).unwrap(),
                 })
                 .collect();
             let mut reference = SparseMaterial::new(cfg).unwrap();
@@ -4423,7 +4423,7 @@ mod tests {
                     to_model_mm: std::array::from_fn(|j| b[j] + cfg.stock.min_mm[j]),
                     spindle_on: true,
                     rapid: false,
-                    nc_line: i + 1,
+                    nc_line: u32::try_from(i + 1).unwrap(),
                 };
                 let top = clipped.hf_rect_max((0, 0), rect);
                 reference
@@ -4477,7 +4477,7 @@ mod tests {
                 to_model_mm: [18.0, y + 0.15, z + 0.2],
                 spindle_on: true,
                 rapid: false,
-                nc_line: i + 1,
+                nc_line: u32::try_from(i + 1).unwrap(),
             });
         }
         let mut reference = SparseMaterial::new(cfg).unwrap();
@@ -4548,7 +4548,7 @@ mod tests {
                     to_model_mm: std::array::from_fn(|j| b[j] + cfg.stock.min_mm[j]),
                     spindle_on: true,
                     rapid: false,
-                    nc_line: i + 1,
+                    nc_line: u32::try_from(i + 1).unwrap(),
                 })
                 .collect();
             for hierarchical in [false, true] {
@@ -4805,7 +4805,7 @@ mod tests {
                     to_model_mm: point(i + 1),
                     spindle_on: true,
                     rapid: false,
-                    nc_line: i + 1,
+                    nc_line: u32::try_from(i + 1).unwrap(),
                 })
                 .collect();
             let before = actual.tiles.clone();
@@ -5006,7 +5006,7 @@ mod tests {
                 to_model_mm: [199.0, 2.0 + i as f64 * 1.2, 3.0],
                 spindle_on: true,
                 rapid: false,
-                nc_line: i + 2,
+                nc_line: u32::try_from(i + 2).unwrap(),
             })
             .collect();
         assert!(field.apply_operation(&rows, &cancel, &progress).is_err());
@@ -5144,7 +5144,7 @@ mod tests {
                         to_model_mm: to,
                         spindle_on: true,
                         rapid: false,
-                        nc_line: moves.len() + 1,
+                        nc_line: u32::try_from(moves.len() + 1).unwrap(),
                     });
                 }
             }
@@ -5229,7 +5229,7 @@ mod tests {
                     to_model_mm: std::array::from_fn(|j| cfg.stock.min_mm[j] + b[j]),
                     spindle_on: true,
                     rapid: false,
-                    nc_line: i + 1,
+                    nc_line: u32::try_from(i + 1).unwrap(),
                 };
                 reference
                     .apply_profiled(&segment, 0.0, 1.0, Some(&mut rd), false, false)
