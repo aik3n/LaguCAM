@@ -61,6 +61,47 @@ fn coordinates(lo: f64, hi: f64, n: usize) -> Result<Vec<f64>, String> {
     Ok(result)
 }
 
+/// Estimacion defensiva de memoria de filas, niveles y movimientos.
+/// No es un limite RSS; se reserva antes de entregar presupuesto al motor.
+pub(crate) fn workspace_estimate(p: &RoughingBvhParams) -> Result<usize, String> {
+    let axis = if p.along_x { 0 } else { 1 };
+    let across = 1 - axis;
+    let margin = (p.diameter * 0.5 + p.gap).next_up();
+    let nx = intervals(
+        (p.stock_min[axis] - margin).next_down(),
+        (p.stock_max[axis] + margin).next_up(),
+        p.longitudinal_step,
+    )?;
+    let ny = intervals(p.stock_min[across], p.stock_max[across], p.lateral_step)? + 1;
+    let levels = super::layers::descending_levels(p.stock_max[2], p.bottom_z, p.stepdown)
+        .map_err(|e| format!("Niveles de desbaste: {e:?}"))?
+        .len();
+    let queries = nx
+        .checked_mul(ny)
+        .filter(|n| *n <= MAX_QUERIES)
+        .ok_or("Limite de consultas de desbaste")?;
+    let row_levels = ny
+        .checked_mul(levels)
+        .filter(|n| *n <= MAX_ROW_LEVELS)
+        .ok_or("Limite de niveles de desbaste")?;
+    // Cada fila puede tener como maximo dos tramos accesibles desde los extremos.
+    let moves = row_levels
+        .saturating_mul(12)
+        .saturating_add(1)
+        .min(5_000_000);
+    let row_bytes = queries
+        .checked_mul(32)
+        .and_then(|v| v.checked_add(ny.checked_mul(128)?))
+        .ok_or("Memoria de filas fuera de rango")?;
+    let move_bytes = moves
+        .checked_mul(2 * std::mem::size_of::<cam_libre_visor::toolpath_links::PlannedMove>())
+        .ok_or("Memoria de movimientos fuera de rango")?;
+    row_bytes
+        .checked_add(move_bytes)
+        .and_then(|v| v.checked_add(64 * 1024 * 1024))
+        .ok_or_else(|| "Memoria de desbaste fuera de rango".into())
+}
+
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Relaxed) {
         Err("Calculo cancelado".into())
