@@ -109,6 +109,8 @@ impl TestParallelPanel {
             OperationKind::Placeholder => return Err("Selecciona primero una estrategia".into()),
         };
         params.validate()?;
+        let conditions = operation.conditions;
+        conditions.validate_optional().map_err(|e| e.to_string())?;
         let model = project
             .model
             .as_ref()
@@ -132,6 +134,7 @@ impl TestParallelPanel {
         let mut effective = params;
         effective.diameter = tool.diameter_model();
         let plan = SamplingPlan::for_project(model.bounds, effective, project.clearance_mm)?
+            .with_conditions(conditions)?
             .with_geometry(cam.geometry_step_mm())?
             .with_stock(project.stock.as_ref())?
             .with_memory_budget(cam.memory().budget_bytes()?, model.triangles)?;
@@ -868,6 +871,8 @@ mod library_sync_tests {
         project.stock = Some(crate::project::stock::Stock::from_bounds(&bounds));
         let index = project.operations.add_new().unwrap();
         project.operations.items[index].kind = OperationKind::ParallelTest(Parameters::default());
+        project.operations.items[index].conditions =
+            crate::project::operations::default_cutting_conditions();
         project.operations.items[index].tool_id = Some(id.clone());
         project.operations.items[index].status = OperationStatus::Ready;
         static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);

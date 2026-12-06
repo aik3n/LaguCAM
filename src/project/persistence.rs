@@ -695,6 +695,7 @@ mod tests {
                 active: true,
                 visible: true,
                 kind: OperationKind::Placeholder,
+                conditions: Default::default(),
                 status: OperationStatus::Ready,
                 tool_id: Some("550e8400-e29b-41d4-a716-446655440000".into()),
                 tool_number: Some(7),
@@ -705,6 +706,7 @@ mod tests {
                 active: true,
                 visible: true,
                 kind: OperationKind::Placeholder,
+                conditions: Default::default(),
                 status: OperationStatus::Error,
                 tool_id: None,
                 tool_number: None,
@@ -850,6 +852,7 @@ mod tests {
             active: true,
             visible: true,
             kind: OperationKind::Placeholder,
+            conditions: Default::default(),
             status: OperationStatus::NotCalculated,
             tool_id: Some(UUID.into()),
             tool_number: None,
@@ -1105,16 +1108,52 @@ mod parallel_test_persistence_tests {
     }
 
     #[test]
+    fn project_roundtrip_keeps_cutting_conditions_per_operation() {
+        let mut project = Project::default();
+        let a = project.operations.add_parallel_test().unwrap();
+        let b = project.operations.add_parallel_test().unwrap();
+        project.operations.items[a].conditions.feed_mm_min = Some(1234.25);
+        project.operations.items[a].conditions.spindle_rpm = Some(14000.5);
+        project.operations.items[b].conditions.feed_mm_min = None;
+        project.operations.items[b].conditions.spindle_rpm = Some(8123.0);
+        let saved = ProjectState::capture(&project);
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(
+            json["operations"][a]["parallel_test"]["cutting_feed_mm_min"].as_f64(),
+            Some(1234.25)
+        );
+        assert!(
+            json["operations"][b]["parallel_test"]
+                .get("cutting_feed_mm_min")
+                .is_none()
+        );
+        let decoded: ProjectState = serde_json::from_value(json.clone()).unwrap();
+        let restored = decoded.restore(String::new(), None).unwrap();
+        for i in [a, b] {
+            assert_eq!(
+                restored.operations.items[i].conditions,
+                project.operations.items[i].conditions
+            );
+            assert_eq!(
+                restored.operations.items[i].kind,
+                project.operations.items[i].kind
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(ProjectState::capture(&restored)).unwrap(),
+            json
+        );
+    }
+
+    #[test]
     fn rejects_missing_or_bad_parallel_parameters() {
         let mut project = Project::default();
         project.operations.add_parallel_test().unwrap();
         let mut saved = ProjectState::capture(&project);
         saved.operations[0].parallel_test = None;
         assert!(saved.validate(None).is_err());
-        saved.operations[0].parallel_test = Some(ParallelTestParameters {
-            diameter: f64::INFINITY,
-            ..ParallelTestParameters::default()
-        });
+        saved = ProjectState::capture(&project);
+        saved.operations[0].parallel_test.as_mut().unwrap().diameter = f64::INFINITY;
         assert!(saved.validate(None).is_err());
     }
 }

@@ -2,12 +2,17 @@
 use crate::{
     cam_results::index_after_delete,
     cam_session::CamSession,
-    project::{Project, cam_coordinates::WorkFrame, operations::OperationKind},
+    project::{
+        Project,
+        cam_coordinates::WorkFrame,
+        operations::{OperationKind, default_cutting_conditions},
+    },
     strategies::parallel::{
         editor as parallel_editor, params::ParallelTestParameters as Parameters,
     },
     tools::model::ToolLibrary,
 };
+use cam_libre_visor::cam_contract::CuttingConditions;
 use cam_libre_visor::toolpath_validation::{Severity, ValidationReport};
 use eframe::egui;
 
@@ -63,20 +68,24 @@ enum OperationEditorTab {
 struct OperationEditorDraft {
     name: String,
     kind: OperationKind,
+    conditions: CuttingConditions,
     tool_id: Option<String>,
     tool_number: Option<u32>,
 }
 
 impl OperationEditorDraft {
     fn from_operation(op: &crate::project::operations::Operation) -> Self {
-        let mut kind = op.kind.clone();
-        if let OperationKind::ParallelTest(ref mut p) = kind {
-            p.cutting_feed_mm_min.get_or_insert(1000.0);
-            p.spindle_rpm.get_or_insert(5000.0);
+        let kind = op.kind.clone();
+        let mut conditions = op.conditions;
+        if !matches!(&kind, OperationKind::Placeholder) {
+            // Mantener los valores iniciales del borrador; no alterar el proyecto al abrirlo.
+            conditions.feed_mm_min.get_or_insert(1000.0);
+            conditions.spindle_rpm.get_or_insert(5000.0);
         }
         Self {
             name: op.name.clone(),
             kind,
+            conditions,
             tool_id: op.tool_id.clone(),
             tool_number: op.tool_number,
         }
@@ -87,6 +96,9 @@ impl OperationEditorDraft {
             return Err("Escribe un nombre valido para la operacion".into());
         }
         self.kind.validate()?;
+        self.conditions
+            .validate_optional()
+            .map_err(|e| e.to_string())?;
         if !crate::project::operations::nc_tool_number_valid(self.tool_number) {
             return Err("Numero CNC invalido (admitido T1..T9999)".into());
         }
@@ -313,8 +325,10 @@ impl OperationEditor {
                                 });
                                 if parallel != was_parallel {
                                     draft.kind = if parallel {
+                                        draft.conditions = default_cutting_conditions();
                                         OperationKind::ParallelTest(Parameters::default())
                                     } else {
+                                        draft.conditions = CuttingConditions::default();
                                         OperationKind::Placeholder
                                     };
                                 }
@@ -334,16 +348,16 @@ impl OperationEditor {
                             }
                             OperationEditorTab::Condiciones => {
                                 ui.heading("Condiciones de corte");
-                                if let OperationKind::ParallelTest(ref mut p) = draft.kind {
+                                if !matches!(&draft.kind, OperationKind::Placeholder) {
                                     ui.add_enabled_ui(!running, |ui| {
                                         operation_editor_grid(ui, "editor_cutting_conditions", |ui| {
                                             operation_editor_label(ui, "Avance F de corte:");
-                                            let feed = p.cutting_feed_mm_min.get_or_insert(1000.0);
+                                            let feed = draft.conditions.feed_mm_min.get_or_insert(1000.0);
                                             units.drag_mm_sized(ui, feed, 10.0, Some((0.0, 1_000_000.0)), 112.0);
                                             ui.label(format!("{}/min", units.symbol()));
                                             ui.end_row();
                                             operation_editor_label(ui, "Husillo S:");
-                                            let rpm = p.spindle_rpm.get_or_insert(5000.0);
+                                            let rpm = draft.conditions.spindle_rpm.get_or_insert(5000.0);
                                             ui.add_sized([112.0, 24.0],
                                                 egui::DragValue::new(rpm)
                                                     .speed(100.0)
@@ -351,10 +365,10 @@ impl OperationEditor {
                                             ui.label("rpm");
                                             ui.end_row();
                                         });
-                                        if p.cutting_feed_mm_min.is_some_and(|f| !f.is_finite() || f <= 0.0 || f > 1_000_000.0) {
+                                        if draft.conditions.feed_mm_min.is_some_and(|f| !f.is_finite() || f <= 0.0 || f > 1_000_000.0) {
                                             ui.colored_label(egui::Color32::YELLOW, "F debe ser positivo");
                                         }
-                                        if p.spindle_rpm.is_some_and(|s| !s.is_finite() || s <= 0.0 || s > 1_000_000.0) {
+                                        if draft.conditions.spindle_rpm.is_some_and(|s| !s.is_finite() || s <= 0.0 || s > 1_000_000.0) {
                                             ui.colored_label(egui::Color32::YELLOW, "S debe ser positivo");
                                         }
                                     });
@@ -550,12 +564,15 @@ impl OperationEditor {
         if accept {
             // Aplicar una unica vez: el proyecto solo cambia al aceptar o generar.
             if let Some(op) = project.operations.items.get_mut(index) {
-                let modified =
-                    op.name != draft.name || op.kind != draft.kind || op.tool_id != draft.tool_id;
+                let modified = op.name != draft.name
+                    || op.kind != draft.kind
+                    || op.tool_id != draft.tool_id
+                    || op.conditions != draft.conditions;
                 op.tool_number = draft.tool_number;
                 if modified {
                     op.name = draft.name.clone();
                     op.kind = draft.kind.clone();
+                    op.conditions = draft.conditions;
                     op.tool_id = draft.tool_id.clone();
                     cam.operation_changed(index, op);
                 }
@@ -611,10 +628,23 @@ mod operation_editor_tabs_tests {
     }
 
     #[test]
+    fn opening_legacy_cutting_conditions_changes_only_the_draft() {
+        let mut project = Project::default();
+        let index = project.operations.add_parallel_test().unwrap();
+        project.operations.items[index].conditions.feed_mm_min = None;
+        project.operations.items[index].conditions.spindle_rpm = Some(8123.0);
+        let draft = OperationEditorDraft::from_operation(&project.operations.items[index]);
+        assert_eq!(draft.conditions.feed_mm_min, Some(1000.0));
+        assert_eq!(draft.conditions.spindle_rpm, Some(8123.0));
+        assert_eq!(project.operations.items[index].conditions.feed_mm_min, None);
+    }
+
+    #[test]
     fn validates_name_and_test_strategy_parameters() {
         let mut draft = OperationEditorDraft {
             name: " ".into(),
             kind: OperationKind::Placeholder,
+            conditions: CuttingConditions::default(),
             tool_id: None,
             tool_number: None,
         };

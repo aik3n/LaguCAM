@@ -1,6 +1,7 @@
 //! Operaciones CAM: definiciones persistentes, independientes del visor y de OpenGL.
 pub use crate::strategies::parallel::params::{ParallelTestParameters, TestAreaXY};
 use crate::tools::model::ToolId;
+use cam_libre_visor::cam_contract::CuttingConditions;
 #[cfg(test)]
 use cam_libre_visor::toolpath::RasterPattern;
 
@@ -39,11 +40,21 @@ pub struct Operation {
     pub active: bool,
     pub visible: bool,
     pub kind: OperationKind,
+    /// Condiciones de corte por operacion, independientes de la estrategia geometrica.
+    pub conditions: CuttingConditions,
     pub status: OperationStatus,
     pub tool_id: Option<ToolId>,
     /// Numero de herramienta fisico del controlador; no sustituye el UUID de biblioteca.
     pub tool_number: Option<u32>,
     pub toolpath_id: Option<u64>,
+}
+
+/// Valores iniciales del editor al seleccionar una estrategia, no de lectura de disco.
+pub(crate) fn default_cutting_conditions() -> CuttingConditions {
+    CuttingConditions {
+        feed_mm_min: Some(1000.0),
+        spindle_rpm: Some(5000.0),
+    }
 }
 
 pub const MAX_NC_TOOL_NUMBER: u32 = 9999;
@@ -99,6 +110,7 @@ impl Operations {
             active: true,
             visible: true,
             kind: OperationKind::Placeholder,
+            conditions: CuttingConditions::default(),
             status: OperationStatus::NotCalculated,
             tool_id: None,
             tool_number: None,
@@ -131,6 +143,7 @@ impl Operations {
             active: true,
             visible: true,
             kind: OperationKind::ParallelTest(ParallelTestParameters::default()),
+            conditions: default_cutting_conditions(),
             status: OperationStatus::NotCalculated,
             tool_id: None,
             tool_number: None,
@@ -372,48 +385,44 @@ mod cutting_conditions_tests {
     use super::*;
 
     #[test]
-    fn legacy_json_does_not_gain_invented_feeds_or_spindle_values() {
-        let json = r#"{"diameter":4.0,"stepover":10.0,"longitudinal":2.0,"along_x":true}"#;
-        let restored: ParallelTestParameters = serde_json::from_str(json).unwrap();
-        assert_eq!(restored.cutting_feed_mm_min, None);
-        assert_eq!(restored.spindle_rpm, None);
-        assert_eq!(restored.validate(), Ok(()));
-        let value = serde_json::to_value(restored).unwrap();
-        assert!(value.get("cutting_feed_mm_min").is_none());
-        assert!(value.get("spindle_rpm").is_none());
-    }
-
-    #[test]
-    fn configured_feed_and_rpm_roundtrip_independently() {
-        let mut first = ParallelTestParameters::default();
-        let second = ParallelTestParameters::default();
-        first.cutting_feed_mm_min = Some(1200.25);
-        first.spindle_rpm = Some(14000.5);
-        let json = serde_json::to_string(&first).unwrap();
-        assert_eq!(
-            serde_json::from_str::<ParallelTestParameters>(&json).unwrap(),
-            first
-        );
-        assert_eq!(second.cutting_feed_mm_min, Some(1000.0));
-        assert_eq!(second.spindle_rpm, Some(5000.0));
+    fn operations_have_independent_conditions_and_equal_geometry() {
+        let mut operations = Operations::default();
+        let a = operations.add_parallel_test().unwrap();
+        let b = operations.add_parallel_test().unwrap();
+        operations.items[a].conditions.feed_mm_min = Some(1200.25);
+        operations.items[a].conditions.spindle_rpm = Some(14000.5);
+        assert_eq!(operations.items[b].conditions, default_cutting_conditions());
+        assert_eq!(operations.items[a].kind, operations.items[b].kind);
         assert_ne!(
-            OperationKind::ParallelTest(first),
-            OperationKind::ParallelTest(second)
+            operations.items[a].conditions,
+            operations.items[b].conditions
         );
-        assert_eq!(first.validate(), Ok(()));
+        let placeholder = operations.add_new().unwrap();
+        assert_eq!(
+            operations.items[placeholder].conditions,
+            CuttingConditions::default()
+        );
     }
 
     #[test]
     fn configured_invalid_feed_and_spindle_are_rejected() {
         for value in [0.0, -10.0, f64::NAN, f64::INFINITY, 1_000_001.0] {
-            let mut params = ParallelTestParameters {
-                cutting_feed_mm_min: Some(value),
-                ..Default::default()
-            };
-            assert!(params.validate().is_err());
-            params.cutting_feed_mm_min = None;
-            params.spindle_rpm = Some(value);
-            assert!(params.validate().is_err());
+            assert!(
+                CuttingConditions {
+                    feed_mm_min: Some(value),
+                    spindle_rpm: None
+                }
+                .validate_optional()
+                .is_err()
+            );
+            assert!(
+                CuttingConditions {
+                    feed_mm_min: None,
+                    spindle_rpm: Some(value)
+                }
+                .validate_optional()
+                .is_err()
+            );
         }
     }
 }

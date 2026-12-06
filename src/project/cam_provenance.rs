@@ -365,9 +365,9 @@ mod tests {
         };
         if let OperationKind::ParallelTest(ref mut p) = project.operations.items[0].kind {
             p.diameter += 1.0;
-            p.cutting_feed_mm_min = Some(1200.0);
-            p.spindle_rpm = Some(16000.0);
         }
+        project.operations.items[0].conditions.feed_mm_min = Some(1200.0);
+        project.operations.items[0].conditions.spindle_rpm = Some(16000.0);
         assert!(stamp.is_current(&project, 0, &library, None));
         fs::remove_file(path).unwrap();
     }

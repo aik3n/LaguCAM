@@ -17,7 +17,7 @@ use crate::{
     task_progress::PhaseProgress,
     tools::cam_adapter::ResolvedCutter,
 };
-use cam_libre_visor::cam_contract::CamOperationView;
+use cam_libre_visor::cam_contract::{CamOperationView, CuttingConditions};
 use cam_libre_visor::cam_geometry::{
     contact_solver::{ContactQuery, ContactSolver, CutterGeometry},
     service::ContactEngineLimits,
@@ -57,6 +57,7 @@ const CACHE_BYTES: usize = 32 * MIB;
 #[derive(Clone, Debug)]
 pub(crate) struct SamplingPlan {
     params: Parameters,
+    conditions: CuttingConditions,
     clearance_mm: f64,
     geometry_step_mm: Option<f64>,
     memory_budget: usize,
@@ -139,6 +140,7 @@ impl SamplingPlan {
         }
         Ok(Self {
             params,
+            conditions: CuttingConditions::default(),
             clearance_mm,
             geometry_step_mm: None,
             memory_budget: isize::MAX as usize,
@@ -148,6 +150,13 @@ impl SamplingPlan {
             lines,
             samples,
         })
+    }
+
+    /// Captura F/S de la operacion junto al trabajo, no de los parametros geometricos.
+    pub(crate) fn with_conditions(mut self, conditions: CuttingConditions) -> Result<Self, String> {
+        conditions.validate_optional().map_err(|e| e.to_string())?;
+        self.conditions = conditions;
+        Ok(self)
     }
 
     /// Captura las preferencias efectivas sin acoplarlas a la estrategia.
@@ -789,7 +798,7 @@ fn finish_contact_path(
     }
     let validation_start = std::time::Instant::now();
     let validation = validate_planned_toolpath(&linked);
-    let conditions = plan.params.cutting_conditions();
+    let conditions = plan.conditions;
     // La misma trayectoria validada y sus datos F/S forman la vista CAM comun.
     // La vista NO cambia ni recalcula movimientos; la salida sigue en mm/modelo.
     CamOperationView::new(&linked, &validation, conditions)
@@ -1203,6 +1212,27 @@ mod tests {
     }
 
     #[test]
+    fn plan_captures_operation_conditions_without_changing_samples() {
+        let baseline = SamplingPlan::new(bounds(), Parameters::default()).unwrap();
+        let conditions = CuttingConditions {
+            feed_mm_min: Some(1234.25),
+            spindle_rpm: Some(8765.5),
+        };
+        let plan = baseline.clone().with_conditions(conditions).unwrap();
+        assert_eq!(plan.conditions, conditions);
+        assert_eq!(plan.total(), baseline.total());
+        assert_eq!(plan.xy(0, 0), baseline.xy(0, 0));
+        assert!(
+            baseline
+                .with_conditions(CuttingConditions {
+                    feed_mm_min: Some(0.0),
+                    spindle_rpm: None
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
     fn endpoints_and_short_last_step_are_included() {
         let plan = SamplingPlan::new(
             bounds(),
@@ -1215,8 +1245,6 @@ mod tests {
                 offset_z_mm: 0.0,
                 pass_pattern: RasterPattern::Unidirectional,
                 approach_mm: 2.0,
-                cutting_feed_mm_min: None,
-                spindle_rpm: None,
                 area_xy: None,
             },
         )
@@ -1240,8 +1268,6 @@ mod tests {
                 offset_z_mm: 0.0,
                 pass_pattern: RasterPattern::Unidirectional,
                 approach_mm: 2.0,
-                cutting_feed_mm_min: None,
-                spindle_rpm: None,
                 area_xy: None,
             },
         )

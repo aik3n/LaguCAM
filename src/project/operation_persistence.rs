@@ -1,9 +1,9 @@
 //! Persistencia de una operacion CAM: datos comunes y despacho tipado de estrategia.
 //! El formato JSON v3 se mantiene; el proyecto no conoce los detalles de cada conversion.
-use super::operations::{
-    Operation, OperationKind, OperationStatus, ParallelTestParameters, nc_tool_number_valid,
-};
+use super::operations::{Operation, OperationKind, OperationStatus, nc_tool_number_valid};
+use crate::strategies::parallel::params::SavedParallelParameters;
 use crate::tools::model::{ToolId, validate_tool_id};
+use cam_libre_visor::cam_contract::CuttingConditions;
 use serde::{Deserialize, Serialize};
 
 fn operation_active_default() -> bool {
@@ -36,14 +36,17 @@ pub struct SavedOperation {
     pub tool_number: Option<u32>,
     pub toolpath_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parallel_test: Option<ParallelTestParameters>,
+    pub parallel_test: Option<SavedParallelParameters>,
 }
 
 impl SavedOperation {
     pub(super) fn capture(op: &Operation) -> Self {
         let (kind, parallel_test) = match &op.kind {
             OperationKind::Placeholder => ("placeholder", None),
-            OperationKind::ParallelTest(params) => ("parallel_test", Some(*params)),
+            OperationKind::ParallelTest(params) => (
+                "parallel_test",
+                Some(SavedParallelParameters::from_parts(*params, op.conditions)),
+            ),
         };
         let status = if matches!(&op.kind, OperationKind::Placeholder) {
             match op.status {
@@ -74,10 +77,17 @@ impl SavedOperation {
             ("placeholder", Some(_)) => {
                 Err("Una operación antigua no puede incluir parámetros CAM".into())
             }
-            ("parallel_test", Some(params)) => Ok(OperationKind::ParallelTest(params)),
+            ("parallel_test", Some(params)) => Ok(OperationKind::ParallelTest(params.parameters())),
             ("parallel_test", None) => Err("Faltan parámetros de acabado paralelo".into()),
             _ => Err("Tipo o estado de operación incompatible".into()),
         }
+    }
+
+    fn decoded_conditions(&self) -> CuttingConditions {
+        self.parallel_test.map_or_else(
+            CuttingConditions::default,
+            SavedParallelParameters::conditions,
+        )
     }
 
     fn decoded_status(&self) -> Result<OperationStatus, String> {
@@ -102,6 +112,9 @@ impl SavedOperation {
         self.decoded_status()?;
         let kind = self.decoded_kind()?;
         kind.validate_with_clearance(clearance_mm)?;
+        self.decoded_conditions()
+            .validate_optional()
+            .map_err(|e| e.to_string())?;
         if !matches!(&kind, OperationKind::Placeholder) && self.toolpath_id.is_some() {
             return Err("La operación TEST no guarda trayectorias persistentes".into());
         }
@@ -123,6 +136,7 @@ impl SavedOperation {
             active: self.active,
             visible: self.visible,
             kind,
+            conditions: self.decoded_conditions(),
             status,
             tool_id: self.tool_id.clone(),
             tool_number: self.tool_number,
@@ -154,17 +168,38 @@ mod tests {
         let op = saved.restore().unwrap();
         assert_eq!(op.status, OperationStatus::NotCalculated);
         assert!(!op.active && !op.visible);
-        let OperationKind::ParallelTest(params) = &op.kind else {
-            panic!("Se perdio la estrategia");
-        };
-        assert_eq!(params.cutting_feed_mm_min, Some(1234.25));
-        assert_eq!(params.spindle_rpm, None);
+        assert!(matches!(&op.kind, OperationKind::ParallelTest(_)));
+        assert_eq!(op.conditions.feed_mm_min, Some(1234.25));
+        assert_eq!(op.conditions.spindle_rpm, None);
         let mut expected = original;
         expected["status"] = json!("not_calculated");
         assert_eq!(
             serde_json::to_value(SavedOperation::capture(&op)).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn legacy_conditions_remain_missing_and_invalid_values_are_rejected() {
+        let original = json!({
+            "name": "Acabado", "kind": "parallel_test", "status": "not_calculated",
+            "tool_id": null, "toolpath_id": null,
+            "parallel_test": {"diameter": 4.0, "stepover": 10.0, "longitudinal": 2.0, "along_x": true}
+        });
+        let mut saved: SavedOperation = serde_json::from_value(original.clone()).unwrap();
+        let clearance = crate::project::DEFAULT_CLEARANCE_MM;
+        saved.validate(clearance).unwrap();
+        let op = saved.restore().unwrap();
+        assert_eq!(op.conditions, CuttingConditions::default());
+        assert_eq!(
+            serde_json::to_value(SavedOperation::capture(&op)).unwrap(),
+            original
+        );
+        saved.parallel_test.as_mut().unwrap().spindle_rpm = Some(0.0);
+        assert!(saved.validate(clearance).is_err());
+        let mut unknown = original;
+        unknown["parallel_test"]["extra"] = json!(1);
+        assert!(serde_json::from_value::<SavedOperation>(unknown).is_err());
     }
 
     #[test]
@@ -177,7 +212,10 @@ mod tests {
         let clearance = crate::project::DEFAULT_CLEARANCE_MM;
         saved.validate(clearance).unwrap();
         assert_eq!(saved.restore().unwrap().status, OperationStatus::Ready);
-        saved.parallel_test = Some(ParallelTestParameters::default());
+        saved.parallel_test = Some(SavedParallelParameters::from_parts(
+            Default::default(),
+            Default::default(),
+        ));
         assert!(saved.validate(clearance).is_err());
         assert!(saved.restore().is_err());
         saved.kind = "parallel_test".into();
