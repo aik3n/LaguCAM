@@ -175,11 +175,50 @@ fn position_at(initial: [f64; 3], motions: &[DisplayMotion], playhead: f64) -> [
     })
 }
 
-/// Tabla cronologica calculada UNA vez desde el NC ya interpretado.
-/// Los offsets preservan el acceso por movimiento del visor y del material 2.5D.
+/// Vista de solo lectura de un vector compartido. Los rangos son absolutos
+/// respecto al buffer, no respecto a la seleccion anterior.
+#[derive(Clone, Debug)]
+struct SharedSlice<T> {
+    data: Arc<Vec<T>>,
+    range: std::ops::Range<usize>,
+}
+
+impl<T> SharedSlice<T> {
+    fn new(data: Vec<T>) -> Self {
+        let range = 0..data.len();
+        Self {
+            data: Arc::new(data),
+            range,
+        }
+    }
+
+    fn view(&self, range: std::ops::Range<usize>) -> Result<Self, String> {
+        if range.start > range.end || range.end > self.data.len() {
+            return Err("Rango de reproduccion NC invalido".into());
+        }
+        Ok(Self {
+            data: Arc::clone(&self.data),
+            range,
+        })
+    }
+
+    fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+}
+
+impl<T> std::ops::Deref for SharedSlice<T> {
+    type Target = [T];
+    fn deref(&self) -> &Self::Target {
+        &self.data[self.range.clone()]
+    }
+}
+
+/// Una tabla cronologica por programa NC compartido. Cada vista tiene su cero.
+/// Se conserva f64; el tiempo es una estimacion, no una consigna de maquina.
 #[derive(Clone, Debug)]
 struct MotionTimeline {
-    cumulative_secs: Vec<f64>,
+    cumulative_secs: SharedSlice<f64>,
 }
 
 impl MotionTimeline {
@@ -210,11 +249,26 @@ impl MotionTimeline {
             }
             cumulative_secs.push(next);
         }
-        Ok(Self { cumulative_secs })
+        Ok(Self {
+            cumulative_secs: SharedSlice::new(cumulative_secs),
+        })
+    }
+
+    fn view(&self, range: std::ops::Range<usize>) -> Result<Self, String> {
+        if range.start > range.end {
+            return Err("Rango de tiempo NC invalido".into());
+        }
+        let end = range
+            .end
+            .checked_add(1)
+            .ok_or("Rango de tiempo NC invalido")?;
+        Ok(Self {
+            cumulative_secs: self.cumulative_secs.view(range.start..end)?,
+        })
     }
 
     fn total(&self) -> f64 {
-        self.cumulative_secs.last().copied().unwrap_or(0.0)
+        self.cumulative_secs.last().copied().unwrap_or(0.0) - self.cumulative_secs[0]
     }
 
     fn seconds_at(&self, playhead: f64) -> f64 {
@@ -227,7 +281,8 @@ impl MotionTimeline {
         }
         let i = playhead.floor() as usize;
         let fraction = playhead - i as f64;
-        self.cumulative_secs[i] + (self.cumulative_secs[i + 1] - self.cumulative_secs[i]) * fraction
+        let start = self.cumulative_secs[i] - self.cumulative_secs[0];
+        start + (self.cumulative_secs[i + 1] - self.cumulative_secs[i]) * fraction
     }
 
     fn playhead_at(&self, seconds: f64) -> f64 {
@@ -238,16 +293,17 @@ impl MotionTimeline {
         if seconds >= self.total() {
             return n as f64;
         }
+        let base = self.cumulative_secs[0];
         let i = self
             .cumulative_secs
-            .partition_point(|value| *value <= seconds)
+            .partition_point(|value| *value - base <= seconds)
             .saturating_sub(1)
             .min(n - 1);
         let duration = self.cumulative_secs[i + 1] - self.cumulative_secs[i];
         if duration <= 0.0 {
             return i as f64;
         }
-        i as f64 + ((seconds - self.cumulative_secs[i]) / duration).clamp(0.0, 1.0)
+        i as f64 + ((seconds - (self.cumulative_secs[i] - base)) / duration).clamp(0.0, 1.0)
     }
 }
 
@@ -565,17 +621,48 @@ impl ProgramStops {
 #[derive(Clone)]
 struct Playback {
     stops: Arc<Vec<(usize, usize)>>,
-    trace: Arc<NcTrace>,
-    moves: Arc<Vec<DisplayMotion>>,
+    source: PlaybackSource,
+    moves: SharedSlice<DisplayMotion>,
     timeline: Arc<MotionTimeline>,
     frame: WorkFrame,
     identity: PlaybackSession,
+}
+
+/// El NC tecnico y la via individual necesitan la traza completa.
+/// El lote ya tiene un MaterialProgram y movimientos derivados del NC definitivo.
+#[derive(Clone)]
+enum PlaybackSource {
+    Full(Arc<NcTrace>),
+    Batch { initial_work_mm: [f64; 3] },
+}
+
+impl PlaybackSource {
+    fn batch(trace: NcTrace) -> Self {
+        Self::Batch {
+            initial_work_mm: trace.initial.position_work_mm,
+        }
+    }
+
+    fn trace(&self) -> Option<&Arc<NcTrace>> {
+        match self {
+            Self::Full(trace) => Some(trace),
+            Self::Batch { .. } => None,
+        }
+    }
+
+    fn initial_work_mm(&self) -> [f64; 3] {
+        match self {
+            Self::Full(trace) => trace.initial.position_work_mm,
+            Self::Batch { initial_work_mm } => *initial_work_mm,
+        }
+    }
 }
 
 // Only CPU data crosses the channel. The renderer and caches remain in the UI.
 #[derive(Clone)]
 struct PreparedSimulation {
     playback: Playback,
+    // Solo se conserva el texto en la via individual que necesita la traza.
     text: Arc<String>,
     initial: [f64; 3],
     final_identity: FinalIdentity,
@@ -584,6 +671,8 @@ struct PreparedSimulation {
 }
 #[derive(Clone)]
 struct PreparedBatch {
+    // Some solo cuando los movimientos y tiempos abarcan el lote completo.
+    all_stops: Option<Arc<Vec<(usize, usize)>>>,
     program: std::sync::Arc<MaterialProgram>,
     operation: Option<usize>,
     stamp: BatchSimulationStamp,
@@ -596,6 +685,75 @@ const PREPARED_NC_MAX_BYTES: usize = 1024 * 1024 * 1024;
 const PREPARED_NC_MAX_ENTRIES: usize = 8;
 
 impl PreparedSimulation {
+    fn can_share_batch(&self) -> bool {
+        self.batch
+            .as_ref()
+            .is_some_and(|batch| batch.all_stops.is_some())
+    }
+
+    fn select_equivalent_batch(&mut self, index: Option<usize>) -> Result<(), String> {
+        let batch = self.batch.as_mut().ok_or("No hay lote NC")?;
+        let all_stops = batch
+            .all_stops
+            .as_ref()
+            .ok_or("Lote NC sin reproduccion completa")?;
+        let stamp = batch
+            .stamp
+            .for_equivalent_selection(index)
+            .ok_or("Seleccion NC incompatible")?;
+        let operation = if index.is_some() {
+            Some(
+                batch
+                    .program
+                    .operation_count()
+                    .checked_sub(1)
+                    .ok_or("Lote NC vacio")?,
+            )
+        } else {
+            None
+        };
+        let range = if let Some(operation) = operation {
+            batch
+                .program
+                .operation_range(operation)
+                .ok_or("Operacion NC fuera de rango")?
+        } else {
+            0..batch.program.segments().len()
+        };
+        let moves = self.playback.moves.view(range.clone())?;
+        let timeline = Arc::new(self.playback.timeline.view(range.clone())?);
+        let stops = if operation.is_none() {
+            Arc::clone(all_stops)
+        } else {
+            Arc::new(local_program_stops(all_stops, &range))
+        };
+        self.initial = moves.first().map_or_else(
+            || self.playback.source.initial_work_mm(),
+            |m| m.motion.from_work_mm,
+        );
+        self.playback.moves = moves;
+        self.playback.timeline = timeline;
+        self.playback.stops = stops;
+        batch.operation = operation;
+        batch.stamp = stamp.clone();
+        self.final_identity.input = FinalInput::Batch { stamp, operation };
+        Ok(())
+    }
+
+    fn stops_bytes(&self) -> usize {
+        let stops = &self.playback.stops;
+        let mut count = stops.capacity();
+        if let Some(all) = self
+            .batch
+            .as_ref()
+            .and_then(|batch| batch.all_stops.as_ref())
+            && !Arc::ptr_eq(stops, all)
+        {
+            count = count.saturating_add(all.capacity());
+        }
+        count.saturating_mul(std::mem::size_of::<(usize, usize)>())
+    }
+
     fn retained_bytes(&self) -> usize {
         fn vec_bytes<T>(v: &Vec<T>) -> usize {
             v.capacity().saturating_mul(std::mem::size_of::<T>())
@@ -603,10 +761,14 @@ impl PreparedSimulation {
         let pb = &self.playback;
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_add(self.text.capacity())
-            .saturating_add(vec_bytes(&pb.trace.events))
-            .saturating_add(vec_bytes(&pb.moves))
-            .saturating_add(vec_bytes(&pb.stops))
-            .saturating_add(vec_bytes(&pb.timeline.cumulative_secs))
+            .saturating_add(
+                pb.source
+                    .trace()
+                    .map_or(0, |trace| vec_bytes(&trace.events)),
+            )
+            .saturating_add(vec_bytes(&pb.moves.data))
+            .saturating_add(self.stops_bytes())
+            .saturating_add(vec_bytes(&pb.timeline.cumulative_secs.data))
             .saturating_add(16 * 1024); // margen para procedencia y metadatos
         if let Some(batch) = &self.batch {
             bytes = bytes
@@ -624,10 +786,13 @@ impl PreparedSimulation {
         }
         let pb = &self.playback;
         let text_bytes = self.text.capacity();
-        let trace_bytes = vec_bytes(&pb.trace.events);
-        let display_bytes = vec_bytes(&pb.moves);
-        let timeline_bytes = vec_bytes(&pb.timeline.cumulative_secs);
-        let stops_bytes = vec_bytes(&pb.stops);
+        let trace_bytes = pb
+            .source
+            .trace()
+            .map_or(0, |trace| vec_bytes(&trace.events));
+        let display_bytes = vec_bytes(&pb.moves.data);
+        let timeline_bytes = vec_bytes(&pb.timeline.cumulative_secs.data);
+        let stops_bytes = self.stops_bytes();
         let (
             program_bytes,
             keys_bytes,
@@ -667,8 +832,8 @@ impl PreparedSimulation {
             self.final_identity.selection(),
             self.text.len(),
             self.text.capacity(),
-            pb.trace.events.len(),
-            pb.trace.events.capacity(),
+            pb.source.trace().map_or(0, |trace| trace.events.len()),
+            pb.source.trace().map_or(0, |trace| trace.events.capacity()),
             pb.moves.len(),
             pb.moves.capacity(),
             pb.timeline.cumulative_secs.len(),
@@ -687,9 +852,19 @@ struct PreparedNcEntry {
 struct PreparedNcCache {
     entries: VecDeque<PreparedNcEntry>, // LRU: el mas reciente al final
     budget: usize,
+    memory_settings: Option<crate::options::MemorySettings>,
 }
 
 impl PreparedNcCache {
+    fn refresh_budget(&mut self, memory: crate::options::MemorySettings, allocate: bool) {
+        // Consultar memoria al reservar otro programa o cambiar la configuracion.
+        // Una vista compartida no reserva otro buffer de millones de movimientos.
+        if allocate || self.memory_settings != Some(memory) {
+            self.memory_settings = Some(memory);
+            self.set_budget(memory.budget_bytes().unwrap_or(0) / 4);
+        }
+    }
+
     fn bytes(&self) -> usize {
         self.entries
             .iter()
@@ -712,7 +887,10 @@ impl PreparedNcCache {
     }
 
     fn get(&mut self, revision: &crate::nc_job::Revision) -> Option<PreparedSimulation> {
-        let index = self.entries.iter().position(|e| &e.revision == revision)?;
+        let index = self.entries.iter().position(|e| {
+            &e.revision == revision
+                || (e.prepared.can_share_batch() && e.revision.same_batch_program(revision))
+        })?;
         let entry = self.entries.remove(index)?;
         let prepared = entry.prepared.clone(); // Arc: no copiar texto, traza ni movimientos
         self.entries.push_back(entry);
@@ -723,7 +901,12 @@ impl PreparedNcCache {
         // Una sola version por seleccion. No desalojar otros resultados por una
         // entrada que por si sola no cabe.
         let selection = prepared.final_identity.selection();
-        self.retain(|entry| entry.prepared.final_identity.selection() != selection);
+        self.retain(|entry| {
+            entry.prepared.final_identity.selection() != selection
+                && !(prepared.can_share_batch()
+                    && entry.prepared.batch.is_some()
+                    && entry.revision.same_batch_program(&revision))
+        });
         let bytes = prepared.retained_bytes();
         prepared.log_retained_memory(bytes, self.budget);
         if bytes > self.budget {
@@ -746,6 +929,22 @@ impl PreparedNcCache {
             self.budget
         ));
     }
+}
+
+fn local_program_stops(
+    stops: &[(usize, usize)],
+    range: &std::ops::Range<usize>,
+) -> Vec<(usize, usize)> {
+    stops
+        .iter()
+        .filter_map(|&(position, line)| {
+            if position > range.start && position <= range.end {
+                Some((position - range.start, line))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 struct PendingPreparation {
@@ -782,7 +981,7 @@ fn material_limited_cursor(
 
 #[cfg(test)]
 mod compact_material_cursor_tests {
-    use super::{MotionTimeline, ProgramStops, material_limited_cursor};
+    use super::{MotionTimeline, ProgramStops, SharedSlice, material_limited_cursor};
 
     #[test]
     fn stops_wait_for_material_and_resume_in_order() {
@@ -808,7 +1007,7 @@ mod compact_material_cursor_tests {
     #[test]
     fn material_delay_never_rewinds_tool() {
         let timeline = MotionTimeline {
-            cumulative_secs: (0..=20).map(|i| i as f64).collect(),
+            cumulative_secs: SharedSlice::new((0..=20).map(|i| i as f64).collect()),
         };
         assert_eq!(
             material_limited_cursor(10.0, 12.0, 0.0, 1.0, &timeline),
@@ -819,7 +1018,7 @@ mod compact_material_cursor_tests {
     #[test]
     fn progress_stays_close_to_confirmed_material() {
         let timeline = MotionTimeline {
-            cumulative_secs: (0..=20).map(|i| i as f64).collect(),
+            cumulative_secs: SharedSlice::new((0..=20).map(|i| i as f64).collect()),
         };
         assert_eq!(material_limited_cursor(0.0, 4.0, 1.0, 1.0, &timeline), 1.25);
         assert_eq!(
@@ -831,7 +1030,7 @@ mod compact_material_cursor_tests {
     #[test]
     fn dense_nc_horizon_respects_speed_and_program_stop() {
         let timeline = MotionTimeline {
-            cumulative_secs: (0..=10000).map(|i| i as f64 * 0.001).collect(),
+            cumulative_secs: SharedSlice::new((0..=10000).map(|i| i as f64 * 0.001).collect()),
         };
         let slow = material_limited_cursor(0.0, 10000.0, 0.0, 1.0, &timeline);
         let fast = material_limited_cursor(0.0, 10000.0, 0.0, 20.0, &timeline);
@@ -1630,12 +1829,12 @@ impl NcPlaybackUi {
         if index.is_some_and(|i| project.operations.items.get(i).is_none()) {
             return Err("Operacion inexistente".into());
         }
+        let selection = index.map_or(Selection::Operations, Selection::Operation);
         let scope = Scope::Prefix(index);
         let revision = Revision::capture(project, results, library, post, scope);
         // Reusar la preferencia global, sin introducir una opcion nueva.
         // Un fallo al consultar memoria desactiva la retencion, no la simulacion.
-        self.prepared_nc
-            .set_budget(memory.budget_bytes().unwrap_or(0) / 4);
+        self.prepared_nc.refresh_budget(memory, false);
         self.prepared_nc.retain(|entry| {
             entry.revision.current(project, results, library, post)
                 && entry
@@ -1645,24 +1844,37 @@ impl NcPlaybackUi {
                     .is_current(project, source_path, 0)
         });
         if let Some(mut prepared) = self.prepared_nc.get(&revision) {
+            let shared = prepared.final_identity.selection() != selection;
+            let view_valid = !shared || prepared.select_equivalent_batch(index).is_ok();
             // El paso XY solo pertenece al material. El NC interpretado no cambia.
-            let valid = prepared.final_identity.setup_current(
-                project,
-                source_path,
-                prepared.final_identity.spacing_mm,
-            ) && prepared
-                .final_identity
-                .operations_current(project, results, library, post)
+            let valid = view_valid
+                && prepared.final_identity.setup_current(
+                    project,
+                    source_path,
+                    prepared.final_identity.spacing_mm,
+                )
+                && prepared
+                    .final_identity
+                    .operations_current(project, results, library, post)
                 && Self::frame(project).is_ok_and(|frame| frame == prepared.playback.frame)
                 && prepared.playback.identity.source.samples_current();
             if valid {
                 prepared.final_identity.spacing_mm = self.material.spacing_mm();
-                crate::diagnostics::record("[NC PREPARED] cache=hit");
+                crate::diagnostics::record(if shared {
+                    "[NC PREPARED] cache=hit shared=batch"
+                } else {
+                    "[NC PREPARED] cache=hit"
+                });
                 self.panel_error = None;
                 return self.publish_preparation(prepared, project, library, calculate);
             }
-            self.prepared_nc.retain(|entry| entry.revision != revision);
+            self.prepared_nc.retain(|entry| {
+                entry.revision != revision
+                    && !(entry.prepared.can_share_batch()
+                        && entry.revision.same_batch_program(&revision))
+            });
         }
+        self.prepared_nc.refresh_budget(memory, true);
         crate::diagnostics::record("[NC PREPARED] cache=miss");
         let results = scope.snapshot(project, results);
         let project = project.clone();
@@ -1670,7 +1882,6 @@ impl NcPlaybackUi {
         let post = post.clone();
         let source_path = source_path.map(Path::to_path_buf);
         let spacing_mm = self.material.spacing_mm();
-        let selection = index.map_or(Selection::Operations, Selection::Operation);
         let labels: &'static [&'static str] = if calculate {
             &[
                 "Generando NC",
@@ -1858,8 +2069,8 @@ impl NcPlaybackUi {
         Ok(PreparedSimulation {
             playback: Playback {
                 stops: Arc::new(stops),
-                trace: Arc::new(trace),
-                moves: Arc::new(moves),
+                source: PlaybackSource::Full(Arc::new(trace)),
+                moves: SharedSlice::new(moves),
                 timeline: Arc::new(timeline),
                 frame,
                 identity,
@@ -1880,6 +2091,7 @@ impl NcPlaybackUi {
         spacing_mm: f64,
         work: &crate::nc_job::Work,
     ) -> Result<PreparedSimulation, String> {
+        use crate::project::selection::Selection;
         let BatchSimulationInput {
             batch,
             cutters,
@@ -1899,9 +2111,16 @@ impl NcPlaybackUi {
                     .work_to_model(stock, &model.bounds, work_xyz)
                     .map_err(|error| format!("Transformacion NC -> modelo: {error}"))
             })?;
+        let required_start = batch.nc().required_first_move_position_work_mm;
+        drop(batch);
         drop(interpretation_span);
         work.advance(2)?;
         let _span = crate::diagnostics::Span::event("Worker preparar reproduccion NC");
+        let index = match stamp.selection() {
+            Selection::Operations => None,
+            Selection::Operation(index) => Some(index),
+            _ => return Err("Seleccion de lote NC invalida".into()),
+        };
         let range = selected
             .map(|i| {
                 program
@@ -1910,26 +2129,34 @@ impl NcPlaybackUi {
             })
             .transpose()?
             .unwrap_or(0..program.segments().len());
-        let (moves, motion_count) = motion_list_range(&trace, range.clone());
+        // Solo la ultima activa y Todas tienen exactamente el mismo lote.
+        // Los prefijos cortos siguen usando la reproduccion local anterior:
+        // no asignar millones de movimientos anteriores que no se van a mostrar.
+        let full =
+            index.is_none() || index == project.operations.items.iter().rposition(|op| op.active);
+        let stored_range = if full {
+            0..program.segments().len()
+        } else {
+            range.clone()
+        };
+        let (moves, motion_count) = motion_list_range(&trace, stored_range);
         if motion_count != program.segments().len() || tools.len() != program.intervals().len() {
             return Err("Reproduccion NC y procedencia CAM no coinciden".into());
         }
-        let stops = program_stops(&trace)
-            .into_iter()
-            .filter_map(|(position, line)| {
-                (selected.is_none() || (position > range.start && position <= range.end))
-                    .then(|| (position - range.start, line))
-            })
-            .collect();
+        let raw_stops = program_stops(&trace);
+        let stops = Arc::new(if full {
+            raw_stops
+        } else {
+            local_program_stops(&raw_stops, &range)
+        });
+        let all_stops = full.then(|| Arc::clone(&stops));
+        let source = PlaybackSource::batch(trace);
         let timeline = MotionTimeline::from_motions(&moves)?;
         work.check()?;
         let keys = material_cache_keys(project, &program, work)?;
-        let nc = batch.into_nc();
         let initial = moves
             .first()
-            .map_or(nc.required_first_move_position_work_mm, |m| {
-                m.motion.from_work_mm
-            });
+            .map_or(required_start, |m| m.motion.from_work_mm);
         let final_identity = FinalIdentity {
             source: identity.source.clone(),
             context: keys.0,
@@ -1939,27 +2166,32 @@ impl NcPlaybackUi {
                 operation: selected,
             },
         };
-        Ok(PreparedSimulation {
+        let mut prepared = PreparedSimulation {
             playback: Playback {
-                stops: Arc::new(stops),
-                trace: Arc::new(trace),
-                moves: Arc::new(moves),
+                stops,
+                source,
+                moves: SharedSlice::new(moves),
                 timeline: Arc::new(timeline),
                 frame,
                 identity,
             },
-            text: Arc::new(nc.text),
+            text: Arc::new(String::new()),
             initial,
             final_identity,
             signature: None,
             batch: Some(PreparedBatch {
-                program: std::sync::Arc::new(program),
+                all_stops,
+                program: Arc::new(program),
                 operation: selected,
                 stamp,
                 tools,
                 keys,
             }),
-        })
+        };
+        if full {
+            prepared.select_equivalent_batch(index)?;
+        }
+        Ok(prepared)
     }
 
     fn publish_preparation(
@@ -2100,9 +2332,11 @@ impl NcPlaybackUi {
                 .prepare_batch_progressive(project, program.clone())
         } else {
             match self.playback.as_ref() {
-                Some(pb) => self
-                    .material
-                    .prepare_progressive_compact(project, library, &pb.trace),
+                Some(pb) => self.material.prepare_progressive_compact(
+                    project,
+                    library,
+                    pb.source.trace().ok_or("No hay traza NC individual")?,
+                ),
                 None => Err("No hay programa NC interpretado".into()),
             }
         }
@@ -2200,7 +2434,11 @@ impl NcPlaybackUi {
                 .playback
                 .as_ref()
                 .ok_or("No hay programa NC interpretado")?;
-            self.material.prepare_compact(project, library, &pb.trace)
+            self.material.prepare_compact(
+                project,
+                library,
+                pb.source.trace().ok_or("No hay traza NC individual")?,
+            )
         }
     }
 
@@ -2678,8 +2916,8 @@ impl NcPlaybackUi {
         self.program_stops = ProgramStops::default();
         self.playback = Some(Playback {
             stops: Arc::new(program_stops(&trace)),
-            trace: Arc::new(trace),
-            moves: Arc::new(moves),
+            source: PlaybackSource::Full(Arc::new(trace)),
+            moves: SharedSlice::new(moves),
             timeline: Arc::new(timeline),
             frame,
             identity,
@@ -2809,12 +3047,14 @@ impl NcPlaybackUi {
             if ui.button("Interpretar NC y preparar trayectoria").clicked() {
                 interpret = true;
             }
-            if let Some(pb) = &self.playback {
+            if let Some(pb) = &self.playback
+                && let Some(trace) = pb.source.trace()
+            {
                 ui.separator();
                 ui.label(format!(
                     "{} movimientos NC · {} eventos interpretados · {} lineas NC",
                     pb.moves.len(),
-                    pb.trace.events.len(),
+                    trace.events.len(),
                     self.nc_text.lines().count()
                 ));
                 if let Some(line) = self.program_stops.paused_line {
@@ -2882,7 +3122,7 @@ impl NcPlaybackUi {
                     let xyz = position_at(
                         pb.moves
                             .first()
-                            .map_or(pb.trace.initial.position_work_mm, |m| m.motion.from_work_mm),
+                            .map_or_else(|| pb.source.initial_work_mm(), |m| m.motion.from_work_mm),
                         &pb.moves,
                         self.playhead,
                     );
@@ -2902,9 +3142,9 @@ impl NcPlaybackUi {
                     ui.small("Vista de trazos simplificada por rendimiento; reproduccion y posicion conservan todos los movimientos.");
                 }
             }
-            if let Some(pb) = &self.playback {
+            if let Some(trace) = self.playback.as_ref().and_then(|pb| pb.source.trace()) {
                 self.material
-                    .show(ui, project, tool_library, &pb.trace, self.playhead);
+                    .show(ui, project, tool_library, trace, self.playhead);
                 let selected_tool = self
                     .material
                     .selected_tool_id()
@@ -2912,7 +3152,7 @@ impl NcPlaybackUi {
                 let link = evaluate_tool_link(
                     self.source_tool.as_ref(),
                     selected_tool,
-                    trace_changes_tool(&pb.trace),
+                    trace_changes_tool(trace),
                 );
                 ui.colored_label(
                     link.color(),
@@ -2920,7 +3160,11 @@ impl NcPlaybackUi {
                 );
             }
         }
-        if self.playback.is_some() {
+        if self
+            .playback
+            .as_ref()
+            .is_some_and(|pb| pb.source.trace().is_some())
+        {
             ui.separator();
             egui::CollapsingHeader::new("Verificacion preliminar del programa NC")
                         .default_open(true)
@@ -2943,7 +3187,7 @@ impl NcPlaybackUi {
                             });
                         let selected_tool = chosen.as_deref().and_then(|id| tool_library.get(id));
                         let link = evaluate_tool_link(
-                            self.source_tool.as_ref(), selected_tool, self.playback.as_ref().is_some_and(|pb| trace_changes_tool(&pb.trace))
+                            self.source_tool.as_ref(), selected_tool, self.playback.as_ref().and_then(|pb| pb.source.trace()).is_some_and(|trace| trace_changes_tool(trace))
                         );
                         ui.colored_label(link.color(), format!(
                             "Fresa de verificacion: {}", link.label()
@@ -3052,7 +3296,10 @@ impl NcPlaybackUi {
                 }
                 let max = stock.max().ok_or("Limites del bruto invalidos")?;
                 let report = verify_trace(
-                    &playback.trace,
+                    playback
+                        .source
+                        .trace()
+                        .ok_or("No hay traza NC para verificar")?,
                     StockEnvelope {
                         min_mm: stock.min,
                         max_mm: max,
@@ -3210,7 +3457,7 @@ impl NcPlaybackUi {
             let tip = position_at(
                 pb.moves
                     .first()
-                    .map_or(pb.trace.initial.position_work_mm, |m| m.motion.from_work_mm),
+                    .map_or_else(|| pb.source.initial_work_mm(), |m| m.motion.from_work_mm),
                 &pb.moves,
                 self.material.visual_cursor(self.playhead),
             );
@@ -3333,7 +3580,7 @@ impl NcPlaybackUi {
         let tip = position_at(
             pb.moves
                 .first()
-                .map_or(pb.trace.initial.position_work_mm, |m| m.motion.from_work_mm),
+                .map_or_else(|| pb.source.initial_work_mm(), |m| m.motion.from_work_mm),
             &pb.moves,
             self.material.visual_cursor(self.playhead),
         );
@@ -3500,8 +3747,14 @@ mod tests {
         }
         let hit = cache.get(&revision(0)).unwrap();
         assert!(Arc::ptr_eq(&hit.text, &prepared.text));
-        assert!(Arc::ptr_eq(&hit.playback.trace, &prepared.playback.trace));
-        assert!(Arc::ptr_eq(&hit.playback.moves, &prepared.playback.moves));
+        assert!(Arc::ptr_eq(
+            hit.playback.source.trace().unwrap(),
+            prepared.playback.source.trace().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &hit.playback.moves.data,
+            &prepared.playback.moves.data
+        ));
         assert!(Arc::ptr_eq(
             &hit.playback.timeline,
             &prepared.playback.timeline
@@ -3513,6 +3766,22 @@ mod tests {
         assert!(cache.entries.is_empty());
         assert!(!hit.playback.moves.is_empty()); // la sesion sobrevive al desalojo
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn batch_playback_releases_trace_preserving_initial_position() {
+        let initial = [1.0, 2.0, 5.0];
+        let trace = interpret_program(
+            "G21\nG90\nG94\nG0 X2 Y2 Z5\nM30\n",
+            NcPlaybackUi::initial_at(initial),
+        )
+        .unwrap();
+        let full = PlaybackSource::Full(Arc::new(trace.clone()));
+        let batch = PlaybackSource::batch(trace);
+        assert!(batch.trace().is_none());
+        assert_eq!(batch.initial_work_mm(), initial);
+        assert_eq!(batch.initial_work_mm(), full.initial_work_mm());
+        assert!(!full.trace().unwrap().events.is_empty());
     }
 
     #[test]
@@ -3605,6 +3874,35 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn shared_batch_views_reuse_allocations_and_rebase_clock_and_stops() {
+        let all = SharedSlice::new(motion_list(&simple()));
+        let clock = MotionTimeline::from_motions(&all).unwrap();
+        let local = all.view(1..2).unwrap();
+        let local_clock = clock.view(1..2).unwrap();
+        assert!(Arc::ptr_eq(&all.data, &local.data));
+        assert!(Arc::ptr_eq(
+            &clock.cumulative_secs.data,
+            &local_clock.cumulative_secs.data
+        ));
+        assert_eq!(&*local, &all[1..]);
+        assert_eq!(local_clock.seconds_at(0.0), 0.0);
+        assert!((local_clock.total() - 0.5).abs() < 1e-12);
+        assert!((local_clock.seconds_at(0.5) - 0.25).abs() < 1e-12);
+        assert!((local_clock.playhead_at(0.25) - 0.5).abs() < 1e-12);
+        let back = local.view(0..2).unwrap();
+        let back_clock = local_clock.view(0..2).unwrap();
+        assert!(Arc::ptr_eq(&all.data, &back.data));
+        assert_eq!(&*all, &*back);
+        assert_eq!(clock.total(), back_clock.total());
+        assert!(all.view(0..3).is_err());
+        assert!(clock.view(0..3).is_err());
+        assert_eq!(
+            local_program_stops(&[(0, 1), (1, 2), (2, 3), (3, 4)], &(1..2)),
+            vec![(1, 3)]
+        );
     }
 
     #[test]

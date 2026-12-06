@@ -114,6 +114,18 @@ impl Revision {
             operations,
         }
     }
+    /// Dos alcances de simulacion pueden describir exactamente el mismo lote NC.
+    /// No sirve para exportaciones individuales ni operaciones inactivas.
+    pub(crate) fn same_batch_program(&self, other: &Self) -> bool {
+        matches!(self.scope, Scope::Prefix(_))
+            && matches!(other.scope, Scope::Prefix(_))
+            && !self.operations.is_empty()
+            && self.operations.iter().all(|op| op.active)
+            && self.setup == other.setup
+            && self.profile == other.profile
+            && self.operations == other.operations
+    }
+
     pub(crate) fn current(
         &self,
         project: &Project,
@@ -330,6 +342,29 @@ mod tests {
         project.model_session += 1;
         assert!(!rev.current(&project, &results, &library, &post));
     }
+    #[test]
+    fn equivalent_batch_scopes_share_only_identical_active_programs() {
+        let post = PostUi::test_default();
+        let mut project = Project::default();
+        project.operations.items = vec![operation(true), operation(true), operation(false)];
+        let results = CamResults::default();
+        let library = ToolLibrary::default();
+        let capture =
+            |project: &Project, scope| Revision::capture(project, &results, &library, &post, scope);
+        let all = capture(&project, Scope::Prefix(None));
+        let last = capture(&project, Scope::Prefix(Some(1)));
+        assert_ne!(all.scope, last.scope);
+        assert!(all.same_batch_program(&last));
+        assert!(last.same_batch_program(&all));
+        assert!(!all.same_batch_program(&capture(&project, Scope::Prefix(Some(0)))));
+        assert!(!all.same_batch_program(&capture(&project, Scope::Prefix(Some(2)))));
+        assert!(!all.same_batch_program(&capture(&project, Scope::One(1))));
+        project.operations.items[0].visible = false;
+        assert!(last.same_batch_program(&capture(&project, Scope::Prefix(None))));
+        project.operations.items[2].active = true;
+        assert!(!last.same_batch_program(&capture(&project, Scope::Prefix(None))));
+    }
+
     #[test]
     fn cancelled_ready_job_never_returns_value() {
         let post = PostUi::test_default();

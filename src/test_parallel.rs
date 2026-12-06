@@ -2,7 +2,9 @@
 //! El muestreo y el calculo geometrico residen en strategies::parallel.
 use crate::cam_execution::CamJob;
 use crate::cam_geometry_cache::GeometryCache;
-use crate::cam_results::{CamResult, CamResults, index_after_delete};
+#[cfg(test)]
+use crate::cam_results::CamResult;
+use crate::cam_results::{CamResults, index_after_delete};
 #[cfg(test)]
 use crate::strategies::StrategyResultDetails;
 use crate::strategies::parallel::result::ParallelCalculationReport;
