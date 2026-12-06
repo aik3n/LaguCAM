@@ -6,6 +6,7 @@ mod cam_execution;
 mod cam_geometry_cache;
 mod cam_markers_3d;
 mod cam_results;
+mod cam_session;
 mod diagnostics;
 mod icons;
 mod machine_ui;
