@@ -124,13 +124,14 @@ struct DisplayMotion {
 }
 
 /// El FROM de cada movimiento es el TO anterior; conservarlo una sola vez.
+/// F=0 representa G0; G1 exige F finito y positivo en el contrato NC.
+/// La linea fisica cabe en u32 (limite del texto NC: 512 MiB).
 /// No se cuantizan coordenadas ni avances del NC interpretado.
 #[derive(Clone, Copy, Debug)]
 struct StoredDisplayMotion {
     to_work_mm: [f64; 3],
-    effective_feed_mm_min: Option<f64>,
-    kind: NcMotionKind,
-    line: usize,
+    feed_mm_min: f64,
+    line: u32,
 }
 
 /// Una posicion inicial por buffer, y vistas con indices absolutos compartidos.
@@ -168,14 +169,19 @@ impl DisplayPath {
         } else {
             self.points.data[absolute - 1].to_work_mm
         };
+        let rapid = point.feed_mm_min == 0.0;
         Some(DisplayMotion {
             motion: NcMotion {
-                kind: point.kind,
+                kind: if rapid {
+                    NcMotionKind::Rapid
+                } else {
+                    NcMotionKind::LinearFeed
+                },
                 from_work_mm,
                 to_work_mm: point.to_work_mm,
-                effective_feed_mm_min: point.effective_feed_mm_min,
+                effective_feed_mm_min: (!rapid).then_some(point.feed_mm_min),
             },
-            line: point.line,
+            line: point.line as usize,
         })
     }
 
@@ -213,11 +219,21 @@ fn motion_list(trace: &NcTrace) -> Result<DisplayPath, String> {
                     event.source_line
                 ));
             }
+            let feed_mm_min = match (motion.kind, motion.effective_feed_mm_min) {
+                (NcMotionKind::Rapid, None) => 0.0,
+                (NcMotionKind::LinearFeed, Some(feed)) if feed.is_finite() && feed > 0.0 => feed,
+                _ => return Err(format!("Linea {}: avance NC invalido", event.source_line)),
+            };
+            let line = u32::try_from(event.source_line).map_err(|_| {
+                format!(
+                    "Linea {}: numero de linea NC fuera de rango",
+                    event.source_line
+                )
+            })?;
             points.push(StoredDisplayMotion {
                 to_work_mm: motion.to_work_mm,
-                effective_feed_mm_min: motion.effective_feed_mm_min,
-                kind: motion.kind,
-                line: event.source_line,
+                feed_mm_min,
+                line,
             });
             previous = motion.to_work_mm;
         }
@@ -4084,9 +4100,10 @@ mod tests {
         assert!(empty.is_empty());
         assert!(empty.first().is_none() && empty.last().is_none());
         assert_eq!(empty.iter().count(), 0);
+        assert_eq!(std::mem::size_of::<StoredDisplayMotion>(), 40);
         assert_eq!(
             std::mem::size_of::<DisplayMotion>() - std::mem::size_of::<StoredDisplayMotion>(),
-            24
+            40
         );
     }
 
@@ -4102,6 +4119,40 @@ mod tests {
             motion.from_work_mm[0] += 1.0;
         }
         assert!(motion_list(&trace).is_err());
+    }
+
+    #[test]
+    fn compact_display_rejects_invalid_feed_and_line() {
+        for (kind, feed) in [
+            (NcMotionKind::Rapid, Some(100.0)),
+            (NcMotionKind::LinearFeed, None),
+            (NcMotionKind::LinearFeed, Some(0.0)),
+            (NcMotionKind::LinearFeed, Some(-1.0)),
+            (NcMotionKind::LinearFeed, Some(f64::NAN)),
+            (NcMotionKind::LinearFeed, Some(f64::INFINITY)),
+        ] {
+            let mut trace = simple();
+            let event = trace
+                .events
+                .iter_mut()
+                .find(|event| matches!(event.kind, NcEventKind::Motion(_)))
+                .unwrap();
+            if let NcEventKind::Motion(ref mut motion) = event.kind {
+                motion.kind = kind;
+                motion.effective_feed_mm_min = feed;
+            }
+            assert!(motion_list(&trace).is_err());
+        }
+        let mut trace = simple();
+        let event = trace
+            .events
+            .iter_mut()
+            .find(|event| matches!(event.kind, NcEventKind::Motion(_)))
+            .unwrap();
+        if let Ok(line) = usize::try_from(u64::from(u32::MAX) + 1) {
+            event.source_line = line;
+            assert!(motion_list(&trace).is_err());
+        }
     }
 
     #[test]
