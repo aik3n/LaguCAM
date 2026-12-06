@@ -95,6 +95,58 @@ fn vertical(m: &PlannedMove) -> bool {
     m.from[0] == m.to[0] && m.from[1] == m.to[1]
 }
 
+/// Reglas geometricas comunes, independientes del orden de pasadas.
+/// false: coordenadas no utilizables; se reinicia la continuidad igual que antes.
+#[inline]
+fn check_common_move(
+    report: &mut ValidationReport,
+    i: usize,
+    m: &PlannedMove,
+    last_end: &mut Option<[f64; 3]>,
+) -> bool {
+    let at = Some((i, m.pass_index));
+    report.checked_moves += 1;
+    if m.kind == PlannedMoveKind::Cutting {
+        report.cutting_moves += 1;
+    }
+    if !m.from.iter().chain(m.to.iter()).all(|x| x.is_finite()) {
+        report.error(
+            IssueCode::InvalidCoordinates,
+            at,
+            "Movimiento con NaN o infinito",
+        );
+        *last_end = None;
+        return false;
+    }
+    if m.from
+        .iter()
+        .zip(m.to.iter())
+        .any(|(a, b)| !(b - a).is_finite())
+    {
+        report.error(
+            IssueCode::NumericOverflow,
+            at,
+            "Diferencia XYZ fuera del rango f64",
+        );
+        *last_end = None;
+        return false;
+    }
+    if let Some(last) = *last_end
+        && last != m.from
+    {
+        report.error(
+            IssueCode::Discontinuity,
+            at,
+            format!("Salto: fin anterior {:?}, inicio actual {:?}", last, m.from),
+        );
+    }
+    *last_end = Some(m.to);
+    if m.from == m.to {
+        report.error(IssueCode::ZeroLength, at, "Movimiento de longitud cero");
+    }
+    true
+}
+
 /// Valida el acabado paralelo: entrada/salida global, aproximaciones y
 /// retiradas locales, enlaces XY a Z de aproximacion. No altera la trayectoria.
 /// No inspecciona STL ni material restante; no certifica seguridad de maquina.
@@ -135,44 +187,8 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
 
     for (i, m) in path.moves.iter().enumerate() {
         let at = Some((i, m.pass_index));
-        report.checked_moves += 1;
-        if m.kind == PlannedMoveKind::Cutting {
-            report.cutting_moves += 1;
-        }
-        if !m.from.iter().chain(m.to.iter()).all(|x| x.is_finite()) {
-            report.error(
-                IssueCode::InvalidCoordinates,
-                at,
-                "Movimiento con NaN o infinito",
-            );
-            last_end = None;
+        if !check_common_move(&mut report, i, m, &mut last_end) {
             continue;
-        }
-        if m.from
-            .iter()
-            .zip(m.to.iter())
-            .any(|(a, b)| !(b - a).is_finite())
-        {
-            report.error(
-                IssueCode::NumericOverflow,
-                at,
-                "Diferencia XYZ fuera del rango f64",
-            );
-            last_end = None;
-            continue;
-        }
-        if let Some(last) = last_end
-            && last != m.from
-        {
-            report.error(
-                IssueCode::Discontinuity,
-                at,
-                format!("Salto: fin anterior {:?}, inicio actual {:?}", last, m.from),
-            );
-        }
-        last_end = Some(m.to);
-        if m.from == m.to {
-            report.error(IssueCode::ZeroLength, at, "Movimiento de longitud cero");
         }
         if phase != Phase::AtClearance
             && m.kind != PlannedMoveKind::RapidTraverse
@@ -377,6 +393,67 @@ mod tests {
     }
     fn has(report: &ValidationReport, code: IssueCode) -> bool {
         report.issues.iter().any(|x| x.code == code)
+    }
+
+    #[test]
+    fn common_move_checks_preserve_counts_order_and_reset_continuity() {
+        let mut report = ValidationReport::default();
+        let mut last_end = None;
+        let first = PlannedMove {
+            kind: PlannedMoveKind::Cutting,
+            from: [0.0, 0.0, 0.0],
+            to: [1.0, 0.0, 0.0],
+            pass_index: 9,
+        };
+        let jump_and_zero = PlannedMove {
+            from: [2.0, 0.0, 0.0],
+            to: [2.0, 0.0, 0.0],
+            ..first
+        };
+        let invalid = PlannedMove {
+            from: [f64::NAN, 0.0, 0.0],
+            ..first
+        };
+        let overflow = PlannedMove {
+            from: [-f64::MAX, 0.0, 0.0],
+            to: [f64::MAX, 0.0, 0.0],
+            ..first
+        };
+        assert!(check_common_move(&mut report, 0, &first, &mut last_end));
+        assert!(check_common_move(
+            &mut report,
+            1,
+            &jump_and_zero,
+            &mut last_end
+        ));
+        assert!(!check_common_move(&mut report, 2, &invalid, &mut last_end));
+        assert_eq!(last_end, None);
+        assert!(!check_common_move(&mut report, 3, &overflow, &mut last_end));
+        assert_eq!(last_end, None);
+        assert!(check_common_move(&mut report, 4, &first, &mut last_end));
+        assert_eq!(last_end, Some(first.to));
+        assert_eq!(report.checked_moves, 5);
+        assert_eq!(report.cutting_moves, 5);
+        assert_eq!(
+            report
+                .issues
+                .iter()
+                .map(|issue| (issue.code, issue.move_index))
+                .collect::<Vec<_>>(),
+            vec![
+                (IssueCode::Discontinuity, Some(1)),
+                (IssueCode::ZeroLength, Some(1)),
+                (IssueCode::InvalidCoordinates, Some(2)),
+                (IssueCode::NumericOverflow, Some(3)),
+            ]
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .all(|issue| issue.pass_index == Some(9))
+        );
+        assert!(!report.is_structurally_valid());
     }
 
     #[test]

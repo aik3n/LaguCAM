@@ -1,15 +1,15 @@
 //! Nucleo del acabado paralelo: muestreo, contactos BVH/Z-grid y trayectoria neutral.
 //! Sin interfaz, sin NC y sin simulacion de material.
 pub mod params;
+pub(crate) mod result;
 
 use self::params::ParallelTestParameters as Parameters;
 #[cfg(test)]
 use self::params::TestAreaXY;
+use self::result::{ParallelCalculationReport, ParallelResultDetails, ParallelTimings};
 use crate::{
-    cam_results::{CamCalculationReport, CamResult, CamTimings},
-    project::cam_provenance::CamProvenance,
-    stl::Bounds,
-    task_progress::PhaseProgress,
+    cam_results::CamResult, project::cam_provenance::CamProvenance, stl::Bounds,
+    strategies::StrategyResultDetails, task_progress::PhaseProgress,
     tools::cam_adapter::ResolvedCutter,
 };
 use cam_libre_visor::cam_contract::CamOperationView;
@@ -277,95 +277,6 @@ impl SamplingPlan {
         xy[along] = advance(along, sample, self.samples, self.params.longitudinal);
         xy[across] = advance(across, line, self.lines, self.params.stepover);
         xy
-    }
-}
-
-impl CamCalculationReport {
-    fn new(
-        plan: &SamplingPlan,
-        triangles: u32,
-        cutter: CutterGeometry,
-        workers: usize,
-        hits: usize,
-        timings: CamTimings,
-        diagnostics: String,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            geometry_step_mm: plan.geometry_step_mm,
-            cutter,
-            params: plan.params,
-            workers,
-            triangles,
-            passes: plan.lines,
-            samples: plan.samples,
-            queries: plan.total(),
-            hits,
-            timings,
-            memory: plan.memory_log(triangles)?,
-            diagnostics,
-        })
-    }
-
-    pub(crate) fn engine(&self) -> &'static str {
-        if self.geometry_step_mm.is_some() {
-            "Z-grid"
-        } else {
-            "BVH"
-        }
-    }
-
-    pub(crate) fn tool_label(&self) -> String {
-        let kind = match self.cutter {
-            CutterGeometry::Flat { .. } => "Plana",
-            CutterGeometry::BallNose { .. } => "Esférica",
-            CutterGeometry::BullNose { .. } => "Toroidal",
-            CutterGeometry::VBit { .. } => "V-bit",
-            CutterGeometry::ConicalFlat { .. } => "Cónica plana",
-            CutterGeometry::ConicalBall { .. } => "Cónica esférica",
-        };
-        format!("{kind} Ø{} mm", self.params.diameter)
-    }
-
-    pub(crate) fn queries_per_sec(&self) -> f64 {
-        self.queries as f64 / self.timings.contacts.max(f64::MIN_POSITIVE)
-    }
-
-    fn perf_text(&self) -> String {
-        let t = &self.timings;
-        format!(
-            "[CAM PERF] triangles={} passes={} samples_per_pass={} queries={} hits={}\n[CAM PERF] prepare_s={:.6} contacts_s={:.6} trajectory_s={:.6} planning_s={:.6} validation_s={:.6} total_s={:.6} queries_per_s={:.1}",
-            self.triangles,
-            self.passes,
-            self.samples,
-            self.queries,
-            self.hits,
-            t.prepare,
-            t.contacts,
-            t.trajectory,
-            t.planning,
-            t.validation,
-            t.total,
-            self.queries_per_sec()
-        )
-    }
-
-    pub(crate) fn full_text(&self) -> String {
-        format!(
-            "[CAM PARAMETERS] engine={} workers={} geometry_step_mm={:?} cutter={:?} allowance_mm={} offset_z_mm={} stepover_mm={} longitudinal_mm={} direction={} pattern={:?}\n{}\n{}\n{}",
-            self.engine(),
-            self.workers,
-            self.geometry_step_mm,
-            self.cutter,
-            self.params.allowance_mm,
-            self.params.offset_z_mm,
-            self.params.stepover,
-            self.params.longitudinal,
-            if self.params.along_x { "X" } else { "Y" },
-            self.params.pass_pattern.label(),
-            self.memory,
-            self.diagnostics,
-            self.perf_text()
-        )
     }
 }
 
@@ -814,13 +725,13 @@ fn compute_with_workers_cached(
         cached_queries,
     );
     eprintln!("{contact_diagnostics}");
-    let calculation_report = CamCalculationReport::new(
+    let calculation_report = ParallelCalculationReport::new(
         plan,
         expected_triangles,
         cutter,
         workers,
         contacts,
-        CamTimings {
+        ParallelTimings {
             prepare: prepare_secs,
             contacts: contacts_secs,
             trajectory: trajectory_secs,
@@ -831,7 +742,8 @@ fn compute_with_workers_cached(
         format!("{cache_diagnostics}\n{engine_diagnostics}\n{contact_diagnostics}"),
     )?;
     eprintln!("{}", calculation_report.perf_text());
-    outcome.calculation_report = Some(calculation_report);
+    let StrategyResultDetails::Parallel(details) = &mut outcome.details;
+    details.calculation_report = Some(calculation_report);
     Ok(outcome)
 }
 
@@ -884,14 +796,16 @@ fn finish_contact_path(
     let validation_secs = validation_start.elapsed().as_secs_f64();
     Ok((
         CamResult {
-            calculation_report: None,
-            toolpath,
             linked,
             validation,
             conditions,
-            contacts,
-            lines_count: plan.lines,
-            samples_per_line: plan.samples,
+            details: StrategyResultDetails::Parallel(ParallelResultDetails {
+                calculation_report: None,
+                toolpath,
+                contacts,
+                lines_count: plan.lines,
+                samples_per_line: plan.samples,
+            }),
         },
         planning_secs,
         validation_secs,
@@ -1165,13 +1079,13 @@ fn compute_zgrid(
     if cancelled.load(Ordering::Relaxed) {
         return Err("Calculo cancelado".into());
     }
-    let calculation_report = CamCalculationReport::new(
+    let calculation_report = ParallelCalculationReport::new(
         plan,
         expected_triangles,
         cutter,
         workers,
         contacts,
-        CamTimings {
+        ParallelTimings {
             prepare: prepare_secs,
             contacts: contacts_secs,
             trajectory: trajectory_secs,
@@ -1182,7 +1096,8 @@ fn compute_zgrid(
         diagnostics,
     )?;
     eprintln!("{}", calculation_report.perf_text());
-    outcome.calculation_report = Some(calculation_report);
+    let StrategyResultDetails::Parallel(details) = &mut outcome.details;
+    details.calculation_report = Some(calculation_report);
     Ok(outcome)
 }
 
@@ -1546,12 +1461,15 @@ mod operation_to_solver_tests {
             )
             .unwrap();
             // El mismo contacto debe atravesar la conversión a trayectoria sin cambiar Z.
-            let nominal_z = original.toolpath.segments[0].points[0][2];
-            let roughing_z = roughing.toolpath.segments[0].points[0][2];
-            assert_eq!(roughing.toolpath.raster_passes, roughing.lines_count);
+            let nominal_z = original.details.parallel().toolpath.segments[0].points[0][2];
+            let roughing_z = roughing.details.parallel().toolpath.segments[0].points[0][2];
             assert_eq!(
-                roughing.toolpath.samples_per_pass,
-                roughing.samples_per_line
+                roughing.details.parallel().toolpath.raster_passes,
+                roughing.details.parallel().lines_count
+            );
+            assert_eq!(
+                roughing.details.parallel().toolpath.samples_per_pass,
+                roughing.details.parallel().samples_per_line
             );
             assert!((nominal_z - 5.0).abs() <= 1.0e-6, "{cutter:?}: {nominal_z}");
             assert!(
@@ -1687,13 +1605,18 @@ mod raster_pipeline_tests {
                 1,
             )
             .unwrap();
-            assert_eq!(result.contacts, plan.total());
+            assert_eq!(result.details.parallel().contacts, plan.total());
             assert_eq!(progress.load(Ordering::Relaxed), plan.total());
-            let report = result.calculation_report.as_ref().unwrap();
+            let report = result
+                .details
+                .parallel()
+                .calculation_report
+                .as_ref()
+                .unwrap();
             assert_eq!(report.engine(), "Z-grid");
             assert_eq!(report.workers, 1);
             assert_eq!(report.queries, plan.total());
-            assert_eq!(report.hits, result.contacts);
+            assert_eq!(report.hits, result.details.parallel().contacts);
             let text = report.full_text();
             for key in [
                 "[CAM PARAMETERS]",
@@ -1707,6 +1630,8 @@ mod raster_pipeline_tests {
             }
             assert!(
                 result
+                    .details
+                    .parallel()
                     .toolpath
                     .segments
                     .iter()
@@ -1762,9 +1687,11 @@ mod raster_pipeline_tests {
                         1,
                     )
                     .unwrap();
-                    assert_eq!(result.contacts, configured.total());
+                    assert_eq!(result.details.parallel().contacts, configured.total());
                     assert!(
                         result
+                            .details
+                            .parallel()
                             .toolpath
                             .segments
                             .iter()
@@ -1868,12 +1795,19 @@ mod raster_pipeline_tests {
                         8,
                     )
                     .unwrap();
-                    assert_eq!(a.toolpath, b.toolpath);
+                    assert_eq!(a.details.parallel().toolpath, b.details.parallel().toolpath);
                     assert_eq!(a.linked, b.linked);
-                    assert_eq!(a.contacts, b.contacts);
+                    assert_eq!(a.details.parallel().contacts, b.details.parallel().contacts);
                     assert_eq!(p1.load(Ordering::Relaxed), plan.total());
                     assert_eq!(p8.load(Ordering::Relaxed), plan.total());
-                    for (x, y) in a.toolpath.segments.iter().zip(&b.toolpath.segments) {
+                    for (x, y) in a
+                        .details
+                        .parallel()
+                        .toolpath
+                        .segments
+                        .iter()
+                        .zip(&b.details.parallel().toolpath.segments)
+                    {
                         for (p, q) in x.points.iter().zip(&y.points) {
                             assert_eq!(p.map(f64::to_bits), q.map(f64::to_bits));
                         }
@@ -1960,17 +1894,22 @@ mod raster_pipeline_tests {
                     2,
                 )
                 .unwrap();
-                assert_eq!(a.toolpath, b.toolpath);
+                assert_eq!(a.details.parallel().toolpath, b.details.parallel().toolpath);
                 assert_eq!(a.linked, b.linked);
-                assert_eq!(a.contacts, b.contacts);
+                assert_eq!(a.details.parallel().contacts, b.details.parallel().contacts);
                 assert_eq!(p1.load(Ordering::Relaxed), plan.total());
                 assert_eq!(p2.load(Ordering::Relaxed), plan.total());
                 for (outcome, workers) in [(&a, 1usize), (&b, 2usize)] {
-                    let report = outcome.calculation_report.as_ref().unwrap();
+                    let report = outcome
+                        .details
+                        .parallel()
+                        .calculation_report
+                        .as_ref()
+                        .unwrap();
                     assert_eq!(report.engine(), "BVH");
                     assert_eq!(report.workers, workers);
                     assert_eq!(report.queries, plan.total());
-                    assert_eq!(report.hits, outcome.contacts);
+                    assert_eq!(report.hits, outcome.details.parallel().contacts);
                     let text = report.full_text();
                     for key in [
                         "[CAM PARAMETERS]",
@@ -1982,7 +1921,14 @@ mod raster_pipeline_tests {
                         assert!(text.contains(key), "Falta {key} en el informe CAM");
                     }
                 }
-                for (x, y) in a.toolpath.segments.iter().zip(&b.toolpath.segments) {
+                for (x, y) in a
+                    .details
+                    .parallel()
+                    .toolpath
+                    .segments
+                    .iter()
+                    .zip(&b.details.parallel().toolpath.segments)
+                {
                     for (p, q) in x.points.iter().zip(&y.points) {
                         assert_eq!(p.map(f64::to_bits), q.map(f64::to_bits));
                     }
@@ -2056,21 +2002,27 @@ mod raster_pipeline_tests {
             &AtomicUsize::new(0),
         )
         .unwrap();
-        assert_eq!(normal.contacts, alternating.contacts);
-        assert_eq!(normal.contacts, 4);
-        assert_eq!(normal.toolpath.segments.len(), 2);
-        assert_eq!(alternating.toolpath.segments.len(), 2);
         assert_eq!(
-            normal.toolpath.segments[0].points,
-            alternating.toolpath.segments[0].points
+            normal.details.parallel().contacts,
+            alternating.details.parallel().contacts
         );
-        let forward = &normal.toolpath.segments[1].points;
-        let backwards = &alternating.toolpath.segments[1].points;
+        assert_eq!(normal.details.parallel().contacts, 4);
+        assert_eq!(normal.details.parallel().toolpath.segments.len(), 2);
+        assert_eq!(alternating.details.parallel().toolpath.segments.len(), 2);
+        assert_eq!(
+            normal.details.parallel().toolpath.segments[0].points,
+            alternating.details.parallel().toolpath.segments[0].points
+        );
+        let forward = &normal.details.parallel().toolpath.segments[1].points;
+        let backwards = &alternating.details.parallel().toolpath.segments[1].points;
         assert_eq!(
             backwards,
             &forward.iter().copied().rev().collect::<Vec<_>>()
         );
-        assert_eq!(alternating.toolpath.segments[1].first_sample, 1);
+        assert_eq!(
+            alternating.details.parallel().toolpath.segments[1].first_sample,
+            1
+        );
         assert!(
             backwards
                 .iter()

@@ -1,15 +1,10 @@
 //! Resultados CAM en memoria. Independiente del editor y de los consumidores NC.
-//!
-//! E1 conserva los datos de diagnostico del raster y sus calculos existentes.
-//! El algoritmo y la generalizacion de esos detalles se separan en la fase siguiente.
-use crate::project::{
-    cam_provenance::CamProvenance,
-    operations::{ParallelTestParameters, remap_index_after_move},
-};
+use crate::project::{cam_provenance::CamProvenance, operations::remap_index_after_move};
+use crate::strategies::StrategyResultDetails;
 use crate::tools::cam_adapter::ToolSignature;
 use cam_libre_visor::{
-    cam_contract::CuttingConditions, cam_geometry::contact_solver::CutterGeometry,
-    toolpath::Toolpath, toolpath_links::PlannedToolpath, toolpath_validation::ValidationReport,
+    cam_contract::CuttingConditions, toolpath_links::PlannedToolpath,
+    toolpath_validation::ValidationReport,
 };
 use std::{
     collections::HashMap,
@@ -20,43 +15,13 @@ use std::{
     },
 };
 
-#[derive(Clone, Debug)]
-pub(crate) struct CamTimings {
-    pub(crate) prepare: f64,
-    pub(crate) contacts: f64,
-    pub(crate) trajectory: f64,
-    pub(crate) planning: f64,
-    pub(crate) validation: f64,
-    pub(crate) total: f64,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CamCalculationReport {
-    pub(crate) geometry_step_mm: Option<f64>,
-    pub(crate) cutter: CutterGeometry,
-    pub(crate) params: ParallelTestParameters,
-    pub(crate) workers: usize,
-    pub(crate) triangles: u32,
-    pub(crate) passes: usize,
-    pub(crate) samples: usize,
-    pub(crate) queries: usize,
-    pub(crate) hits: usize,
-    pub(crate) timings: CamTimings,
-    pub(crate) memory: String,
-    pub(crate) diagnostics: String,
-}
-
-/// Resultado calculado; puede conservar diagnosticos aunque no sea exportable.
+/// Resultado neutral; puede conservar diagnosticos aunque no sea exportable.
 #[derive(Debug)]
 pub(crate) struct CamResult {
-    pub(crate) calculation_report: Option<CamCalculationReport>,
-    pub(crate) toolpath: Toolpath,
     pub(crate) linked: PlannedToolpath,
     pub(crate) validation: ValidationReport,
     pub(crate) conditions: CuttingConditions,
-    pub(crate) contacts: usize,
-    pub(crate) lines_count: usize,
-    pub(crate) samples_per_line: usize,
+    pub(crate) details: StrategyResultDetails,
 }
 
 /// La identidad transitoria y la procedencia no pueden separarse del resultado.

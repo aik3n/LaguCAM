@@ -1,6 +1,11 @@
 //! Interfaz del acabado paralelo: editor, trabajos, resultados y previsualizacion.
 //! El muestreo y el calculo geometrico residen en strategies::parallel.
-use crate::cam_results::{CamCalculationReport, CamResult, CamResults, index_after_delete};
+use crate::cam_results::{CamResult, CamResults, index_after_delete};
+#[cfg(test)]
+use crate::strategies::StrategyResultDetails;
+use crate::strategies::parallel::result::ParallelCalculationReport;
+#[cfg(test)]
+use crate::strategies::parallel::result::ParallelResultDetails;
 use crate::strategies::parallel::{
     CachedGrid, GIB, SamplingPlan, compute_cached, ensure_geometry_supported,
     params::ParallelTestParameters as Parameters,
@@ -61,7 +66,7 @@ const CAM_PREVIEW_MOVE_BUDGET: usize = 50_000;
 struct NamedCamReport {
     operation: String,
     validation: String,
-    report: CamCalculationReport,
+    report: ParallelCalculationReport,
 }
 
 impl NamedCamReport {
@@ -630,18 +635,19 @@ impl TestParallelPanel {
                         .first()
                         .map(|issue| format!(" Detalle: {}", issue.detail))
                         .unwrap_or_default();
+                    let details = outcome.details.parallel();
                     self.message = format!(
                         "{} pasadas, {} puntos por pasada, {} contactos. {}. Aproximacion Z={:.3}, despeje Z={:.3}. Validacion: {}.{}",
-                        outcome.lines_count,
-                        outcome.samples_per_line,
-                        outcome.contacts,
-                        outcome.toolpath.pattern.label(),
+                        details.lines_count,
+                        details.samples_per_line,
+                        details.contacts,
+                        details.toolpath.pattern.label(),
                         outcome.linked.approach_z,
                         outcome.linked.clearance_z,
                         validation_label(&outcome.validation),
                         first_issue,
                     );
-                    if let Some(report) = outcome.calculation_report.as_ref().cloned() {
+                    if let Some(report) = details.calculation_report.as_ref().cloned() {
                         if self.report_group_pending {
                             self.last_reports.clear();
                             self.report_group_pending = false;
@@ -707,6 +713,8 @@ impl TestParallelPanel {
             .get(&index)
             .ok_or("No hay resumen vigente para esta operacion")?;
         let report = outcome
+            .details
+            .parallel()
             .calculation_report
             .as_ref()
             .cloned()
@@ -1975,14 +1983,16 @@ mod library_sync_tests {
         panel.results.publish(
             index,
             CamResult {
-                calculation_report: None,
-                toolpath: Toolpath::default(),
                 linked: PlannedToolpath::default(),
                 validation: ValidationReport::default(),
                 conditions: CuttingConditions::default(),
-                contacts: 0,
-                lines_count: 0,
-                samples_per_line: 0,
+                details: StrategyResultDetails::Parallel(ParallelResultDetails {
+                    calculation_report: None,
+                    toolpath: Toolpath::default(),
+                    contacts: 0,
+                    lines_count: 0,
+                    samples_per_line: 0,
+                }),
             },
             provenance,
         );
@@ -2054,14 +2064,16 @@ mod validation_integration_tests {
         let linked = PlannedToolpath::from_toolpath(&toolpath, 4.0, 2.0, 10.0).unwrap();
         let validation = validate_planned_toolpath(&linked);
         CamResult {
-            calculation_report: None,
-            toolpath,
             linked,
             validation,
             conditions: CuttingConditions::default(),
-            contacts: if with_cuts { 2 } else { 0 },
-            lines_count: 1,
-            samples_per_line: 2,
+            details: StrategyResultDetails::Parallel(ParallelResultDetails {
+                calculation_report: None,
+                toolpath,
+                contacts: if with_cuts { 2 } else { 0 },
+                lines_count: 1,
+                samples_per_line: 2,
+            }),
         }
     }
 
@@ -2098,7 +2110,7 @@ mod validation_integration_tests {
                 .iter()
                 .any(|x| x.move_index == Some(0))
         );
-        assert_eq!(result.toolpath.contact_points, 2);
+        assert_eq!(result.details.parallel().toolpath.contact_points, 2);
         assert_ne!(result.linked, untouched); // la alteracion proviene solo del test
     }
 
