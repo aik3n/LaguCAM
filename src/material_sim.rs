@@ -5,7 +5,10 @@
 
 use crate::cam_geometry::tool_profile::{CutterGeometry, CutterProfile};
 use crate::nc_contract::{NcEventKind, NcMotionKind, NcSpindleMode, NcTrace};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 // Presupuesto de segmentos de la simulacion dispersa; el motor denso antiguo
 // conserva su limite de trabajo independiente.
@@ -125,7 +128,9 @@ pub struct CutterInterval {
 
 #[derive(Debug)]
 pub struct MaterialProgram {
-    segments: Vec<CutSegment>,
+    // El buffer es inmutable; un prefijo no puede leer el sufijo retenido.
+    segments: Arc<Vec<CutSegment>>,
+    segment_count: usize,
     intervals: Vec<CutterInterval>,
     // Generated CAM: incoming link + own path. Cutter intervals remain independent.
     operation_ranges: Vec<std::ops::Range<usize>>,
@@ -154,7 +159,29 @@ impl MaterialProgram {
     }
 
     pub fn segments(&self) -> &[CutSegment] {
-        &self.segments
+        &self.segments[..self.segment_count]
+    }
+
+    /// Vista de un prefijo CAM completo. Comparte las asignaciones grandes y
+    /// recorta los limites de operacion y herramienta. No admite NC externo.
+    /// retained_bytes sigue contando TODO el buffer retenido, no solo la vista.
+    pub fn prefix(&self, completed: usize) -> Result<Self, String> {
+        if completed == 0
+            || completed > self.operation_ranges.len()
+            || self.intervals.len() != self.operation_ranges.len()
+        {
+            return Err("Prefijo de programa CAM invalido".into());
+        }
+        let segment_count = self.operation_ranges[completed - 1].end;
+        if segment_count > self.segment_count {
+            return Err("Limite de prefijo CAM invalido".into());
+        }
+        Ok(Self {
+            segments: Arc::clone(&self.segments),
+            segment_count,
+            intervals: self.intervals[..completed].to_vec(),
+            operation_ranges: self.operation_ranges[..completed].to_vec(),
+        })
     }
     pub fn intervals(&self) -> &[CutterInterval] {
         &self.intervals
@@ -176,7 +203,14 @@ impl MaterialProgram {
         }
     }
     pub fn into_parts(self) -> (Vec<CutSegment>, Vec<CutterInterval>) {
-        (self.segments, self.intervals)
+        let segments = match Arc::try_unwrap(self.segments) {
+            Ok(mut segments) => {
+                segments.truncate(self.segment_count);
+                segments
+            }
+            Err(shared) => shared[..self.segment_count].to_vec(),
+        };
+        (segments, self.intervals)
     }
 }
 
@@ -186,7 +220,9 @@ pub fn segments_from_trace(
     trace: &NcTrace,
     to_model: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
 ) -> Result<Vec<CutSegment>, String> {
-    Ok(convert_material_trace(trace, to_model, None, false)?.segments)
+    Ok(convert_material_trace(trace, to_model, None, false)?
+        .into_parts()
+        .0)
 }
 
 /// Resolve geometry only on M6. A T selection alone never replaces the mounted
@@ -275,7 +311,7 @@ pub fn material_program_from_generated_batch(
             .checked_add(span.motion_count)
             .ok_or("Intervalo NC fuera de rango")?;
         let movements = program
-            .segments
+            .segments()
             .get(cursor..end)
             .ok_or("Faltan movimientos NC de la operacion")?;
         if movements.iter().any(|m| !span.lines.contains(&m.nc_line)) {
@@ -295,7 +331,7 @@ pub fn material_program_from_generated_batch(
         cursor = end;
         previous_end = span.lines.end;
     }
-    if cursor != program.segments.len() || cursor != nc.cam_move_count {
+    if cursor != program.segments().len() || cursor != nc.cam_move_count {
         return Err("Hay movimientos NC sin procedencia CAM".into());
     }
     Ok((trace, program))
@@ -415,7 +451,8 @@ fn convert_material_trace(
         }
     }
     Ok(MaterialProgram {
-        segments,
+        segment_count: segments.len(),
+        segments: Arc::new(segments),
         intervals,
         operation_ranges: Vec::new(),
     })
@@ -1108,6 +1145,10 @@ mod tests {
         assert_eq!(segs[0].nc_line, 5);
     }
     fn provenance_batch(with_m6: bool) -> crate::nc_post::GeneratedBatchNc {
+        provenance_batch_count(with_m6, 2)
+    }
+
+    fn provenance_batch_count(with_m6: bool, count: usize) -> crate::nc_post::GeneratedBatchNc {
         use crate::cam_contract::ConfiguredCuttingConditions;
         use crate::nc_post::{
             PostBatchOperation, PostMove, PostProcessorProfile, PostToolChange,
@@ -1155,9 +1196,45 @@ mod tests {
                     tool_number: with_m6.then_some(2),
                     clearance_z_work_mm: 8.0,
                 },
-            ],
+            ][..count],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn shared_material_prefix_matches_independently_generated_nc() {
+        let cutters = [tool(CutterShape::Flat), tool(CutterShape::Ball)];
+        for with_m6 in [false, true] {
+            let full_nc = provenance_batch(with_m6);
+            let prefix_nc = provenance_batch_count(with_m6, 1);
+            let (full_trace, full) =
+                material_program_from_generated_batch(&full_nc, &cutters, Ok).unwrap();
+            let (short_trace, short) =
+                material_program_from_generated_batch(&prefix_nc, &cutters[..1], Ok).unwrap();
+            let prefix = full.prefix(1).unwrap();
+            assert!(Arc::ptr_eq(&prefix.segments, &full.segments));
+            assert_eq!(prefix.segments(), short.segments());
+            assert_eq!(prefix.intervals(), short.intervals());
+            assert_eq!(prefix.operation_count(), 1);
+            assert_eq!(prefix.operation_range(1), None);
+            assert!(prefix.prefix(2).is_err());
+            assert!(full.prefix(0).is_err());
+            assert!(full.prefix(3).is_err());
+            let a = full_trace
+                .events
+                .iter()
+                .filter(|e| matches!(e.kind, NcEventKind::Motion(_)))
+                .take(short.segments().len());
+            let b = short_trace
+                .events
+                .iter()
+                .filter(|e| matches!(e.kind, NcEventKind::Motion(_)));
+            assert!(a.eq(b));
+            let (segments, intervals) = prefix.into_parts();
+            assert_eq!(segments.as_slice(), short.segments());
+            assert_eq!(intervals.as_slice(), short.intervals());
+            assert_eq!(full.operation_count(), 2);
+        }
     }
 
     #[test]

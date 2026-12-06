@@ -91,17 +91,24 @@ impl BatchSimulationStamp {
     pub(crate) fn covers_prefix(&self, other: &Self) -> bool {
         self.profile == other.profile && self.operations.starts_with(&other.operations)
     }
-    /// Cambia exclusivamente la seleccion, nunca las operaciones ni el post.
-    /// El llamante debe comprobar Revision::same_batch_program antes de
-    /// convertir un prefijo a Todas. Una seleccion individual debe ser la ultima.
-    pub(crate) fn for_equivalent_selection(&self, limit: Option<usize>) -> Option<Self> {
-        let last = self.operations.last()?;
-        if limit.is_some_and(|index| index != last.index) {
-            return None;
-        }
+    /// Deriva un prefijo logico del lote existente sin recalcular el NC.
+    /// Revision::covers_batch_prefix debe haber comprobado el alcance pedido.
+    /// None conserva exactamente las operaciones del lote logico actual.
+    pub(crate) fn for_prefix_selection(
+        &self,
+        limit: Option<usize>,
+    ) -> Option<(Self, Option<usize>)> {
+        self.operations.last()?;
+        let operation = match limit {
+            Some(index) => Some(self.operations.iter().position(|op| op.index == index)?),
+            None => None,
+        };
         let mut stamp = self.clone();
+        if let Some(operation) = operation {
+            stamp.operations.truncate(operation + 1);
+        }
         stamp.limit = limit;
-        Some(stamp)
+        Some((stamp, operation))
     }
 
     /// Solo metadatos: no se genera NC ni se recorre la trayectoria.

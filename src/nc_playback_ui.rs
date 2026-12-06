@@ -691,41 +691,57 @@ impl PreparedSimulation {
             .is_some_and(|batch| batch.all_stops.is_some())
     }
 
-    fn select_equivalent_batch(&mut self, index: Option<usize>) -> Result<(), String> {
+    fn select_batch_prefix(&mut self, index: Option<usize>) -> Result<(), String> {
         let batch = self.batch.as_mut().ok_or("No hay lote NC")?;
         let all_stops = batch
             .all_stops
             .as_ref()
             .ok_or("Lote NC sin reproduccion completa")?;
-        let stamp = batch
+        let (stamp, operation) = batch
             .stamp
-            .for_equivalent_selection(index)
+            .for_prefix_selection(index)
             .ok_or("Seleccion NC incompatible")?;
-        let operation = if index.is_some() {
-            Some(
-                batch
-                    .program
-                    .operation_count()
-                    .checked_sub(1)
-                    .ok_or("Lote NC vacio")?,
-            )
+        let old_count = batch.program.operation_count();
+        let count = operation.map_or(old_count, |i| i + 1);
+        if count == 0
+            || count > old_count
+            || batch.keys.1.len() != old_count
+            || batch.tools.len() != old_count
+        {
+            return Err("Procedencia NC de prefijo incompleta".into());
+        }
+        // El programa visible termina en la operacion pedida, incluso si su
+        // buffer pertenece a un lote mas largo. No exponer movimientos futuros.
+        let program = if count < old_count {
+            Arc::new(batch.program.prefix(count)?)
         } else {
-            None
+            Arc::clone(&batch.program)
         };
+        let end = program.segments().len();
         let range = if let Some(operation) = operation {
-            batch
-                .program
+            program
                 .operation_range(operation)
                 .ok_or("Operacion NC fuera de rango")?
         } else {
-            0..batch.program.segments().len()
+            0..end
         };
         let moves = self.playback.moves.view(range.clone())?;
         let timeline = Arc::new(self.playback.timeline.view(range.clone())?);
-        let stops = if operation.is_none() {
-            Arc::clone(all_stops)
+        let all_stops = if count < old_count {
+            Arc::new(
+                all_stops
+                    .iter()
+                    .copied()
+                    .filter(|(position, _)| *position <= end)
+                    .collect(),
+            )
         } else {
-            Arc::new(local_program_stops(all_stops, &range))
+            Arc::clone(all_stops)
+        };
+        let stops = if operation.is_none() {
+            Arc::clone(&all_stops)
+        } else {
+            Arc::new(local_program_stops(&all_stops, &range))
         };
         self.initial = moves.first().map_or_else(
             || self.playback.source.initial_work_mm(),
@@ -734,6 +750,10 @@ impl PreparedSimulation {
         self.playback.moves = moves;
         self.playback.timeline = timeline;
         self.playback.stops = stops;
+        batch.all_stops = Some(all_stops);
+        batch.program = program;
+        batch.tools.truncate(count);
+        batch.keys.1.truncate(count);
         batch.operation = operation;
         batch.stamp = stamp.clone();
         self.final_identity.input = FinalInput::Batch { stamp, operation };
@@ -886,11 +906,68 @@ impl PreparedNcCache {
         self.entries.retain(|entry| current(entry));
     }
 
+    /// Los programas acumulados conservan su prefijo comun si cambia el sufijo.
+    /// El buffer completo sigue contabilizado mientras alguna vista lo retenga.
+    fn prune_current(
+        &mut self,
+        project: &Project,
+        results: &crate::cam_results::CamResults,
+        library: &ToolLibrary,
+        post: &crate::post_ui::PostUi,
+        source_path: Option<&Path>,
+    ) {
+        self.entries.retain_mut(|entry| {
+            if !entry
+                .prepared
+                .playback
+                .identity
+                .is_current(project, source_path, 0)
+            {
+                return false;
+            }
+            if entry.revision.current(project, results, library, post) {
+                return true;
+            }
+            if !entry.prepared.can_share_batch() {
+                return false;
+            }
+            let Some((revision, index)) = entry
+                .revision
+                .current_batch_prefix(project, results, library, post)
+            else {
+                return false;
+            };
+            if entry.prepared.select_batch_prefix(Some(index)).is_err()
+                || !entry
+                    .prepared
+                    .final_identity
+                    .operations_current(project, results, library, post)
+            {
+                return false;
+            }
+            entry.revision = revision;
+            entry.bytes = entry.prepared.retained_bytes();
+            crate::diagnostics::record(format!(
+                "[NC PREPARED] prefix=retained index={index} bytes={}",
+                entry.bytes
+            ));
+            true
+        });
+        self.trim();
+    }
+
     fn get(&mut self, revision: &crate::nc_job::Revision) -> Option<PreparedSimulation> {
-        let index = self.entries.iter().position(|e| {
-            &e.revision == revision
-                || (e.prepared.can_share_batch() && e.revision.same_batch_program(revision))
-        })?;
+        // Preferir una entrada exacta. Las vistas de prefijo no se insertan:
+        // una sola entrada contabiliza el programa y sus buffers compartidos.
+        let index = self
+            .entries
+            .iter()
+            .position(|e| &e.revision == revision)
+            .or_else(|| {
+                self.entries.iter().position(|e| {
+                    e.prepared.can_share_batch() && e.revision.covers_batch_prefix(revision)
+                })
+            })?;
         let entry = self.entries.remove(index)?;
         let prepared = entry.prepared.clone(); // Arc: no copiar texto, traza ni movimientos
         self.entries.push_back(entry);
@@ -901,12 +978,6 @@ impl PreparedNcCache {
         // Una sola version por seleccion. No desalojar otros resultados por una
         // entrada que por si sola no cabe.
         let selection = prepared.final_identity.selection();
-        self.retain(|entry| {
-            entry.prepared.final_identity.selection() != selection
-                && !(prepared.can_share_batch()
-                    && entry.prepared.batch.is_some()
-                    && entry.revision.same_batch_program(&revision))
-        });
         let bytes = prepared.retained_bytes();
         prepared.log_retained_memory(bytes, self.budget);
         if bytes > self.budget {
@@ -916,6 +987,14 @@ impl PreparedNcCache {
             ));
             return;
         }
+        // Un lote que cabe sustituye los prefijos que ya contiene. Si no cabe,
+        // el retorno anterior deja intactos los prefijos pequenos existentes.
+        self.retain(|entry| {
+            entry.prepared.final_identity.selection() != selection
+                && !(prepared.can_share_batch()
+                    && entry.prepared.can_share_batch()
+                    && revision.covers_batch_prefix(&entry.revision))
+        });
         self.entries.push_back(PreparedNcEntry {
             revision,
             prepared: prepared.clone(),
@@ -1835,17 +1914,19 @@ impl NcPlaybackUi {
         // Reusar la preferencia global, sin introducir una opcion nueva.
         // Un fallo al consultar memoria desactiva la retencion, no la simulacion.
         self.prepared_nc.refresh_budget(memory, false);
-        self.prepared_nc.retain(|entry| {
-            entry.revision.current(project, results, library, post)
-                && entry
-                    .prepared
-                    .playback
-                    .identity
-                    .is_current(project, source_path, 0)
-        });
+        self.prepared_nc
+            .prune_current(project, results, library, post, source_path);
         if let Some(mut prepared) = self.prepared_nc.get(&revision) {
             let shared = prepared.final_identity.selection() != selection;
-            let view_valid = !shared || prepared.select_equivalent_batch(index).is_ok();
+            let before = prepared
+                .batch
+                .as_ref()
+                .map_or(0, |batch| batch.program.operation_count());
+            let view_valid = !shared || prepared.select_batch_prefix(index).is_ok();
+            let prefix = prepared
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch.program.operation_count() < before);
             // El paso XY solo pertenece al material. El NC interpretado no cambia.
             let valid = view_valid
                 && prepared.final_identity.setup_current(
@@ -1860,7 +1941,9 @@ impl NcPlaybackUi {
                 && prepared.playback.identity.source.samples_current();
             if valid {
                 prepared.final_identity.spacing_mm = self.material.spacing_mm();
-                crate::diagnostics::record(if shared {
+                crate::diagnostics::record(if prefix {
+                    "[NC PREPARED] cache=hit shared=prefix"
+                } else if shared {
                     "[NC PREPARED] cache=hit shared=batch"
                 } else {
                     "[NC PREPARED] cache=hit"
@@ -1871,7 +1954,7 @@ impl NcPlaybackUi {
             self.prepared_nc.retain(|entry| {
                 entry.revision != revision
                     && !(entry.prepared.can_share_batch()
-                        && entry.revision.same_batch_program(&revision))
+                        && entry.revision.covers_batch_prefix(&revision))
             });
         }
         self.prepared_nc.refresh_budget(memory, true);
@@ -2121,35 +2204,14 @@ impl NcPlaybackUi {
             Selection::Operation(index) => Some(index),
             _ => return Err("Seleccion de lote NC invalida".into()),
         };
-        let range = selected
-            .map(|i| {
-                program
-                    .operation_range(i)
-                    .ok_or("Operacion NC fuera de rango")
-            })
-            .transpose()?
-            .unwrap_or(0..program.segments().len());
-        // Solo la ultima activa y Todas tienen exactamente el mismo lote.
-        // Los prefijos cortos siguen usando la reproduccion local anterior:
-        // no asignar millones de movimientos anteriores que no se van a mostrar.
-        let full =
-            index.is_none() || index == project.operations.items.iter().rposition(|op| op.active);
-        let stored_range = if full {
-            0..program.segments().len()
-        } else {
-            range.clone()
-        };
-        let (moves, motion_count) = motion_list_range(&trace, stored_range);
+        // Retener una sola reproduccion por lote logico. Cualquier operacion
+        // anterior puede tomar una vista sin volver a generar su prefijo.
+        let (moves, motion_count) = motion_list_range(&trace, 0..program.segments().len());
         if motion_count != program.segments().len() || tools.len() != program.intervals().len() {
             return Err("Reproduccion NC y procedencia CAM no coinciden".into());
         }
-        let raw_stops = program_stops(&trace);
-        let stops = Arc::new(if full {
-            raw_stops
-        } else {
-            local_program_stops(&raw_stops, &range)
-        });
-        let all_stops = full.then(|| Arc::clone(&stops));
+        let stops = Arc::new(program_stops(&trace));
+        let all_stops = Some(Arc::clone(&stops));
         let source = PlaybackSource::batch(trace);
         let timeline = MotionTimeline::from_motions(&moves)?;
         work.check()?;
@@ -2188,9 +2250,7 @@ impl NcPlaybackUi {
                 keys,
             }),
         };
-        if full {
-            prepared.select_equivalent_batch(index)?;
-        }
+        prepared.select_batch_prefix(index)?;
         Ok(prepared)
     }
 

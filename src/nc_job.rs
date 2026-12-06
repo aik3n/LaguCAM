@@ -126,6 +126,47 @@ impl Revision {
             && self.operations == other.operations
     }
 
+    /// Un lote NC puede servir una vista de un prefijo activo identico.
+    /// Todas solo puede reutilizar un lote con exactamente sus operaciones.
+    pub(crate) fn covers_batch_prefix(&self, other: &Self) -> bool {
+        self.same_batch_program(other)
+            || (matches!(self.scope, Scope::Prefix(_))
+                && matches!(other.scope, Scope::Prefix(Some(_)))
+                && !other.operations.is_empty()
+                && self.operations.iter().all(|op| op.active)
+                && self.setup == other.setup
+                && self.profile == other.profile
+                && self.operations.starts_with(&other.operations))
+    }
+
+    /// Si cambia el sufijo, conservar exclusivamente el prefijo vigente.
+    /// No consulta movimientos ni acepta una operacion nueva o reordenada.
+    pub(crate) fn current_batch_prefix(
+        &self,
+        project: &Project,
+        results: &CamResults,
+        library: &ToolLibrary,
+        post: &PostUi,
+    ) -> Option<(Self, usize)> {
+        if !matches!(self.scope, Scope::Prefix(_)) || !self.operations.iter().all(|op| op.active) {
+            return None;
+        }
+        let current = Self::capture(project, results, library, post, Scope::Prefix(None));
+        if self.setup != current.setup || self.profile != current.profile {
+            return None;
+        }
+        let index = self
+            .operations
+            .iter()
+            .zip(&current.operations)
+            .take_while(|(old, new)| old == new)
+            .last()?
+            .0
+            .index;
+        let prefix = Self::capture(project, results, library, post, Scope::Prefix(Some(index)));
+        self.covers_batch_prefix(&prefix).then_some((prefix, index))
+    }
+
     pub(crate) fn current(
         &self,
         project: &Project,
@@ -363,6 +404,38 @@ mod tests {
         assert!(last.same_batch_program(&capture(&project, Scope::Prefix(None))));
         project.operations.items[2].active = true;
         assert!(!last.same_batch_program(&capture(&project, Scope::Prefix(None))));
+    }
+
+    #[test]
+    fn batch_prefix_survives_suffix_edit_but_not_earlier_change() {
+        let post = PostUi::test_default();
+        let mut project = Project::default();
+        project.operations.items = vec![operation(true), operation(true), operation(true)];
+        let results = CamResults::default();
+        let library = ToolLibrary::default();
+        let all = Revision::capture(&project, &results, &library, &post, Scope::Prefix(None));
+        let first = Revision::capture(&project, &results, &library, &post, Scope::Prefix(Some(0)));
+        assert!(all.covers_batch_prefix(&first));
+        assert!(!first.covers_batch_prefix(&all));
+        project.operations.items[2].name = "changed".into();
+        let (prefix, index) = all
+            .current_batch_prefix(&project, &results, &library, &post)
+            .unwrap();
+        assert_eq!(index, 1);
+        assert!(prefix.current(&project, &results, &library, &post));
+        assert!(prefix.covers_batch_prefix(&first));
+        assert!(!prefix.covers_batch_prefix(&all));
+        project.operations.items[0].active = false;
+        assert!(
+            all.current_batch_prefix(&project, &results, &library, &post)
+                .is_none()
+        );
+        project.operations.items[0].active = true;
+        project.model_session += 1;
+        assert!(
+            all.current_batch_prefix(&project, &results, &library, &post)
+                .is_none()
+        );
     }
 
     #[test]
