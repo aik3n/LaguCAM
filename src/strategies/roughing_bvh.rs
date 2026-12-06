@@ -1,7 +1,8 @@
-//! Adaptador de desbaste plano sobre un solver BVH ya preparado.
+//! Adaptadores de desbaste plano sobre geometria BVH o Z-grid ya preparada.
 //! Sin UI, cache de proyecto, postprocesado ni simulacion.
 use super::roughing_spans::{LateralPlan, build_flat_row, plan_lateral};
-use cam_libre_visor::cam_geometry::contact_solver::ContactSolver;
+use cam_libre_visor::cam_geometry::contact_solver::{ContactQuery, ContactSolver, CutterGeometry};
+use cam_libre_visor::cam_geometry::zgrid::{Grid, PhaseBank};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[allow(dead_code, reason = "Pendiente de integrar en el trabajo CAM")]
@@ -76,6 +77,52 @@ pub(crate) fn compute_bvh(
     p: &RoughingBvhParams,
     cancelled: &AtomicBool,
 ) -> Result<LateralPlan, String> {
+    compute_with_query(p, cancelled, |q, _| {
+        solver
+            .solve(q, cancelled)
+            .map(|h| h.tip_z_model)
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Una sola matriz de fases para el mayor diametro de envolvente real de la fila.
+/// El presupuesto cubre exclusivamente las matrices; el Grid ya esta preparado.
+#[allow(dead_code, reason = "Pendiente de integrar en el trabajo CAM")]
+pub(crate) fn compute_zgrid(
+    grid: &Grid,
+    p: &RoughingBvhParams,
+    kernel_budget: usize,
+    cancelled: &AtomicBool,
+) -> Result<LateralPlan, String> {
+    let mut bank = None;
+    compute_with_query(p, cancelled, |q, max_diameter| {
+        check_cancelled(cancelled)?;
+        let CutterGeometry::Flat { diameter_model } = q.cutter else {
+            return Err("Envolvente no plana".into());
+        };
+        if diameter_model > max_diameter || q.allowance_model != p.allowance {
+            return Err("Envolvente fuera del kernel conservador".into());
+        }
+        if bank.is_none() {
+            bank = Some(PhaseBank::with_allowance(
+                CutterGeometry::Flat {
+                    diameter_model: max_diameter,
+                },
+                grid.step(),
+                kernel_budget,
+                p.allowance,
+            )?);
+        }
+        check_cancelled(cancelled)?;
+        grid.query(bank.as_ref().unwrap(), q.x_model, q.y_model)
+    })
+}
+
+fn compute_with_query(
+    p: &RoughingBvhParams,
+    cancelled: &AtomicBool,
+    mut query: impl FnMut(ContactQuery, f64) -> Result<Option<f64>, String>,
+) -> Result<LateralPlan, String> {
     check_cancelled(cancelled)?;
     if p.stock_min
         .iter()
@@ -100,7 +147,7 @@ pub(crate) fn compute_bvh(
         || p.clearance_mm <= p.approach_mm
         || p.clearance_mm > 1_000_000.0
     {
-        return Err("Parametros BVH de desbaste invalidos".into());
+        return Err("Parametros geometricos de desbaste invalidos".into());
     }
     let levels = super::layers::descending_levels(p.stock_max[2], p.bottom_z, p.stepdown)
         .map_err(|e| format!("Niveles de desbaste: {e:?}"))?;
@@ -119,6 +166,19 @@ pub(crate) fn compute_bvh(
         return Err("Limite provisional de trabajo de desbaste".into());
     }
     let positions = coordinates(lo, hi, nx)?;
+    // Mismo redondeo hacia fuera que build_flat_row. El adaptador verifica
+    // cada diametro solicitado contra este maximo antes de consultar el grid.
+    let max_diameter = positions
+        .windows(2)
+        .map(|pair| {
+            let mid = pair[0].midpoint(pair[1]);
+            let half = (mid - pair[0]).max(pair[1] - mid).next_up();
+            (p.diameter + (2.0 * half).next_up()).next_up()
+        })
+        .fold(0.0_f64, f64::max);
+    if !max_diameter.is_finite() || max_diameter <= 0.0 {
+        return Err("Diametro de envolvente fuera de rango".into());
+    }
     let transverse = coordinates(p.stock_min[across], p.stock_max[across], ny)?;
     let mut rows = Vec::new();
     rows.try_reserve_exact(transverse.len())
@@ -132,10 +192,8 @@ pub(crate) fn compute_bvh(
             p.diameter,
             p.allowance,
             |q| {
-                solver
-                    .solve(q, cancelled)
-                    .map(|h| h.tip_z_model)
-                    .map_err(|e| e.to_string())
+                check_cancelled(cancelled)?;
+                query(q, max_diameter)
             },
         )?);
     }
@@ -235,6 +293,47 @@ mod tests {
         cancel.store(true, Ordering::Relaxed);
         assert!(compute_bvh(&mut solver, &p, &cancel).is_err());
     }
+    #[test]
+    fn real_zgrid_strip_blocks_crossing_and_stays_within_bvh_cuts() {
+        use cam_libre_visor::cam_geometry::zgrid::GridSource;
+        let file = strip();
+        let cancel = AtomicBool::new(false);
+        let source = GridSource::open(&file.0, 0.25, 16 * 1024 * 1024, None, &cancel).unwrap();
+        let p = params();
+        let result = compute_zgrid(source.grid(), &p, 32 * 1024 * 1024, &cancel).unwrap();
+        let cuts: Vec<_> = result
+            .path
+            .moves
+            .iter()
+            .filter(|m| m.kind == K::Cutting)
+            .collect();
+        assert!(!cuts.is_empty());
+        assert!(cuts.iter().any(|m| m.from[0] < 0.));
+        assert!(cuts.iter().any(|m| m.from[0] > 10.));
+        for m in &cuts {
+            assert!(m.from[0].max(m.to[0]) <= 4.5 || m.from[0].min(m.to[0]) >= 5.6);
+        }
+        let limits = ContactEngineLimits {
+            max_triangles: 100,
+            max_accounted_bytes: 2_000_000,
+            cache_bytes: 50 * 1024,
+        };
+        let (mut solver, _) = ContactSolver::open_stl(&file.0, limits, &cancel).unwrap();
+        let reference = compute_bvh(&mut solver, &p, &cancel).unwrap();
+        for m in cuts {
+            assert!(reference.path.moves.iter().any(|r| {
+                r.kind == K::Cutting
+                    && r.from[1] == m.from[1]
+                    && r.from[2] == m.from[2]
+                    && r.from[0].min(r.to[0]) <= m.from[0].min(m.to[0])
+                    && r.from[0].max(r.to[0]) >= m.from[0].max(m.to[0])
+            }));
+        }
+        assert!(compute_zgrid(source.grid(), &p, 1, &cancel).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(compute_zgrid(source.grid(), &p, 32 * 1024 * 1024, &cancel).is_err());
+    }
+
     #[test]
     fn grid_includes_both_edges_and_rejects_excessive_resolution() {
         let n = intervals(-1., 10., 3.).unwrap();
