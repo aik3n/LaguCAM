@@ -6,9 +6,9 @@
 
 use crate::tools::cam_adapter::ToolSignature;
 use crate::{
+    cam_results::CamResults,
     post_ui::PostUi,
     project::{Project, cam_coordinates::WorkFrame, operations::OperationStatus},
-    test_parallel::TestParallelPanel,
 };
 use cam_libre_visor::{
     cam_contract::CuttingConditions,
@@ -424,7 +424,7 @@ impl NcExportUi {
     pub(crate) fn playback_for_operation(
         index: usize,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         post_ui: &PostUi,
     ) -> Result<(String, [f64; 3], ToolSignature), String> {
         let _span = crate::diagnostics::Span::event("Worker generar NC individual");
@@ -433,7 +433,7 @@ impl NcExportUi {
         if !profile.start_commands.trim().is_empty() {
             return Err("Simulacion automatica no disponible con Start personalizado; puede mover la herramienta antes de CAM".into());
         }
-        let preview = Self::generate_current(project, panel, profile, index)?;
+        let preview = Self::generate_current(project, results, profile, index)?;
         let generated = preview.generated;
         Ok((
             generated.text,
@@ -459,7 +459,7 @@ impl NcExportUi {
 
     fn generate_current(
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         profile: &PostProcessorProfile,
         index: usize,
     ) -> Result<NcPreview, String> {
@@ -473,10 +473,10 @@ impl NcExportUi {
                 "La operacion no dispone de una trayectoria CAM lista; vuelve a calcularla".into(),
             );
         }
-        let (linked, conditions) = panel
+        let (linked, conditions) = results
             .nc_result(index)
             .ok_or("El resultado CAM ha sido invalidado o no contiene cortes")?;
-        let tool_signature = panel
+        let tool_signature = results
             .nc_tool_signature(index)
             .ok_or("La operacion ya no conserva procedencia de herramienta CAM")?;
         if operation.tool_id.as_deref() != Some(tool_signature.tool_id.as_str()) {
@@ -553,7 +553,7 @@ impl NcExportUi {
     fn start_job(
         &mut self,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &crate::tools::model::ToolLibrary,
         post: &PostUi,
         profile: &PostProcessorProfile,
@@ -565,8 +565,8 @@ impl NcExportUi {
             return Err("Ya se esta preparando NC individual".into());
         }
         let scope = Scope::One(index);
-        let revision = Revision::capture(project, panel, library, post, scope);
-        let panel = panel.nc_snapshot(project, scope);
+        let revision = Revision::capture(project, results, library, post, scope);
+        let results = scope.snapshot(project, results);
         let project = project.clone();
         let library = library.clone();
         let profile = profile.clone();
@@ -576,7 +576,7 @@ impl NcExportUi {
             &["Generando NC individual", "Verificando NC"]
         };
         let job = Job::start(revision, labels, move |work| {
-            let mut preview = Self::generate_current(&project, &panel, &profile, index)?;
+            let mut preview = Self::generate_current(&project, &results, &profile, index)?;
             if !save {
                 work.advance(1)?;
                 preview.verification = Some(verify_generated_nc(&preview, &project, &library));
@@ -592,14 +592,14 @@ impl NcExportUi {
         &mut self,
         ui: &mut egui::Ui,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &crate::tools::model::ToolLibrary,
         post: &PostUi,
     ) {
         let Some((_, job)) = self.job.as_ref() else {
             return;
         };
-        let current = job.revision.current(project, panel, library, post);
+        let current = job.revision.current(project, results, library, post);
         if !current {
             job.cancel();
         }
@@ -643,7 +643,7 @@ impl NcExportUi {
         &mut self,
         ctx: &egui::Context,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &crate::tools::model::ToolLibrary,
         post_ui: &PostUi,
         machine_ui: &crate::machine_ui::MachineUi,
@@ -658,7 +658,7 @@ impl NcExportUi {
             .min_width(570.0)
             .resizable(true)
             .show(ctx, |ui| {
-                self.show_embedded(ui, project, panel, library, post_ui, machine_ui)
+                self.show_embedded(ui, project, results, library, post_ui, machine_ui)
             });
         self.open = open;
         if !open {
@@ -671,7 +671,7 @@ impl NcExportUi {
         &mut self,
         ui: &mut egui::Ui,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &crate::tools::model::ToolLibrary,
         post_ui: &PostUi,
         machine_ui: &crate::machine_ui::MachineUi,
@@ -681,7 +681,9 @@ impl NcExportUi {
             .items
             .iter()
             .enumerate()
-            .filter(|(i, op)| op.status == OperationStatus::Ready && panel.nc_result(*i).is_some())
+            .filter(|(i, op)| {
+                op.status == OperationStatus::Ready && results.nc_result(*i).is_some()
+            })
             .map(|(i, op)| (i, op.name.clone()))
             .collect();
         let profiles = post_ui.profiles_for_export();
@@ -699,7 +701,7 @@ impl NcExportUi {
             self.preview = None;
         }
 
-        self.poll_job(ui, project, panel, library, post_ui);
+        self.poll_job(ui, project, results, library, post_ui);
         let operation = self.selected_operation;
         let profile_id = self.selected_profile.clone();
         let preview_requested = std::mem::take(&mut self.pending_preview);
@@ -883,7 +885,7 @@ impl NcExportUi {
                         .iter()
                         .find(|p| p.id == self.selected_profile)
                         .ok_or("Selecciona un postprocesador guardado")?;
-                    self.start_job(project, panel, library, post_ui, profile, index, false)
+                    self.start_job(project, results, library, post_ui, profile, index, false)
                 });
             if let Err(error) = result {
                 self.preview = None;
@@ -899,7 +901,7 @@ impl NcExportUi {
                         .iter()
                         .find(|p| p.id == self.selected_profile)
                         .ok_or("El perfil ha desaparecido")?;
-                    self.start_job(project, panel, library, post_ui, profile, index, true)
+                    self.start_job(project, results, library, post_ui, profile, index, true)
                 });
             if let Err(error) = result {
                 self.message = format!("ERROR: {error}");

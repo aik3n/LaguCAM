@@ -349,7 +349,7 @@ pub(crate) struct IndependentSimulationStamp {
 impl IndependentSimulationStamp {
     pub(crate) fn capture(
         project: &Project,
-        panel: &crate::test_parallel::TestParallelPanel,
+        results: &crate::cam_results::CamResults,
         post: &crate::post_ui::PostUi,
         index: usize,
     ) -> Result<Self, String> {
@@ -363,12 +363,12 @@ impl IndependentSimulationStamp {
         }
         Ok(Self {
             index,
-            result_id: panel
+            result_id: results
                 .nc_result_id(index)
                 .ok_or("Identidad CAM no disponible")?,
             active: op.active,
             tool_number: op.tool_number,
-            signature: panel
+            signature: results
                 .nc_tool_signature(index)
                 .ok_or("Fresa CAM no disponible")?,
             profile: post
@@ -382,11 +382,11 @@ impl IndependentSimulationStamp {
     fn is_current(
         &self,
         project: &Project,
-        panel: &crate::test_parallel::TestParallelPanel,
+        results: &crate::cam_results::CamResults,
         library: &ToolLibrary,
         post: &crate::post_ui::PostUi,
     ) -> bool {
-        Self::capture(project, panel, post, self.index).is_ok_and(|stamp| stamp == *self)
+        Self::capture(project, results, post, self.index).is_ok_and(|stamp| stamp == *self)
             && project.operations.items.get(self.index).is_some_and(|op| {
                 crate::tools::cam_adapter::signature_current(
                     library,
@@ -437,14 +437,14 @@ impl FinalIdentity {
     fn operations_current(
         &self,
         project: &Project,
-        panel: &crate::test_parallel::TestParallelPanel,
+        results: &crate::cam_results::CamResults,
         library: &ToolLibrary,
         post: &crate::post_ui::PostUi,
     ) -> bool {
         match &self.input {
-            FinalInput::Batch { stamp, .. } => stamp.is_current(project, panel, library, post),
+            FinalInput::Batch { stamp, .. } => stamp.is_current(project, results, library, post),
             FinalInput::Independent { stamp, tool, .. } => {
-                stamp.is_current(project, panel, library, post)
+                stamp.is_current(project, results, library, post)
                     && library.get(&tool.id) == Some(tool)
             }
         }
@@ -794,7 +794,7 @@ impl NcPlaybackUi {
     pub(crate) fn operation_input_preview(
         &mut self,
         project: &Project,
-        panel: &crate::test_parallel::TestParallelPanel,
+        results: &crate::cam_results::CamResults,
         library: &ToolLibrary,
         post: &crate::post_ui::PostUi,
         ctx: &egui::Context,
@@ -836,7 +836,7 @@ impl NcPlaybackUi {
         {
             state
                 .stamp
-                .input_boundary(project, panel, library, post, index)
+                .input_boundary(project, results, library, post, index)
         } else {
             None
         };
@@ -1045,7 +1045,7 @@ impl NcPlaybackUi {
     pub(crate) fn cached_material_available(
         &self,
         project: &Project,
-        panel: &crate::test_parallel::TestParallelPanel,
+        results: &crate::cam_results::CamResults,
         library: &ToolLibrary,
         post: &crate::post_ui::PostUi,
     ) -> bool {
@@ -1063,7 +1063,7 @@ impl NcPlaybackUi {
                     self.source_path.as_deref(),
                     self.material.spacing_mm(),
                 )
-                && key.operations_current(project, panel, library, post)
+                && key.operations_current(project, results, library, post)
         }) {
             return true;
         }
@@ -1082,7 +1082,7 @@ impl NcPlaybackUi {
                 && state.spacing_mm == self.material.spacing_mm()
                 && state
                     .stamp
-                    .output_boundary(project, panel, library, post)
+                    .output_boundary(project, results, library, post)
                     .is_some_and(|boundary| state.cache.nearest_prefix(boundary) == Some(boundary))
         })
     }
@@ -1327,25 +1327,25 @@ impl NcPlaybackUi {
     pub(crate) fn sync_batch_session(
         &mut self,
         project: &Project,
-        panel: &crate::test_parallel::TestParallelPanel,
+        results: &crate::cam_results::CamResults,
         library: &ToolLibrary,
         post: &crate::post_ui::PostUi,
     ) -> bool {
         if self
             .retained_final
             .as_ref()
-            .is_some_and(|(key, _)| !key.operations_current(project, panel, library, post))
+            .is_some_and(|(key, _)| !key.operations_current(project, results, library, post))
         {
             self.retained_final = None;
         }
         if self
             .final_request
             .as_ref()
-            .is_some_and(|key| !key.operations_current(project, panel, library, post))
+            .is_some_and(|key| !key.operations_current(project, results, library, post))
             || self
                 .batch_stamp
                 .as_ref()
-                .is_some_and(|stamp| !stamp.is_current(project, panel, library, post))
+                .is_some_and(|stamp| !stamp.is_current(project, results, library, post))
         {
             self.close_compact();
             return true;
@@ -1400,7 +1400,7 @@ impl NcPlaybackUi {
     pub(crate) fn start_preparation(
         &mut self,
         project: &Project,
-        panel: &crate::test_parallel::TestParallelPanel,
+        results: &crate::cam_results::CamResults,
         library: &ToolLibrary,
         post: &crate::post_ui::PostUi,
         source_path: Option<&Path>,
@@ -1418,8 +1418,8 @@ impl NcPlaybackUi {
             return Err("Operacion inexistente".into());
         }
         let scope = Scope::Prefix(index);
-        let revision = Revision::capture(project, panel, library, post, scope);
-        let panel = panel.nc_snapshot(project, scope);
+        let revision = Revision::capture(project, results, library, post, scope);
+        let results = scope.snapshot(project, results);
         let project = project.clone();
         let library = library.clone();
         let post = post.clone();
@@ -1445,12 +1445,12 @@ impl NcPlaybackUi {
             let identity = PlaybackSession::capture(&project, source_path.as_deref(), 0);
             let batch = match index {
                 None => Some(NcBatchExportUi::simulation_input(
-                    &project, &panel, &library, &post,
+                    &project, &results, &library, &post,
                 )?),
                 Some(i) if project.operations.items[i].active => {
                     let accumulated = project.operations.items[..i].iter().any(|op| op.active);
                     match NcBatchExportUi::simulation_input_until(
-                        &project, &panel, &library, &post, i,
+                        &project, &results, &library, &post, i,
                     ) {
                         Ok(input) => Some(input),
                         Err(error) if accumulated => return Err(error),
@@ -1473,9 +1473,9 @@ impl NcPlaybackUi {
                 work.check()?;
                 let (text, xyz, signature) =
                     crate::nc_export_ui::NcExportUi::playback_for_operation(
-                        i, &project, &panel, &post,
+                        i, &project, &results, &post,
                     )?;
-                let stamp = IndependentSimulationStamp::capture(&project, &panel, &post, i)?;
+                let stamp = IndependentSimulationStamp::capture(&project, &results, &post, i)?;
                 work.advance(1)?;
                 Self::prepare_independent(
                     text, xyz, signature, &project, &library, stamp, identity?, spacing_mm, work,
@@ -1501,14 +1501,17 @@ impl NcPlaybackUi {
         &mut self,
         ctx: &egui::Context,
         project: &Project,
-        panel: &crate::test_parallel::TestParallelPanel,
+        results: &crate::cam_results::CamResults,
         library: &ToolLibrary,
         post: &crate::post_ui::PostUi,
     ) {
         let Some(pending) = self.preparation.as_ref() else {
             return;
         };
-        let current = pending.job.revision.current(project, panel, library, post);
+        let current = pending
+            .job
+            .revision
+            .current(project, results, library, post);
         if !current {
             pending.job.cancel();
         }
@@ -1528,7 +1531,7 @@ impl NcPlaybackUi {
                     self.material.spacing_mm(),
                 ) || !prepared
                     .final_identity
-                    .operations_current(project, panel, library, post)
+                    .operations_current(project, results, library, post)
                     || !prepared.playback.identity.is_current(
                         project,
                         self.source_path.as_deref(),

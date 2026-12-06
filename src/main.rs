@@ -3,6 +3,7 @@
 mod cam_batch;
 mod cam_combined_nc;
 mod cam_markers_3d;
+mod cam_results;
 mod diagnostics;
 mod icons;
 mod machine_ui;
@@ -1023,7 +1024,7 @@ impl App {
             .get(index)
             .ok_or("La operacion solicitada ya no existe")?;
         if op.status != project::operations::OperationStatus::Ready
-            || self.test_parallel.nc_result(index).is_none()
+            || self.test_parallel.results().nc_result(index).is_none()
         {
             return Err("La operacion no dispone de una trayectoria CAM valida".into());
         }
@@ -1047,7 +1048,7 @@ impl App {
     fn load_operation_material(&mut self, index: usize, calculate: bool) -> Result<(), String> {
         self.nc_playback_ui.start_preparation(
             &self.project,
-            &self.test_parallel,
+            self.test_parallel.results(),
             &self.tool_library,
             &self.post_ui,
             self.current_stl_path.as_deref(),
@@ -1062,7 +1063,7 @@ impl App {
         self.nc_playback_ui.poll_preparation(
             ctx,
             &self.project,
-            &self.test_parallel,
+            self.test_parallel.results(),
             &self.tool_library,
             &self.post_ui,
         );
@@ -1080,7 +1081,7 @@ impl App {
         }
         if !self.nc_playback_ui.cached_material_available(
             &self.project,
-            &self.test_parallel,
+            self.test_parallel.results(),
             &self.tool_library,
             &self.post_ui,
         ) {
@@ -1164,13 +1165,13 @@ impl App {
                 .any(|(i, op)| {
                     op.active
                         && (op.status != project::operations::OperationStatus::Ready
-                            || self.test_parallel.nc_result(i).is_none())
+                            || self.test_parallel.results().nc_result(i).is_none())
                 })
         {
             self.start_individual_accumulated_calculation(index, ctx);
             return;
         }
-        if self.test_parallel.nc_result(index).is_some()
+        if self.test_parallel.results().nc_result(index).is_some()
             && self
                 .project
                 .operations
@@ -1239,7 +1240,7 @@ impl App {
     fn start_batch_simulation(&mut self, calculate: bool) -> Result<(), String> {
         self.nc_playback_ui.start_preparation(
             &self.project,
-            &self.test_parallel,
+            self.test_parallel.results(),
             &self.tool_library,
             &self.post_ui,
             self.current_stl_path.as_deref(),
@@ -1307,7 +1308,7 @@ impl App {
                 .items
                 .get(index)
                 .is_some_and(|op| op.status == project::operations::OperationStatus::Ready)
-                && self.test_parallel.nc_result(index).is_some()
+                && self.test_parallel.results().nc_result(index).is_some()
             {
                 batch.calculated += 1;
             } else {
@@ -1336,7 +1337,7 @@ impl App {
                 continue;
             }
             if operation.status == project::operations::OperationStatus::Ready
-                && self.test_parallel.nc_result(index).is_some()
+                && self.test_parallel.results().nc_result(index).is_some()
             {
                 batch.reused += 1;
                 continue;
@@ -1685,7 +1686,7 @@ impl App {
         let cam_marker_renderer = Arc::clone(&self.cam_marker_renderer);
         let (input_status, input_surface) = self.nc_playback_ui.operation_input_preview(
             &self.project,
-            &self.test_parallel,
+            self.test_parallel.results(),
             &self.tool_library,
             &self.post_ui,
             ui.ctx(),
@@ -2038,7 +2039,7 @@ impl eframe::App for App {
         self.continue_batch_calculation(ui.ctx());
         if self.nc_playback_ui.sync_batch_session(
             &self.project,
-            &self.test_parallel,
+            self.test_parallel.results(),
             &self.tool_library,
             &self.post_ui,
         ) {
@@ -2159,7 +2160,7 @@ impl eframe::App for App {
         self.nc_export_ui.show(
             ui.ctx(),
             &self.project,
-            &self.test_parallel,
+            self.test_parallel.results(),
             &self.tool_library,
             &self.post_ui,
             &self.machine_ui,
@@ -2167,7 +2168,7 @@ impl eframe::App for App {
         self.nc_batch_export.show(
             ui.ctx(),
             &self.project,
-            &self.test_parallel,
+            self.test_parallel.results(),
             &self.tool_library,
             &self.post_ui,
             &self.machine_ui,

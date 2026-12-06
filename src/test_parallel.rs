@@ -1,8 +1,10 @@
 //! Acabado paralelo — TEST. Previsualizacion geometrica, sin G-code ni movimientos CNC.
 //! El motor geometrico calcula alturas de contacto; esta capa define
 //! el muestreo y construye las trayectorias neutrales.
+use crate::cam_results::{
+    CamCalculationReport, CamResult, CamResults, CamTimings, index_after_delete,
+};
 use crate::task_progress::{PhaseProgress, PhaseSnapshot};
-use crate::tools::cam_adapter::ToolSignature;
 
 const CAM_PHASES: &[&str] = &[
     "Comprobando entradas",
@@ -26,7 +28,9 @@ use crate::{
         model::ToolLibrary,
     },
 };
-use cam_libre_visor::cam_contract::{CamOperationView, CuttingConditions};
+use cam_libre_visor::cam_contract::CamOperationView;
+#[cfg(test)]
+use cam_libre_visor::cam_contract::CuttingConditions;
 use cam_libre_visor::cam_geometry::{
     contact_solver::{ContactQuery, ContactSolver, CutterGeometry},
     service::{ContactEngineLimits, ContactEngineOpenReport},
@@ -39,7 +43,6 @@ use cam_libre_visor::toolpath_validation::{Severity, ValidationReport, validate_
 use eframe::egui;
 use glam::Vec3;
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -290,33 +293,6 @@ impl SamplingPlan {
     }
 }
 
-// Diagnostico transitorio: se construye con los datos del calculo, no leyendo la consola.
-#[derive(Clone, Debug)]
-struct CamTimings {
-    prepare: f64,
-    contacts: f64,
-    trajectory: f64,
-    planning: f64,
-    validation: f64,
-    total: f64,
-}
-
-#[derive(Clone, Debug)]
-struct CamCalculationReport {
-    geometry_step_mm: Option<f64>,
-    cutter: CutterGeometry,
-    params: Parameters,
-    workers: usize,
-    triangles: u32,
-    passes: usize,
-    samples: usize,
-    queries: usize,
-    hits: usize,
-    timings: CamTimings,
-    memory: String,
-    diagnostics: String,
-}
-
 impl CamCalculationReport {
     fn new(
         plan: &SamplingPlan,
@@ -423,21 +399,6 @@ impl NamedCamReport {
     }
 }
 
-#[derive(Debug)]
-struct Outcome {
-    // Identidad transitoria; no se persiste ni modifica el proyecto guardado.
-    result_id: u64,
-    calculation_report: Option<CamCalculationReport>,
-    toolpath: Toolpath,
-    linked: PlannedToolpath,
-    // Informe de la MISMA secuencia calculada; no se persiste en .lagucam.
-    validation: ValidationReport,
-    conditions: CuttingConditions,
-    contacts: usize,
-    lines_count: usize,
-    samples_per_line: usize,
-}
-
 /// Ready indica un calculo estructuralmente valido con corte, NO seguridad CNC.
 /// Una operacion sin corte conserva el diagnostico, pero no se anuncia lista.
 fn validation_operation_status(report: &ValidationReport) -> OperationStatus {
@@ -480,7 +441,7 @@ struct Job {
     phases: Arc<PhaseProgress>,
     eta_sample: std::sync::Mutex<Option<(std::time::Instant, usize, f64)>>,
     total: usize,
-    receiver: Receiver<Result<Outcome, String>>,
+    receiver: Receiver<Result<CamResult, String>>,
     provenance: CamProvenance,
 }
 
@@ -563,7 +524,7 @@ impl Job {
         })
     }
 
-    fn poll(&self) -> Option<Result<Outcome, String>> {
+    fn poll(&self) -> Option<Result<CamResult, String>> {
         match self.receiver.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
@@ -588,7 +549,7 @@ fn compute(
     affine: Option<GeometryAffine>,
     cancelled: &AtomicBool,
     progress: &AtomicUsize,
-) -> Result<Outcome, String> {
+) -> Result<CamResult, String> {
     compute_cached(
         path,
         expected_size,
@@ -615,7 +576,7 @@ fn compute_cached(
     progress: &AtomicUsize,
     cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
     phases: Option<&PhaseProgress>,
-) -> Result<Outcome, String> {
+) -> Result<CamResult, String> {
     // Opt-in override for repeatable A/B benchmarks; no UI/config change.
     let available = thread::available_parallelism().map_or(1, |n| n.get());
     let requested = match std::env::var("LAGUCAM_CAM_THREADS") {
@@ -654,7 +615,7 @@ fn compute_with_workers(
     cancelled: &AtomicBool,
     progress: &AtomicUsize,
     requested: usize,
-) -> Result<Outcome, String> {
+) -> Result<CamResult, String> {
     compute_with_workers_cached(
         path,
         expected_size,
@@ -683,7 +644,7 @@ fn compute_with_workers_cached(
     requested: usize,
     cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
     phases: Option<&PhaseProgress>,
-) -> Result<Outcome, String> {
+) -> Result<CamResult, String> {
     let total_start = std::time::Instant::now();
     if cancelled.load(Ordering::Relaxed) {
         return Err("Calculo cancelado".into());
@@ -1050,7 +1011,7 @@ fn finish_contact_path(
     plan: &SamplingPlan,
     phases: Option<&PhaseProgress>,
     cancelled: &AtomicBool,
-) -> Result<(Outcome, f64, f64), String> {
+) -> Result<(CamResult, f64, f64), String> {
     let contacts = toolpath.contact_points;
     let planning_start = std::time::Instant::now();
     let linked = PlannedToolpath::from_toolpath(
@@ -1077,8 +1038,7 @@ fn finish_contact_path(
         .map_err(|e| format!("Condiciones CAM invalidas: {e}"))?;
     let validation_secs = validation_start.elapsed().as_secs_f64();
     Ok((
-        Outcome {
-            result_id: 0,
+        CamResult {
             calculation_report: None,
             toolpath,
             linked,
@@ -1108,7 +1068,7 @@ fn compute_zgrid(
     requested: usize,
     mut cache: Option<(&CamProvenance, &mut Option<CachedGrid>)>,
     phases: Option<&PhaseProgress>,
-) -> Result<Outcome, String> {
+) -> Result<CamResult, String> {
     plan.params.validate()?;
     crate::options::validate_geometry_step(Some(step))?;
     if plan.geometry_step_mm != Some(step) {
@@ -1461,8 +1421,7 @@ pub struct TestParallelPanel {
     confirm_delete_operation: bool,
     active_job: Option<(usize, Job)>,
     cancelling: bool,
-    results: HashMap<usize, Arc<Outcome>>,
-    result_provenances: HashMap<usize, CamProvenance>,
+    results: CamResults,
     message: String,
     last_reports: Vec<NamedCamReport>,
     report_group_pending: bool,
@@ -1496,45 +1455,9 @@ impl TestParallelPanel {
         true
     }
 
-    /// Solo resultados con corte y validez estructural; la firma de herramienta
-    /// y la procedencia CAM se invalidan por los sincronizadores existentes.
-    pub(crate) fn nc_snapshot(&self, project: &Project, scope: crate::nc_job::Scope) -> Self {
-        let mut snapshot = Self::default();
-        for (index, op) in project.operations.items.iter().enumerate() {
-            if !scope.includes(index, op.active) {
-                continue;
-            }
-            if let Some(result) = self.results.get(&index) {
-                snapshot.results.insert(index, Arc::clone(result));
-            }
-            if let Some(stamp) = self.result_provenances.get(&index) {
-                snapshot.result_provenances.insert(index, stamp.clone());
-            }
-        }
-        snapshot
-    }
-
-    pub fn nc_result(&self, index: usize) -> Option<(&PlannedToolpath, CuttingConditions)> {
-        let outcome = self.results.get(&index)?;
-        if !outcome.validation.is_structurally_valid() || outcome.validation.cutting_moves == 0 {
-            return None;
-        }
-        Some((&outcome.linked, outcome.conditions))
-    }
-    pub(crate) fn nc_result_id(&self, index: usize) -> Option<u64> {
-        self.nc_result(index)?;
-        let id = self.results.get(&index)?.result_id;
-        (id != 0).then_some(id)
-    }
-    /// Identidad exacta de la herramienta del calculo vigente.
-    pub fn nc_tool_signature(&self, index: usize) -> Option<ToolSignature> {
-        self.nc_result(index)?;
-        Some(
-            self.result_provenances
-                .get(&index)?
-                .tool_signature()
-                .clone(),
-        )
+    /// Los consumidores NC reciben solo el almacen de resultados, no el panel.
+    pub(crate) fn results(&self) -> &CamResults {
+        &self.results
     }
 
     pub fn open_editor(&mut self, index: usize, project: &Project) {
@@ -1559,14 +1482,7 @@ impl TestParallelPanel {
         if from == to {
             return;
         }
-        self.results = std::mem::take(&mut self.results)
-            .into_iter()
-            .map(|(index, result)| (remap(index, from, to), result))
-            .collect();
-        self.result_provenances = std::mem::take(&mut self.result_provenances)
-            .into_iter()
-            .map(|(index, stamp)| (remap(index, from, to), stamp))
-            .collect();
+        self.results.operation_moved(from, to);
         self.editing = self.editing.map(|index| remap(index, from, to));
         if let Some((index, _)) = self.active_job.as_mut() {
             *index = remap(*index, from, to);
@@ -1713,7 +1629,6 @@ impl TestParallelPanel {
         self.active_job = Some((index, job));
         self.cancelling = false;
         self.results.remove(&index);
-        self.result_provenances.remove(&index);
         self.message = "Preparando motor y calculando...".into();
         if let Some(operation) = project.operations.items.get_mut(index) {
             operation.status = OperationStatus::NotCalculated;
@@ -1725,16 +1640,7 @@ impl TestParallelPanel {
     pub fn operation_deleted(&mut self, deleted: usize) {
         self.active_job = None;
         self.cancelling = false;
-        self.results = std::mem::take(&mut self.results)
-            .into_iter()
-            .filter_map(|(index, result)| index_after_delete(index, deleted).map(|i| (i, result)))
-            .collect();
-        self.result_provenances = std::mem::take(&mut self.result_provenances)
-            .into_iter()
-            .filter_map(|(index, provenance)| {
-                index_after_delete(index, deleted).map(|i| (i, provenance))
-            })
-            .collect();
+        self.results.operation_deleted(deleted);
         let previous_editor = self.editing;
         self.editing = self
             .editing
@@ -1756,7 +1662,6 @@ impl TestParallelPanel {
         self.active_job = None;
         self.cancelling = false;
         self.results.clear();
-        self.result_provenances.clear();
         self.last_reports.clear();
         self.report_group_pending = false;
         self.operation_report = None;
@@ -1786,7 +1691,7 @@ impl TestParallelPanel {
             .keys()
             .copied()
             .filter(|&i| {
-                self.result_provenances.get(&i).is_none_or(|stamp| {
+                self.results.provenance(&i).is_none_or(|stamp| {
                     !stamp.is_current(project, i, library, self.geometry_step_mm)
                 })
             })
@@ -1798,7 +1703,6 @@ impl TestParallelPanel {
         let had_stale = !stale.is_empty();
         for index in stale {
             self.results.remove(&index);
-            self.result_provenances.remove(&index);
             if let Some(op) = project.operations.items.get_mut(index) {
                 op.status = OperationStatus::NotCalculated;
             }
@@ -1807,7 +1711,6 @@ impl TestParallelPanel {
             let (index, _) = self.active_job.take().expect("Trabajo activo invalidado");
             self.cancelling = false;
             self.results.remove(&index);
-            self.result_provenances.remove(&index);
             if let Some(op) = project.operations.items.get_mut(index) {
                 op.status = OperationStatus::NotCalculated;
             }
@@ -1841,14 +1744,13 @@ impl TestParallelPanel {
                 return;
             }
             match result {
-                Ok(mut outcome) => {
+                Ok(outcome) => {
                     let source_current = {
                         let _span = crate::diagnostics::Span::event("UI comprobar procedencia STL");
                         job.provenance.source_samples_current()
                     };
                     if !source_current {
                         self.results.remove(&index);
-                        self.result_provenances.remove(&index);
                         if let Some(op) = project.operations.items.get_mut(index) {
                             op.status = OperationStatus::NotCalculated;
                         }
@@ -1902,19 +1804,13 @@ impl TestParallelPanel {
                         self.report_open = show_report;
                         self.report_copied = false;
                     }
-                    static NEXT_PATH_ID: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(1);
-                    outcome.result_id = NEXT_PATH_ID.fetch_add(1, Ordering::Relaxed);
-                    self.results.insert(index, Arc::new(outcome));
-                    self.result_provenances
-                        .insert(index, job.provenance.clone());
+                    self.results.publish(index, outcome, job.provenance.clone());
                     if let Some(op) = project.operations.items.get_mut(index) {
                         op.status = status;
                     }
                 }
                 Err(error) => {
                     self.results.remove(&index);
-                    self.result_provenances.remove(&index);
                     if let Some(op) = project.operations.items.get_mut(index) {
                         op.status = OperationStatus::Error;
                     }
@@ -2642,7 +2538,6 @@ impl TestParallelPanel {
                     op.tool_id = draft.tool_id.clone();
                     op.status = OperationStatus::NotCalculated;
                     self.results.remove(&index);
-                    self.result_provenances.remove(&index);
                     self.message = "Configuracion cambiada. Pendiente de recalcular.".into();
                 }
             }
@@ -2789,7 +2684,7 @@ impl TestParallelPanel {
         }
         if show_planner_links {
             let links = planner_preview_links(project, |index| {
-                let (path, _) = self.nc_result(index)?;
+                let (path, _) = self.results.nc_result(index)?;
                 let (first, last) = operation_marker_positions(path)?;
                 if first[2] != path.clearance_z || last[2] != path.clearance_z {
                     return None;
@@ -3382,15 +3277,6 @@ mod operation_editor_tabs_tests {
     }
 }
 
-/// Tras eliminar un elemento, una referencia a su propio indice deja de existir.
-fn index_after_delete(index: usize, deleted: usize) -> Option<usize> {
-    if index == deleted {
-        None
-    } else {
-        Some(index - usize::from(index > deleted))
-    }
-}
-
 #[cfg(test)]
 mod deletion_index_tests {
     use super::*;
@@ -3419,7 +3305,7 @@ mod deletion_index_tests {
         };
         panel.operation_deleted(1);
         assert_eq!(panel.editing, Some(2));
-        assert!(panel.result_provenances.is_empty());
+        assert!(panel.results.is_empty());
     }
 }
 
@@ -3431,8 +3317,7 @@ mod library_sync_tests {
     use super::*;
     use crate::tools::model::{Tool, ToolGeometry, ToolKind};
 
-    #[test]
-    fn changing_geometry_or_deleting_tool_invalidates_cached_preview() {
+    pub(super) fn fixture() -> (Project, ToolLibrary, String, usize, PathBuf, CamProvenance) {
         let mut lib = ToolLibrary::default();
         let mut tool = Tool::blank(ToolKind::BallNose);
         tool.name = "Esferica".into();
@@ -3461,16 +3346,27 @@ mod library_sync_tests {
         project.operations.items[index].kind = OperationKind::ParallelTest(Parameters::default());
         project.operations.items[index].tool_id = Some(id.clone());
         project.operations.items[index].status = OperationStatus::Ready;
-        let stl_path =
-            std::env::temp_dir().join(format!("lagucam_p1a_sync_{}.stl", std::process::id()));
+        static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+        let stl_path = std::env::temp_dir().join(format!(
+            "lagucam_p1a_sync_{}_{}.stl",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
         let mut bytes = vec![0u8; 134];
         bytes[80..84].copy_from_slice(&1u32.to_le_bytes());
         fs::write(&stl_path, bytes).unwrap();
+        let provenance =
+            CamProvenance::capture(&project, index, &stl_path, signature, None).unwrap();
+        (project, lib, id, index, stl_path, provenance)
+    }
+
+    #[test]
+    fn changing_geometry_or_deleting_tool_invalidates_cached_preview() {
+        let (mut project, mut lib, id, index, stl_path, provenance) = fixture();
         let mut panel = TestParallelPanel::default();
-        panel.results.insert(
+        panel.results.publish(
             index,
-            Arc::new(Outcome {
-                result_id: 0,
+            CamResult {
                 calculation_report: None,
                 toolpath: Toolpath::default(),
                 linked: PlannedToolpath::default(),
@@ -3479,11 +3375,9 @@ mod library_sync_tests {
                 contacts: 0,
                 lines_count: 0,
                 samples_per_line: 0,
-            }),
+            },
+            provenance,
         );
-        let provenance =
-            CamProvenance::capture(&project, index, &stl_path, signature, None).unwrap();
-        panel.result_provenances.insert(index, provenance);
         panel.sync_tools(&mut project, &lib);
         assert!(panel.results.contains_key(&index));
 
@@ -4213,12 +4107,11 @@ mod validation_integration_tests {
         Toolpath::from_contact_grid_with_pattern(points, 2, RasterPattern::Unidirectional).unwrap()
     }
 
-    fn test_outcome(with_cuts: bool) -> Outcome {
+    fn test_outcome(with_cuts: bool) -> CamResult {
         let toolpath = make_raster(with_cuts);
         let linked = PlannedToolpath::from_toolpath(&toolpath, 4.0, 2.0, 10.0).unwrap();
         let validation = validate_planned_toolpath(&linked);
-        Outcome {
-            result_id: 0,
+        CamResult {
             calculation_report: None,
             toolpath,
             linked,
@@ -4284,37 +4177,90 @@ mod validation_integration_tests {
 
     #[test]
     fn nc_snapshot_shares_cam_outcome_without_copying_moves() {
-        let mut panel = TestParallelPanel::default();
-        let mut project = Project::default();
-        project
-            .operations
-            .items
-            .push(crate::project::operations::Operation {
-                name: "snapshot".into(),
-                active: true,
-                visible: true,
-                kind: crate::project::operations::OperationKind::ParallelTest(Default::default()),
-                status: OperationStatus::Ready,
-                tool_id: None,
-                tool_number: None,
-                toolpath_id: None,
-            });
-        panel.results.insert(0, Arc::new(test_outcome(true)));
-        let snapshot = panel.nc_snapshot(&project, crate::nc_job::Scope::One(0));
-        assert!(Arc::ptr_eq(&panel.results[&0], &snapshot.results[&0]));
-        panel.results.clear();
-        assert!(!snapshot.results[&0].linked.moves.is_empty());
+        let (mut project, _library, _tool_id, index, stl_path, provenance) =
+            super::library_sync_tests::fixture();
+        let second = project.operations.items[0].clone();
+        project.operations.items.push(second);
+        let third = project.operations.items[0].clone();
+        project.operations.items.push(third);
+        project.operations.items[1].active = false;
+        let mut results = CamResults::default();
+        results.publish(index, test_outcome(true), provenance.clone());
+        results.publish(1, test_outcome(true), provenance.clone());
+        results.publish(2, test_outcome(true), provenance.clone());
+        let snapshot = crate::nc_job::Scope::Prefix(Some(1)).snapshot(&project, &results);
+        assert_eq!(snapshot.len(), 2);
+        assert!(snapshot.get(&2).is_none());
+        let active = crate::nc_job::Scope::Prefix(None).snapshot(&project, &results);
+        assert!(active.get(&1).is_none());
+        let one = crate::nc_job::Scope::One(1).snapshot(&project, &results);
+        assert_eq!(one.len(), 1);
+        let id = results.nc_result_id(index).unwrap();
+        let signature = results.nc_tool_signature(index).unwrap();
+        assert!(std::ptr::eq(&results[&index], &snapshot[&index]));
+        assert!(std::ptr::eq(
+            results.provenance(&index).unwrap(),
+            snapshot.provenance(&index).unwrap()
+        ));
+        results.publish(index, test_outcome(true), provenance);
+        assert_ne!(results.nc_result_id(index), Some(id));
+        results.clear();
+        assert!(!snapshot[&index].linked.moves.is_empty());
+        assert_eq!(snapshot.nc_result_id(index), Some(id));
+        assert_eq!(snapshot.nc_tool_signature(index), Some(signature));
+        fs::remove_file(stl_path).unwrap();
     }
 
     #[test]
     fn report_is_kept_per_operation_and_reindexed_on_deletion() {
+        let (mut project, _library, _tool_id, index, stl_path, provenance) =
+            super::library_sync_tests::fixture();
+        assert_eq!(index, 0);
+        let second = project.operations.items[0].clone();
+        project.operations.items.push(second);
+        let signature = provenance.tool_signature().clone();
+        let second_provenance =
+            CamProvenance::capture(&project, 1, &stl_path, signature.clone(), None).unwrap();
         let mut panel = TestParallelPanel::default();
-        panel.results.insert(0, Arc::new(test_outcome(false)));
-        panel.results.insert(1, Arc::new(test_outcome(true)));
+        panel.results.publish(0, test_outcome(false), provenance);
+        panel
+            .results
+            .publish(1, test_outcome(true), second_provenance.clone());
         assert_eq!(panel.results[&0].validation.cutting_moves, 0);
         assert_eq!(panel.results[&1].validation.cutting_moves, 1);
+        assert!(panel.results.nc_result(0).is_none());
+        assert!(panel.results.nc_result_id(0).is_none());
+        assert!(panel.results.nc_tool_signature(0).is_none());
+        let id = panel.results.nc_result_id(1).unwrap();
+        assert_eq!(panel.results.nc_tool_signature(1), Some(signature.clone()));
+        let (path, _) = panel.results.nc_result(1).unwrap();
+        assert!(std::ptr::eq(path, &panel.results[&1].linked));
+        panel.operation_moved(1, 0);
+        assert_eq!(panel.results.nc_result_id(0), Some(id));
+        assert_eq!(panel.results.nc_tool_signature(0), Some(signature.clone()));
+        assert!(panel.results.nc_result(1).is_none());
+        panel.operation_moved(0, 1);
         panel.operation_deleted(0);
         assert_eq!(panel.results.len(), 1);
         assert_eq!(panel.results[&0].validation.cutting_moves, 1);
+        assert_eq!(panel.results.nc_result_id(0), Some(id));
+        assert_eq!(panel.results.nc_tool_signature(0), Some(signature));
+        // Recalcular publica una identidad nueva. Un error conserva el informe,
+        // pero no se ofrece como trayectoria NC utilizable.
+        panel
+            .results
+            .publish(0, test_outcome(true), second_provenance.clone());
+        assert_ne!(panel.results.nc_result_id(0).unwrap(), id);
+        let mut invalid = test_outcome(true);
+        invalid.linked.moves[0].to[0] += 1.0;
+        invalid.validation = validate_planned_toolpath(&invalid.linked);
+        panel.results.publish(0, invalid, second_provenance);
+        assert!(panel.results.get(&0).is_some());
+        assert!(panel.results.nc_result(0).is_none());
+        assert!(panel.results.nc_result_id(0).is_none());
+        assert!(panel.results.nc_tool_signature(0).is_none());
+        panel.clear_source();
+        assert!(panel.results.is_empty());
+        fs::remove_file(stl_path).unwrap();
     }
 }

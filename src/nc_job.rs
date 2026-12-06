@@ -1,5 +1,6 @@
 //! Preparacion NC en CPU: instantaneas ligeras, cancelacion y publicacion vigente.
 use crate::{
+    cam_results::CamResults,
     nc_playback_ui::material_cache_context,
     post_ui::PostUi,
     project::{
@@ -7,7 +8,6 @@ use crate::{
         operations::{OperationKind, OperationStatus},
     },
     task_progress::PhaseProgress,
-    test_parallel::TestParallelPanel,
     tools::{
         cam_adapter::ToolSignature,
         model::{Tool, ToolLibrary},
@@ -32,6 +32,19 @@ pub(crate) enum Scope {
 }
 
 impl Scope {
+    /// El alcance NC decide los indices; el almacen CAM no conoce la politica NC.
+    pub(crate) fn snapshot(self, project: &Project, results: &CamResults) -> CamResults {
+        results.snapshot(
+            project
+                .operations
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(index, op)| self.includes(*index, op.active))
+                .map(|(index, _)| index),
+        )
+    }
+
     pub(crate) fn includes(self, index: usize, active: bool) -> bool {
         match self {
             Self::One(i) => index == i,
@@ -66,7 +79,7 @@ pub(crate) struct Revision {
 impl Revision {
     pub(crate) fn capture(
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         post: &PostUi,
         scope: Scope,
@@ -85,8 +98,8 @@ impl Revision {
                 status: op.status.clone(),
                 tool_id: op.tool_id.clone(),
                 tool_number: op.tool_number,
-                result_id: panel.nc_result_id(index),
-                signature: panel.nc_tool_signature(index),
+                result_id: results.nc_result_id(index),
+                signature: results.nc_tool_signature(index),
                 tool: op
                     .tool_id
                     .as_deref()
@@ -104,11 +117,11 @@ impl Revision {
     pub(crate) fn current(
         &self,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         post: &PostUi,
     ) -> bool {
-        *self == Self::capture(project, panel, library, post, self.scope)
+        *self == Self::capture(project, results, library, post, self.scope)
     }
 }
 
@@ -305,24 +318,24 @@ mod tests {
         let post = PostUi::test_default();
         let mut project = Project::default();
         project.operations.items = vec![operation(true), operation(true), operation(true)];
-        let panel = TestParallelPanel::default();
+        let results = CamResults::default();
         let library = ToolLibrary::default();
-        let rev = Revision::capture(&project, &panel, &library, &post, Scope::Prefix(Some(1)));
+        let rev = Revision::capture(&project, &results, &library, &post, Scope::Prefix(Some(1)));
         project.operations.items[0].visible = false;
         project.operations.items[2].active = false;
-        assert!(rev.current(&project, &panel, &library, &post));
+        assert!(rev.current(&project, &results, &library, &post));
         project.operations.items[0].active = false;
-        assert!(!rev.current(&project, &panel, &library, &post));
+        assert!(!rev.current(&project, &results, &library, &post));
         project.operations.items[0].active = true;
         project.model_session += 1;
-        assert!(!rev.current(&project, &panel, &library, &post));
+        assert!(!rev.current(&project, &results, &library, &post));
     }
     #[test]
     fn cancelled_ready_job_never_returns_value() {
         let post = PostUi::test_default();
         let revision = Revision::capture(
             &Project::default(),
-            &TestParallelPanel::default(),
+            &CamResults::default(),
             &ToolLibrary::default(),
             &post,
             Scope::Prefix(None),

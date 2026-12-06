@@ -1,9 +1,9 @@
 //! NC conjunto de operaciones activas. La simulacion usa procedencia CAM;
 //! las solicitudes T/M6 pertenecen exclusivamente al postprocesador.
 use crate::{
+    cam_results::CamResults,
     post_ui::PostUi,
     project::{Project, cam_coordinates::WorkFrame, operations::OperationStatus},
-    test_parallel::TestParallelPanel,
     tools::{
         cam_adapter::{ToolSignature, signature_current},
         model::ToolLibrary,
@@ -40,7 +40,7 @@ pub(crate) struct BatchSimulationStamp {
 impl BatchSimulationStamp {
     fn capture(
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         profile: &PostProcessorProfile,
         limit: Option<usize>,
@@ -59,7 +59,7 @@ impl BatchSimulationStamp {
             if operation.status != OperationStatus::Ready {
                 return Err(format!("'{}': trayectoria CAM pendiente", operation.name));
             }
-            let signature = panel
+            let signature = results
                 .nc_tool_signature(index)
                 .ok_or_else(|| format!("'{}': resultado CAM no vigente", operation.name))?;
             if !signature_current(library, operation.tool_id.as_deref(), &signature) {
@@ -71,7 +71,7 @@ impl BatchSimulationStamp {
             operations.push(BatchOperationStamp {
                 index,
                 kind: operation.kind.clone(),
-                toolpath_id: panel.nc_result_id(index),
+                toolpath_id: results.nc_result_id(index),
                 signature,
                 tool_number: operation.tool_number,
             });
@@ -95,7 +95,7 @@ impl BatchSimulationStamp {
     pub(crate) fn input_boundary(
         &self,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         post: &PostUi,
         index: usize,
@@ -106,7 +106,7 @@ impl BatchSimulationStamp {
             return None;
         }
         let previous = index.checked_sub(1)?;
-        let current = Self::capture(project, panel, library, profile, Some(previous)).ok()?;
+        let current = Self::capture(project, results, library, profile, Some(previous)).ok()?;
         if current.operations.iter().any(|op| op.toolpath_id.is_none()) {
             return None;
         }
@@ -125,7 +125,7 @@ impl BatchSimulationStamp {
     pub(crate) fn output_boundary(
         &self,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         post: &PostUi,
     ) -> Option<usize> {
@@ -144,7 +144,7 @@ impl BatchSimulationStamp {
             _ => return None,
         };
         let profiles = post.profiles_for_export();
-        let current = Self::capture(project, panel, library, profiles.first()?, limit).ok()?;
+        let current = Self::capture(project, results, library, profiles.first()?, limit).ok()?;
         if current.operations.iter().any(|op| op.toolpath_id.is_none()) {
             return None;
         }
@@ -155,13 +155,13 @@ impl BatchSimulationStamp {
     pub(crate) fn is_current(
         &self,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         post: &PostUi,
     ) -> bool {
         post.profiles_for_export().first().is_some_and(|profile| {
             profile == &self.profile
-                && Self::capture(project, panel, library, profile, self.limit)
+                && Self::capture(project, results, library, profile, self.limit)
                     .is_ok_and(|current| &current == self)
         })
     }
@@ -209,7 +209,7 @@ impl NcBatchExportUi {
 
     fn build_batch(
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         profile: &PostProcessorProfile,
         limit: Option<usize>,
     ) -> Result<(GeneratedBatchNc, Vec<(usize, ToolSignature, Option<u32>)>), String> {
@@ -247,7 +247,7 @@ impl NcBatchExportUi {
             }
             // La identidad UUID/geometria se comprueba contra SU resultado CAM.
             // No se comparan las fresas de operaciones distintas: T es explicito.
-            let current = panel
+            let current = results
                 .nc_tool_signature(index)
                 .ok_or_else(|| format!("'{}': procedencia CAM no vigente", operation.name))?;
             if operation.tool_id.as_deref() != Some(current.tool_id.as_str()) {
@@ -257,7 +257,7 @@ impl NcBatchExportUi {
                 ));
             }
             identities.push((index, current, operation.tool_number));
-            let (linked, cutting) = panel.nc_result(index).ok_or_else(|| {
+            let (linked, cutting) = results.nc_result(index).ok_or_else(|| {
                 format!("'{}': trayectoria CAM invalida o sin corte", operation.name)
             })?;
             let first = linked.moves.first().ok_or("Trayectoria sin inicio")?;
@@ -317,16 +317,16 @@ impl NcBatchExportUi {
 
     pub(crate) fn simulation_input(
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         post: &PostUi,
     ) -> Result<BatchSimulationInput, String> {
-        Self::simulation_input_limited(project, panel, library, post, None)
+        Self::simulation_input_limited(project, results, library, post, None)
     }
 
     pub(crate) fn simulation_input_until(
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         post: &PostUi,
         index: usize,
@@ -339,12 +339,12 @@ impl NcBatchExportUi {
         {
             return Err("La operacion individual debe estar activa".into());
         }
-        Self::simulation_input_limited(project, panel, library, post, Some(index))
+        Self::simulation_input_limited(project, results, library, post, Some(index))
     }
 
     fn simulation_input_limited(
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         post: &PostUi,
         limit: Option<usize>,
@@ -353,7 +353,7 @@ impl NcBatchExportUi {
         let profile = profiles
             .first()
             .ok_or("No hay postprocesador global disponible")?;
-        let stamp = BatchSimulationStamp::capture(project, panel, library, profile, limit)?;
+        let stamp = BatchSimulationStamp::capture(project, results, library, profile, limit)?;
         let mut cutters = Vec::with_capacity(stamp.operations.len());
         let mut tools = Vec::with_capacity(stamp.operations.len());
         for op in &stamp.operations {
@@ -366,7 +366,7 @@ impl NcBatchExportUi {
             );
             tools.push(tool.clone());
         }
-        let (batch, _) = Self::build_batch(project, panel, profile, limit)?;
+        let (batch, _) = Self::build_batch(project, results, profile, limit)?;
         Ok(BatchSimulationInput {
             batch,
             cutters,
@@ -377,10 +377,10 @@ impl NcBatchExportUi {
 
     fn generate_current(
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         profile: &PostProcessorProfile,
     ) -> Result<CombinedPreview, String> {
-        let (batch, identities) = Self::build_batch(project, panel, profile, None)?;
+        let (batch, identities) = Self::build_batch(project, results, profile, None)?;
         let generated = batch.into_nc();
         // Los eventos T y M6 solo representan solicitudes del programa;
         // interpretar el texto no equivale a simular el cambio fisico.
@@ -450,7 +450,7 @@ impl NcBatchExportUi {
     fn start_job(
         &mut self,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         post: &PostUi,
         profile: &PostProcessorProfile,
@@ -461,8 +461,8 @@ impl NcBatchExportUi {
             return Err("Ya se esta preparando NC conjunto".into());
         }
         let scope = Scope::Prefix(None);
-        let revision = Revision::capture(project, panel, library, post, scope);
-        let panel = panel.nc_snapshot(project, scope);
+        let revision = Revision::capture(project, results, library, post, scope);
+        let results = scope.snapshot(project, results);
         let project = project.clone();
         let profile = profile.clone();
         let labels: &'static [&'static str] = if save {
@@ -471,7 +471,7 @@ impl NcBatchExportUi {
             &["Generando e interpretando NC conjunto"]
         };
         let job = Job::start(revision, labels, move |_| {
-            Self::generate_current(&project, &panel, &profile)
+            Self::generate_current(&project, &results, &profile)
         })?;
         self.job = Some((save, job));
         self.message.clear();
@@ -482,14 +482,14 @@ impl NcBatchExportUi {
         &mut self,
         ui: &mut egui::Ui,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         post: &PostUi,
     ) {
         let Some((_, job)) = self.job.as_ref() else {
             return;
         };
-        let current = job.revision.current(project, panel, library, post);
+        let current = job.revision.current(project, results, library, post);
         if !current {
             job.cancel();
         }
@@ -528,7 +528,7 @@ impl NcBatchExportUi {
         &mut self,
         ctx: &egui::Context,
         project: &Project,
-        panel: &TestParallelPanel,
+        results: &CamResults,
         library: &ToolLibrary,
         post: &PostUi,
         machine_ui: &crate::machine_ui::MachineUi,
@@ -555,7 +555,7 @@ impl NcBatchExportUi {
                     ui.colored_label(egui::Color32::LIGHT_RED, "\u{2716} Postprocesador global no disponible");
                 }
                 ui.small(format!("Maquina global: {}", machine_ui.display_name()));
-                self.poll_job(ui, project, panel, library, post);
+                self.poll_job(ui, project, results, library, post);
                 if ui.add_enabled(!profiles.is_empty() && self.job.is_none(), egui::Button::new("Regenerar NC conjunto")).clicked() {
                     self.refresh = true;
                 }
@@ -563,7 +563,7 @@ impl NcBatchExportUi {
                     self.refresh = false;
                     self.preview = None;
                     if let Some(profile) = profiles.iter().find(|p| p.id == self.selected_profile) {
-                        if let Err(error) = self.start_job(project, panel, library, post, profile, false) {
+                        if let Err(error) = self.start_job(project, results, library, post, profile, false) {
                             self.message = format!("ERROR: {error}");
                         }
                     }
@@ -633,7 +633,7 @@ impl NcBatchExportUi {
                     let profile = profiles.iter().find(|p| p.id == self.selected_profile);
                     if ui.add_enabled(profile.is_some() && self.job.is_none(), egui::Button::new("Exportar NC conjunto")).clicked()
                         && let Some(profile) = profile
-                        && let Err(error) = self.start_job(project, panel, library, post, profile, true)
+                        && let Err(error) = self.start_job(project, results, library, post, profile, true)
                     {
                         self.message = format!("ERROR: {error}");
                     }
