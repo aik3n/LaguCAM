@@ -117,10 +117,10 @@ impl TestParallelPanel {
             .items
             .get(index)
             .ok_or("La operacion ya no existe")?;
+        let area = operation.area;
         operation
             .kind
-            .validate_area_for_calculation(operation.area)?;
-        let area_xy = operation.area.xy;
+            .validate_area_for_calculation(area, project)?;
         let params = match &operation.kind {
             OperationKind::ParallelTest(params) => *params,
             OperationKind::Placeholder => return Err("Selecciona primero una estrategia".into()),
@@ -137,6 +137,7 @@ impl TestParallelPanel {
             }
         };
         params.validate()?;
+        let area_xy = area.parallel_xy(project)?;
         let conditions = operation.conditions;
         conditions.validate_optional().map_err(|e| e.to_string())?;
         let model = project

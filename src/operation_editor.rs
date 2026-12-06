@@ -5,9 +5,8 @@ use crate::{
     project::{
         Project,
         cam_coordinates::WorkFrame,
-        operations::{AreaXY, AreaZ, OperationArea, OperationKind, default_cutting_conditions},
+        operations::{OperationArea, OperationKind, default_cutting_conditions},
     },
-    stl::Bounds,
     strategies::{
         parallel::{editor as parallel_editor, params::ParallelTestParameters as Parameters},
         roughing_editor,
@@ -68,84 +67,80 @@ enum OperationEditorTab {
     Movimientos,
 }
 
-/// Editor comun de la region solicitada por la operacion, incluso sin estrategia.
+/// Editor unico de seis cotas en el sistema de trabajo.
 fn show_area_fields(
     ui: &mut egui::Ui,
     area: &mut OperationArea,
     units: WorkUnits,
     running: bool,
-    bounds: Option<Bounds>,
+    project: &Project,
 ) {
     ui.add_enabled_ui(!running, |ui| {
-        let mut limit_xy = area.xy.is_some();
-        if ui
-            .add_enabled(
-                bounds.is_some() || limit_xy,
-                egui::Checkbox::new(&mut limit_xy, "Limitar zona XY"),
-            )
-            .changed()
-        {
-            area.xy = if limit_xy {
-                bounds.map(|b| AreaXY {
-                    x_min: b.min[0],
-                    x_max: b.max[0],
-                    y_min: b.min[1],
-                    y_max: b.max[1],
-                })
-            } else {
-                None
-            };
+        let old_mode = match area {
+            OperationArea::Stock => 0,
+            OperationArea::Model => 1,
+            _ => 2,
+        };
+        let mut mode = old_mode;
+        ui.radio_value(&mut mode, 0, "Utilizar limites del bruto");
+        ui.radio_value(&mut mode, 1, "Utilizar limites del modelo");
+        ui.add_enabled_ui(OperationArea::custom_frame_supported(project), |ui| {
+            ui.radio_value(&mut mode, 2, "Area rectangular personalizada");
+        });
+        if mode != old_mode {
+            match mode {
+                0 => *area = OperationArea::Stock,
+                1 => *area = OperationArea::Model,
+                _ => {
+                    if let Ok(bounds) = area.work_bounds(project) {
+                        *area = OperationArea::Custom { bounds };
+                    }
+                }
+            }
         }
-        if let Some(xy) = area.xy.as_mut() {
-            operation_editor_grid(ui, "operation_area_xy", |ui| {
-                for (label, value) in [
-                    ("X min:", &mut xy.x_min),
-                    ("X max:", &mut xy.x_max),
-                    ("Y min:", &mut xy.y_min),
-                    ("Y max:", &mut xy.y_max),
-                ] {
+        if matches!(area, OperationArea::Legacy { .. }) {
+            ui.small("Area migrada de un proyecto anterior.");
+            if ui
+                .add_enabled(
+                    OperationArea::custom_frame_supported(project),
+                    egui::Button::new("Convertir a cotas de trabajo"),
+                )
+                .clicked()
+            {
+                if let Ok(bounds) = area.work_bounds(project) {
+                    *area = OperationArea::Custom { bounds };
+                }
+            }
+        }
+        ui.separator();
+        let Ok(mut bounds) = area.work_bounds(project) else {
+            ui.small("Configura el bruto, el modelo y el cero de trabajo.");
+            return;
+        };
+        let editable = matches!(area, OperationArea::Custom { .. })
+            && OperationArea::custom_frame_supported(project);
+        ui.add_enabled_ui(editable, |ui| {
+            operation_editor_grid(ui, "operation_area_bounds", |ui| {
+                operation_editor_label(ui, &format!("Eje ({})", units.symbol()));
+                ui.label("Minimo");
+                ui.label("Maximo");
+                ui.end_row();
+                for (i, label) in ["X", "Y", "Z"].iter().enumerate() {
                     operation_editor_label(ui, label);
-                    units.drag_mm_sized(ui, value, 0.1, None, 112.0);
-                    ui.label(units.symbol());
+                    units.drag_mm_sized(ui, &mut bounds.min[i], 0.1, None, 112.0);
+                    units.drag_mm_sized(ui, &mut bounds.max[i], 0.1, None, 112.0);
                     ui.end_row();
                 }
             });
-            ui.small("Coordenadas del modelo transformado, no del cero CNC.");
+        });
+        if editable {
+            *area = OperationArea::Custom { bounds };
         }
-        ui.separator();
-        let mut limit_z = area.z.is_some();
-        if ui.checkbox(&mut limit_z, "Limitar Z").changed() {
-            area.z = limit_z.then(AreaZ::default);
-        }
-        if let Some(z) = area.z.as_mut() {
-            operation_editor_grid(ui, "operation_area_z", |ui| {
-                operation_editor_label(ui, "Profundidad inicial (+):");
-                units.drag_mm_sized(
-                    ui,
-                    &mut z.top_depth_mm,
-                    0.1,
-                    Some((0.0, 1_000_000.0)),
-                    112.0,
-                );
-                ui.label(units.symbol());
-                ui.end_row();
-                operation_editor_label(ui, "Profundidad final (+):");
-                units.drag_mm_sized(
-                    ui,
-                    &mut z.bottom_depth_mm,
-                    0.1,
-                    Some((0.01, 1_000_000.0)),
-                    112.0,
-                );
-                ui.label(units.symbol());
-                ui.end_row();
-            });
-            ui.small("Medidas desde la cara superior del bruto.");
-            if z.top_depth_mm > 0.0 {
-                ui.small(
-                    "La profundidad inicial no implica que el material superior este eliminado.",
-                );
-            }
+        ui.small(
+            "Cotas respecto al cero de trabajo. Los modos automaticos muestran la envolvente.",
+        );
+        if !OperationArea::custom_frame_supported(project) {
+            ui.small("Area personalizada: requiere ejes alineados (Rz multiplo de 90 grados).");
         }
     });
 }
@@ -269,13 +264,6 @@ impl OperationEditor {
         };
         let title = format!("Operacion · {}", op.name);
         let mut tab = self.editor_tab;
-        let model_bounds = project.model.as_ref().map(|m| m.bounds);
-        let stock_bounds = project.stock.as_ref().and_then(|stock| {
-            stock.max().map(|max| Bounds {
-                min: stock.min,
-                max,
-            })
-        });
         let running = cam.calculation_running();
         let units = crate::work_units::current(ctx);
         let mut accept = false;
@@ -435,11 +423,6 @@ impl OperationEditor {
                                         2 => OperationKind::Roughing(RoughingParameters::default()),
                                         _ => OperationKind::Placeholder,
                                     };
-                                    // No reiniciar el area al cambiar de algoritmo. El primer
-                                    // desbaste necesita un limite Z: conservar el inicial de 5 mm.
-                                    if selected == 2 && draft.area.z.is_none() {
-                                        draft.area.z = Some(AreaZ::default());
-                                    }
                                     draft.conditions = if selected == 0 {
                                         CuttingConditions::default()
                                     } else {
@@ -460,19 +443,7 @@ impl OperationEditor {
                             }
                             OperationEditorTab::Area => {
                                 ui.heading("Area de mecanizado");
-                                let bounds = if matches!(&draft.kind, OperationKind::Roughing(_)) {
-                                    stock_bounds.or(model_bounds)
-                                } else {
-                                    model_bounds.or(stock_bounds)
-                                };
-                                show_area_fields(ui, &mut draft.area, units, running, bounds);
-                                if draft.area.xy.is_none() {
-                                    ui.small(match &draft.kind {
-                                        OperationKind::Roughing(_) => "XY: bruto completo.",
-                                        OperationKind::ParallelTest(_) => "XY: rectangulo completo del STL.",
-                                        OperationKind::Placeholder => "XY: extension completa segun estrategia.",
-                                    });
-                                }
+                                show_area_fields(ui, &mut draft.area, units, running, project);
                             }
                             OperationEditorTab::Condiciones => {
                                 ui.heading("Condiciones de corte");
@@ -526,7 +497,7 @@ impl OperationEditor {
                 if let Err(error) = &validation {
                     ui.colored_label(egui::Color32::YELLOW, error.as_str());
                 }
-                let area_support = draft.kind.validate_area_for_calculation(draft.area);
+                let area_support = draft.kind.validate_area_for_calculation(draft.area, project);
                 if validation.is_ok() {
                     if let Err(error) = &area_support {
                         ui.colored_label(egui::Color32::YELLOW, error.as_str());
@@ -534,7 +505,7 @@ impl OperationEditor {
                 }
                 match &draft.kind {
                     OperationKind::ParallelTest(p) => parallel_editor::show_estimate(
-                        ui, p, draft.area.xy, project, draft.tool_id.as_deref(), tool_library, cam, validation.is_ok() && area_support.is_ok(),
+                        ui, p, draft.area.parallel_xy(project).ok().flatten(), project, draft.tool_id.as_deref(), tool_library, cam, validation.is_ok() && area_support.is_ok(),
                     ),
                     OperationKind::Roughing(_) => {}
                     OperationKind::Placeholder => {
@@ -807,10 +778,7 @@ mod operation_editor_tabs_tests {
         let draft = OperationEditorDraft {
             name: "Desbaste".into(),
             kind: OperationKind::Roughing(RoughingParameters::default()),
-            area: OperationArea {
-                xy: None,
-                z: Some(AreaZ::default()),
-            },
+            area: OperationArea::Stock,
             conditions: default_cutting_conditions(),
             tool_id: None,
             tool_number: Some(1),

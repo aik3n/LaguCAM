@@ -784,13 +784,11 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                             "Profundidad por capa: {}",
                             units.length(p.stepdown, 3)
                         ));
-                        if let Some(z) = op.area.z {
+                        if let Ok(b) = op.area.work_bounds(project) {
                             ui.label(format!(
                                 "Profundidad total: {}",
-                                units.length(z.bottom_depth_mm - z.top_depth_mm, 3)
+                                units.length(b.max[2] - b.min[2], 3)
                             ));
-                        } else {
-                            ui.label("Profundidad total: sin definir");
                         }
                         ui.label(format!("Direccion: {}", if p.along_x { "X" } else { "Y" }));
                         match &op.status {

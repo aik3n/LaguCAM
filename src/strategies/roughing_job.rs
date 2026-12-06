@@ -48,12 +48,7 @@ pub(crate) fn start(
         .items
         .get(index)
         .ok_or("Operacion inexistente")?;
-    op.kind.validate_area_for_calculation(op.area)?;
-    let depth_mm = op
-        .area
-        .z
-        .ok_or("Define los limites Z del desbaste")?
-        .bottom_depth_mm;
+    let depth_mm = op.area.roughing_depth(project)?;
     let conditions = op.conditions;
     conditions.validate_optional().map_err(|e| e.to_string())?;
     let tool = resolve_cutter(library, op.tool_id.as_deref(), 1.0)?;

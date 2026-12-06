@@ -64,27 +64,231 @@ impl AreaZ {
     }
 }
 
-/// Dominio de mecanizado solicitado por la operacion, independiente del algoritmo.
-/// None en XY significa extension completa segun la referencia de la estrategia.
-/// None en Z significa sin limites Z explicitos, no una cota de mecanizado.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Seis cotas en mm. Custom las expresa en el sistema de trabajo.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OperationArea {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub xy: Option<AreaXY>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub z: Option<AreaZ>,
+pub struct AreaBounds {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
 }
-
-impl OperationArea {
-    pub fn validate(self) -> Result<(), String> {
-        if let Some(xy) = self.xy {
-            xy.validate()?;
-        }
-        if let Some(z) = self.z {
-            z.validate()?;
+impl AreaBounds {
+    fn validate(self) -> Result<(), String> {
+        if !(0..3).all(|i| {
+            self.min[i].is_finite()
+                && self.max[i].is_finite()
+                && self.min[i] < self.max[i]
+                && (self.max[i] - self.min[i]).is_finite()
+        }) {
+            return Err("Los limites XYZ deben ser finitos y min < max".into());
         }
         Ok(())
+    }
+    fn project(
+        self,
+        mut f: impl FnMut([f64; 3]) -> Result<[f64; 3], String>,
+    ) -> Result<Self, String> {
+        let mut out = Self {
+            min: [f64::INFINITY; 3],
+            max: [f64::NEG_INFINITY; 3],
+        };
+        for bits in 0..8 {
+            let p = f(std::array::from_fn(|i| {
+                if bits & (1 << i) == 0 {
+                    self.min[i]
+                } else {
+                    self.max[i]
+                }
+            }))?;
+            for i in 0..3 {
+                out.min[i] = out.min[i].min(p[i]);
+                out.max[i] = out.max[i].max(p[i]);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Una configuracion comun, independiente de la estrategia.
+/// Legacy conserva proyectos anteriores: XY del modelo y profundidades desde el bruto.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OperationArea {
+    #[default]
+    Stock,
+    Model,
+    Custom {
+        bounds: AreaBounds,
+    },
+    Legacy {
+        xy: Option<AreaXY>,
+        z: Option<AreaZ>,
+    },
+}
+impl OperationArea {
+    pub fn validate(self) -> Result<(), String> {
+        match self {
+            Self::Custom { bounds } => bounds.validate(),
+            Self::Legacy { xy, z } => {
+                if let Some(xy) = xy {
+                    xy.validate()?;
+                }
+                if let Some(z) = z {
+                    z.validate()?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    fn references(
+        project: &super::Project,
+    ) -> Result<(&super::stock::Stock, &crate::stl::Bounds), String> {
+        let stock = project.stock.as_ref().ok_or("Falta el bruto")?;
+        stock.validate().map_err(str::to_owned)?;
+        let bounds = &project.model.as_ref().ok_or("Falta el modelo")?.bounds;
+        Ok((stock, bounds))
+    }
+    pub(crate) fn custom_frame_supported(project: &super::Project) -> bool {
+        let r = project.origin.rotation_degrees;
+        r.iter().all(|a| a.is_finite())
+            && r[0].rem_euclid(360.0) == 0.0
+            && r[1].rem_euclid(360.0) == 0.0
+            && r[2].rem_euclid(90.0) == 0.0
+    }
+    /// Resolver al dominio fisico del motor. No ampliar un rectangulo girado a su AABB.
+    pub(crate) fn model_bounds(self, project: &super::Project) -> Result<AreaBounds, String> {
+        self.validate()?;
+        let (stock, model) = Self::references(project)?;
+        let stock_box = AreaBounds {
+            min: stock.min,
+            max: stock.max().ok_or("Bruto invalido")?,
+        };
+        let model_box = AreaBounds {
+            min: model.min,
+            max: model.max,
+        };
+        match self {
+            Self::Stock => Ok(stock_box),
+            Self::Model => Ok(model_box),
+            Self::Custom { bounds } => {
+                if !Self::custom_frame_supported(project) {
+                    return Err(
+                        "El area personalizada requiere ejes alineados (Rz multiplo de 90 grados)"
+                            .into(),
+                    );
+                }
+                // Permutacion exacta de ejes: evita errores de sin/cos a 90 grados.
+                let origin = project
+                    .origin
+                    .model_position(stock, model)
+                    .map_err(str::to_owned)?;
+                let quadrant = (project.origin.rotation_degrees[2].rem_euclid(360.0) / 90.0) as u8;
+                bounds.project(|p| {
+                    let q = match quadrant {
+                        0 => p,
+                        1 => [-p[1], p[0], p[2]],
+                        2 => [-p[0], -p[1], p[2]],
+                        _ => [p[1], -p[0], p[2]],
+                    };
+                    let out = std::array::from_fn(|i| origin[i] + q[i]);
+                    if out.iter().all(|v| v.is_finite()) {
+                        Ok(out)
+                    } else {
+                        Err("Area fuera del rango numerico".into())
+                    }
+                })
+            }
+            Self::Legacy { xy, z } => {
+                let mut b = if z.is_some() { stock_box } else { model_box };
+                if let Some(xy) = xy {
+                    b.min[0] = xy.x_min;
+                    b.max[0] = xy.x_max;
+                    b.min[1] = xy.y_min;
+                    b.max[1] = xy.y_max;
+                }
+                if let Some(z) = z {
+                    b.min[2] = stock_box.max[2] - z.bottom_depth_mm;
+                    b.max[2] = stock_box.max[2] - z.top_depth_mm;
+                }
+                Ok(b)
+            }
+        }
+    }
+    /// Mostrar cotas respecto al cero de trabajo. En modos automaticos son envolventes.
+    pub(crate) fn work_bounds(self, project: &super::Project) -> Result<AreaBounds, String> {
+        if let Self::Custom { bounds } = self {
+            return Ok(bounds);
+        }
+        let (stock, model) = Self::references(project)?;
+        let frame = super::cam_coordinates::WorkFrame::new(&project.origin, stock, model)
+            .map_err(|e| e.to_string())?;
+        let b = self.model_bounds(project)?;
+        if Self::custom_frame_supported(project) {
+            let origin = project
+                .origin
+                .model_position(stock, model)
+                .map_err(str::to_owned)?;
+            let quadrant = (project.origin.rotation_degrees[2].rem_euclid(360.0) / 90.0) as u8;
+            return b.project(|p| {
+                let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+                let q = match quadrant {
+                    0 => d,
+                    1 => [d[1], -d[0], d[2]],
+                    2 => [-d[0], -d[1], d[2]],
+                    _ => [-d[1], d[0], d[2]],
+                };
+                if q.iter().all(|v| v.is_finite()) {
+                    Ok(q)
+                } else {
+                    Err("Area fuera del rango numerico".into())
+                }
+            });
+        }
+        b.project(|p| frame.model_to_work(p).map_err(|e| e.to_string()))
+    }
+    pub(crate) fn parallel_xy(self, project: &super::Project) -> Result<Option<AreaXY>, String> {
+        if matches!(self, Self::Legacy { z: Some(_), .. }) {
+            return Err("El acabado paralelo aun no admite limites Z legados".into());
+        }
+        let b = self.model_bounds(project)?;
+        let (_, model) = Self::references(project)?;
+        // El acabado solo muestrea la superficie objetivo: recortar XY a su dominio.
+        // No ignorar un recorte Z que el algoritmo aun no puede aplicar.
+        if b.min[2] > model.min[2] || b.max[2] < model.max[2] {
+            return Err("El acabado paralelo aun no admite recortar el modelo en Z".into());
+        }
+        if matches!(self, Self::Legacy { xy: Some(_), .. })
+            && (b.min[0] < model.min[0]
+                || b.max[0] > model.max[0]
+                || b.min[1] < model.min[1]
+                || b.max[1] > model.max[1])
+        {
+            return Err("La zona XY legada debe quedar dentro de los limites del STL".into());
+        }
+        let xy = AreaXY {
+            x_min: b.min[0].max(model.min[0]),
+            x_max: b.max[0].min(model.max[0]),
+            y_min: b.min[1].max(model.min[1]),
+            y_max: b.max[1].min(model.max[1]),
+        };
+        xy.validate()?;
+        Ok(Some(xy))
+    }
+    pub(crate) fn roughing_depth(self, project: &super::Project) -> Result<f64, String> {
+        if matches!(self, Self::Legacy { z: None, .. }) {
+            return Err("Define el area Z del desbaste".into());
+        }
+        let b = self.model_bounds(project)?;
+        let (stock, _) = Self::references(project)?;
+        let max = stock.max().ok_or("Bruto invalido")?;
+        // Las entradas siguen usando el bruto real, no un bruto ficticio recortado.
+        if b.min[..2] != stock.min[..2] || b.max[..2] != max[..2] {
+            return Err("El desbaste actual requiere el bruto completo en XY".into());
+        }
+        if b.max[2] != max[2] || b.min[2] < stock.min[2] || b.min[2] >= max[2] {
+            return Err("El desbaste actual debe comenzar en la cara superior del bruto y terminar dentro de el".into());
+        }
+        Ok(max[2] - b.min[2])
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -110,30 +314,17 @@ impl OperationKind {
             Self::Roughing(params) => params.validate_with_clearance(clearance_mm),
         }
     }
-    /// Las capacidades de cada motor no amplian ni ignoran silenciosamente el area.
     /// Los limites no soportados pueden guardarse, pero no calcularse.
-    pub(crate) fn validate_area_for_calculation(&self, area: OperationArea) -> Result<(), String> {
+    pub(crate) fn validate_area_for_calculation(
+        &self,
+        area: OperationArea,
+        project: &super::Project,
+    ) -> Result<(), String> {
         area.validate()?;
         match self {
             Self::Placeholder => Ok(()),
-            Self::ParallelTest(_) => {
-                if area.z.is_some() {
-                    return Err("El acabado paralelo aun no admite limites Z explicitos".into());
-                }
-                Ok(())
-            }
-            Self::Roughing(_) => {
-                if area.xy.is_some() {
-                    return Err("El desbaste actual requiere el bruto completo en XY".into());
-                }
-                let z = area.z.ok_or("Define los limites Z del desbaste")?;
-                if z.top_depth_mm != 0.0 {
-                    return Err(
-                        "El desbaste actual debe comenzar en la cara superior del bruto".into(),
-                    );
-                }
-                Ok(())
-            }
+            Self::ParallelTest(_) => area.parallel_xy(project).map(|_| ()),
+            Self::Roughing(_) => area.roughing_depth(project).map(|_| ()),
         }
     }
 }
@@ -256,7 +447,7 @@ impl Operations {
             active: true,
             visible: true,
             kind: OperationKind::ParallelTest(ParallelTestParameters::default()),
-            area: OperationArea::default(),
+            area: OperationArea::Model,
             conditions: default_cutting_conditions(),
             status: OperationStatus::NotCalculated,
             tool_id: None,
@@ -346,23 +537,62 @@ mod tests {
 #[cfg(test)]
 mod operation_area_tests {
     use super::*;
+    use crate::{
+        project::{Project, model::ModelReference, stock::Stock},
+        stl::Bounds,
+    };
+
+    fn fixture() -> Project {
+        let bounds = Bounds {
+            min: [10., 20., 30.],
+            max: [110., 70., 50.],
+        };
+        Project {
+            model: Some(ModelReference {
+                name: "test.stl".into(),
+                bounds,
+                raw_bounds: bounds,
+                triangles: 1,
+                size_bytes: 134,
+            }),
+            stock: Some(Stock::from_bounds(&bounds)),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn common_area_roundtrips_and_strategy_has_no_area() {
-        let area = OperationArea {
-            xy: Some(AreaXY {
-                x_min: 0.,
-                x_max: 10.,
-                y_min: 0.,
-                y_max: 20.,
-            }),
-            z: Some(AreaZ::default()),
+        let area = OperationArea::Custom {
+            bounds: AreaBounds {
+                min: [-3., 0., -15.],
+                max: [10., 20., 0.],
+            },
         };
-        let wire = serde_json::to_value(area).unwrap();
-        assert_eq!(serde_json::from_value::<OperationArea>(wire).unwrap(), area);
         assert_eq!(
-            serde_json::from_str::<OperationArea>("{}").unwrap(),
-            OperationArea::default()
+            serde_json::from_value::<OperationArea>(serde_json::to_value(area).unwrap()).unwrap(),
+            area
+        );
+        assert_eq!(OperationArea::default(), OperationArea::Stock);
+        assert!(area.validate().is_ok());
+        assert!(
+            OperationArea::Custom {
+                bounds: AreaBounds {
+                    min: [0., 0., 0.],
+                    max: [1., 1., 0.]
+                }
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            OperationArea::Custom {
+                bounds: AreaBounds {
+                    min: [0., f64::NAN, 0.],
+                    max: [1., 1., 1.]
+                }
+            }
+            .validate()
+            .is_err()
         );
         assert!(
             serde_json::to_value(ParallelTestParameters::default())
@@ -378,6 +608,7 @@ mod operation_area_tests {
         );
         let mut ops = Operations::default();
         let i = ops.add_new().unwrap();
+        assert_eq!(ops.items[i].area, OperationArea::Stock);
         ops.items[i].area = area;
         ops.items[i].kind = OperationKind::ParallelTest(Default::default());
         ops.items[i].kind = OperationKind::Roughing(Default::default());
@@ -385,67 +616,119 @@ mod operation_area_tests {
     }
 
     #[test]
-    fn rejects_non_finite_or_inverted_area() {
-        let mut area = OperationArea {
-            xy: Some(AreaXY {
-                x_min: 1.,
-                x_max: 0.,
-                y_min: 0.,
-                y_max: 1.,
-            }),
-            z: None,
-        };
-        assert!(area.validate().is_err());
-        area.xy = Some(AreaXY {
-            x_min: 0.,
-            x_max: 1.,
-            y_min: f64::NAN,
-            y_max: 1.,
-        });
-        assert!(area.validate().is_err());
-        area.xy = None;
-        for z in [
-            AreaZ {
-                top_depth_mm: -1.,
-                bottom_depth_mm: 5.,
-            },
-            AreaZ {
-                top_depth_mm: 5.,
-                bottom_depth_mm: 5.,
-            },
-            AreaZ {
-                top_depth_mm: 0.,
-                bottom_depth_mm: f64::INFINITY,
-            },
-        ] {
-            area.z = Some(z);
-            assert!(area.validate().is_err());
-        }
+    fn coordinates_follow_work_origin_and_orthogonal_rotation() {
+        let mut project = fixture();
+        let stock = OperationArea::Stock;
+        let bounds = stock.work_bounds(&project).unwrap();
+        assert_eq!(
+            bounds,
+            AreaBounds {
+                min: [0., 0., -20.],
+                max: [100., 50., 0.]
+            }
+        );
+        let custom = OperationArea::Custom { bounds };
+        assert_eq!(
+            custom.model_bounds(&project).unwrap(),
+            stock.model_bounds(&project).unwrap()
+        );
+        project.origin.offset = [5., 10., 2.];
+        assert_eq!(
+            stock.work_bounds(&project).unwrap(),
+            AreaBounds {
+                min: [-5., -10., -22.],
+                max: [95., 40., -2.]
+            }
+        );
+        assert_ne!(
+            custom.model_bounds(&project).unwrap(),
+            stock.model_bounds(&project).unwrap()
+        );
+        project.origin.offset = [0.; 3];
+        project.origin.rotation_degrees[2] = 90.;
+        let rotated = stock.work_bounds(&project).unwrap();
+        assert_eq!(
+            rotated,
+            AreaBounds {
+                min: [0., -100., -20.],
+                max: [50., 0., 0.]
+            }
+        );
+        assert_eq!(
+            (OperationArea::Custom { bounds: rotated })
+                .model_bounds(&project)
+                .unwrap(),
+            stock.model_bounds(&project).unwrap()
+        );
+        project.origin.rotation_degrees[2] = 30.;
+        assert!(stock.work_bounds(&project).is_ok());
+        assert!(custom.model_bounds(&project).is_err());
     }
 
     #[test]
-    fn unimplemented_area_is_not_silently_ignored() {
+    fn unsupported_limits_are_not_silently_ignored() {
+        let project = fixture();
+        let stock = OperationArea::Stock;
         let parallel = OperationKind::ParallelTest(Default::default());
         let roughing = OperationKind::Roughing(Default::default());
-        let mut area = OperationArea::default();
-        assert!(parallel.validate_area_for_calculation(area).is_ok());
-        assert!(roughing.validate_area_for_calculation(area).is_err());
-        area.z = Some(AreaZ::default());
-        assert!(parallel.validate_area_for_calculation(area).is_err());
-        assert!(roughing.validate_area_for_calculation(area).is_ok());
-        area.z = Some(AreaZ {
-            top_depth_mm: 1.,
-            bottom_depth_mm: 5.,
-        });
-        assert!(roughing.validate_area_for_calculation(area).is_err());
-        area.z = Some(AreaZ::default());
-        area.xy = Some(AreaXY {
-            x_min: 0.,
-            x_max: 1.,
-            y_min: 0.,
-            y_max: 1.,
-        });
-        assert!(roughing.validate_area_for_calculation(area).is_err());
+        assert!(
+            parallel
+                .validate_area_for_calculation(stock, &project)
+                .is_ok()
+        );
+        assert!(
+            roughing
+                .validate_area_for_calculation(stock, &project)
+                .is_ok()
+        );
+        assert_eq!(stock.roughing_depth(&project).unwrap(), 20.);
+        let area = OperationArea::Custom {
+            bounds: AreaBounds {
+                min: [0., 0., -6.],
+                max: [100., 50., 0.],
+            },
+        };
+        assert_eq!(area.roughing_depth(&project).unwrap(), 6.);
+        assert!(
+            parallel
+                .validate_area_for_calculation(area, &project)
+                .is_err()
+        );
+        let partial = OperationArea::Custom {
+            bounds: AreaBounds {
+                min: [0., 0., -20.],
+                max: [20., 50., 0.],
+            },
+        };
+        assert!(
+            parallel
+                .validate_area_for_calculation(partial, &project)
+                .is_ok()
+        );
+        assert!(
+            roughing
+                .validate_area_for_calculation(partial, &project)
+                .is_err()
+        );
+        let lower_start = OperationArea::Custom {
+            bounds: AreaBounds {
+                min: [0., 0., -20.],
+                max: [100., 50., -1.],
+            },
+        };
+        assert!(
+            roughing
+                .validate_area_for_calculation(lower_start, &project)
+                .is_err()
+        );
+        let legacy = OperationArea::Legacy {
+            xy: None,
+            z: Some(AreaZ {
+                top_depth_mm: 0.,
+                bottom_depth_mm: 7.,
+            }),
+        };
+        assert_eq!(legacy.roughing_depth(&project).unwrap(), 7.);
     }
 }
 

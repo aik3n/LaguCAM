@@ -32,6 +32,7 @@ pub struct CamProvenance {
     tool: ToolSignature,
     calculation: StrategyCalculationInputs,
     area: super::operations::OperationArea,
+    area_in_model: super::operations::AreaBounds,
     clearance_mm: f64,
     geometry_step_mm: Option<f64>,
     version: u32,
@@ -66,7 +67,8 @@ impl CamProvenance {
             .validate_with_clearance(project.clearance_mm)?;
         operation
             .kind
-            .validate_area_for_calculation(operation.area)?;
+            .validate_area_for_calculation(operation.area, project)?;
+        let area_in_model = operation.area.model_bounds(project)?;
         calculation.material_requirement().ensure_supported()?;
         if operation.tool_id.as_deref() != Some(tool.tool_id.as_str()) {
             return Err("La herramienta CAM no coincide con la operacion".into());
@@ -100,6 +102,7 @@ impl CamProvenance {
             tool,
             calculation,
             area: operation.area,
+            area_in_model,
             clearance_mm: project.clearance_mm,
             geometry_step_mm,
             version: calculation.version(),
@@ -144,6 +147,7 @@ impl CamProvenance {
             || self.clearance_mm != project.clearance_mm
             || self.calculation != calculation
             || self.area != op.area
+            || op.area.model_bounds(project).ok() != Some(self.area_in_model)
             || !signature_current(library, op.tool_id.as_deref(), &self.tool)
         {
             return false;
@@ -332,17 +336,27 @@ mod tests {
 
     #[test]
     fn operation_area_expires_trajectory_not_target_geometry() {
+        use crate::project::operations::{AreaBounds, OperationArea};
         let (mut project, library, path, stamp) = sample_fixture();
+        let original = project.operations.items[0].area;
         assert!(stamp.is_current(&project, 0, &library, None));
-        project.operations.items[0].area.xy = Some(crate::project::operations::AreaXY {
-            x_min: 0.,
-            x_max: 1.,
-            y_min: 0.,
-            y_max: 1.,
-        });
+        project.operations.items[0].area = OperationArea::Custom {
+            bounds: AreaBounds {
+                min: [0., 0., -3.],
+                max: [1., 1., 0.],
+            },
+        };
         assert!(!stamp.is_current(&project, 0, &library, None));
         assert!(stamp.target_geometry_current(&project, None));
-        project.operations.items[0].area = Default::default();
+        let custom =
+            CamProvenance::capture(&project, 0, &path, stamp.tool_signature().clone(), None)
+                .unwrap();
+        assert!(custom.is_current(&project, 0, &library, None));
+        project.origin.offset[0] += 0.5;
+        assert!(!custom.is_current(&project, 0, &library, None));
+        assert!(custom.target_geometry_current(&project, None));
+        project.origin.offset[0] -= 0.5;
+        project.operations.items[0].area = original;
         assert!(stamp.is_current(&project, 0, &library, None));
         fs::remove_file(path).unwrap();
     }

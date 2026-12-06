@@ -81,8 +81,11 @@ impl Project {
         self.model.as_mut().expect("Modelo verificado").bounds = bounds;
         self.stock = Some(stock);
         for operation in &mut self.operations.items {
-            // La region XY anterior no identifica la misma zona de la pieza.
-            operation.area.xy = None;
+            // Las cotas personalizadas siguen referidas al sistema de trabajo.
+            // Una region XY legada del modelo ya no identifica la misma zona.
+            if let operations::OperationArea::Legacy { xy, .. } = &mut operation.area {
+                *xy = None;
+            }
             if !matches!(&operation.kind, operations::OperationKind::Placeholder) {
                 operation.status = operations::OperationStatus::NotCalculated;
             }

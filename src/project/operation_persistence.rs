@@ -1,7 +1,7 @@
 //! Persistencia de una operacion CAM: datos comunes y despacho tipado de estrategia.
 //! El formato JSON v3 se mantiene; el proyecto no conoce los detalles de cada conversion.
 use super::operations::{
-    AreaZ, Operation, OperationArea, OperationKind, OperationStatus, nc_tool_number_valid,
+    AreaXY, AreaZ, Operation, OperationArea, OperationKind, OperationStatus, nc_tool_number_valid,
 };
 use crate::strategies::parallel::params::SavedParallelParameters;
 use crate::strategies::roughing_params::RoughingParameters;
@@ -75,6 +75,23 @@ fn operation_active_is_default(value: &bool) -> bool {
     *value
 }
 
+/// Compatibilidad con el area comun de v0.1.192, sin un modo explicito.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyArea {
+    #[serde(default)]
+    xy: Option<AreaXY>,
+    #[serde(default)]
+    z: Option<AreaZ>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SavedArea {
+    Current(OperationArea),
+    Legacy(LegacyArea),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedOperation {
@@ -91,7 +108,7 @@ pub struct SavedOperation {
     pub visible: bool,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub area: Option<OperationArea>,
+    pub area: Option<SavedArea>,
     pub status: String,
     pub tool_id: Option<ToolId>,
     /// Numero de herramienta CNC por operacion, sin asociacion automatica a biblioteca.
@@ -137,7 +154,11 @@ impl SavedOperation {
             active: op.active,
             visible: op.visible,
             kind: kind.into(),
-            area: (op.area != OperationArea::default()).then_some(op.area),
+            area: match (&op.kind, op.area) {
+                (OperationKind::ParallelTest(_), OperationArea::Model) => None,
+                (OperationKind::Placeholder, OperationArea::Stock) => None,
+                (_, area) => Some(SavedArea::Current(area)),
+            },
             status: status.into(),
             tool_id: op.tool_id.clone(),
             tool_number: op.tool_number,
@@ -161,28 +182,38 @@ impl SavedOperation {
         }
     }
 
-    /// Los proyectos previos contienen XY y profundidad dentro de su estrategia.
-    /// No aceptar valores contradictorios entre el formato comun y el legado.
+    /// Migracion de proyectos v3 y del area comun anterior. No pierde cotas ni mezcla formatos contradictorios.
     fn decoded_area(&self) -> Result<OperationArea, String> {
-        let legacy_xy = self.parallel_test.and_then(|p| p.area_xy);
-        let legacy_z = self
+        let xy = self.parallel_test.and_then(|p| p.area_xy);
+        let z = self
             .roughing
             .and_then(|p| p.parameters.depth_mm)
             .map(|d| AreaZ {
-                top_depth_mm: 0.0,
+                top_depth_mm: 0.,
                 bottom_depth_mm: d,
             });
-        let area = if let Some(area) = self.area {
-            if (legacy_xy.is_some() && area.xy != legacy_xy)
-                || (legacy_z.is_some() && area.z != legacy_z)
-            {
-                return Err("Area comun y limites legados contradictorios".into());
+        let legacy = |xy: Option<AreaXY>, z: Option<AreaZ>| {
+            if xy.is_some() || z.is_some() || self.kind == "roughing" {
+                OperationArea::Legacy { xy, z }
+            } else if self.kind == "parallel_test" {
+                OperationArea::Model
+            } else {
+                OperationArea::Stock
             }
-            area
-        } else {
-            OperationArea {
-                xy: legacy_xy,
-                z: legacy_z,
+        };
+        let area = match self.area {
+            None => legacy(xy, z),
+            Some(SavedArea::Legacy(old)) => {
+                if (xy.is_some() && old.xy != xy) || (z.is_some() && old.z != z) {
+                    return Err("Area comun y limites legados contradictorios".into());
+                }
+                legacy(old.xy, old.z)
+            }
+            Some(SavedArea::Current(area)) => {
+                if xy.is_some() || z.is_some() {
+                    return Err("Area comun y limites legados simultaneos".into());
+                }
+                area
             }
         };
         area.validate()?;
@@ -271,19 +302,36 @@ mod tests {
         let op = &mut ops.items[i];
         op.kind = OperationKind::ParallelTest(Default::default());
         let mut wire = serde_json::to_value(SavedOperation::capture(op)).unwrap();
+        wire.as_object_mut().unwrap().remove("area");
         wire["parallel_test"]["area_xy"] = json!({"x_min":1.,"x_max":9.,"y_min":2.,"y_max":8.});
         let saved: SavedOperation = serde_json::from_value(wire).unwrap();
         let restored = saved.restore().unwrap();
-        assert_eq!(restored.area.xy.unwrap().x_min, 1.);
+        assert!(matches!(
+            restored.area,
+            OperationArea::Legacy {
+                xy: Some(_),
+                z: None
+            }
+        ));
         let new_wire = serde_json::to_value(SavedOperation::capture(&restored)).unwrap();
         assert!(new_wire["parallel_test"].get("area_xy").is_none());
         assert_eq!(new_wire["area"]["xy"]["x_max"], json!(9.));
         op.kind = OperationKind::Roughing(Default::default());
         let mut wire = serde_json::to_value(SavedOperation::capture(op)).unwrap();
+        wire.as_object_mut().unwrap().remove("area");
         wire["roughing"]["parameters"]["depth_mm"] = json!(17.5);
         let saved: SavedOperation = serde_json::from_value(wire.clone()).unwrap();
         let restored = saved.restore().unwrap();
-        assert_eq!(restored.area.z.unwrap().bottom_depth_mm, 17.5);
+        assert_eq!(
+            restored.area,
+            OperationArea::Legacy {
+                xy: None,
+                z: Some(AreaZ {
+                    top_depth_mm: 0.,
+                    bottom_depth_mm: 17.5
+                })
+            }
+        );
         let new_wire = serde_json::to_value(SavedOperation::capture(&restored)).unwrap();
         assert!(new_wire["roughing"]["parameters"].get("depth_mm").is_none());
         assert_eq!(new_wire["area"]["z"]["bottom_depth_mm"], json!(17.5));
@@ -294,12 +342,40 @@ mod tests {
     }
 
     #[test]
+    fn common_area_from_previous_version_keeps_both_z_limits() {
+        let mut ops = crate::project::operations::Operations::default();
+        let i = ops.add_new().unwrap();
+        ops.items[i].kind = OperationKind::Roughing(Default::default());
+        let mut wire = serde_json::to_value(SavedOperation::capture(&ops.items[i])).unwrap();
+        wire["area"] = json!({"z":{"top_depth_mm":2.,"bottom_depth_mm":15.}});
+        let saved: SavedOperation = serde_json::from_value(wire).unwrap();
+        let restored = saved.restore().unwrap();
+        assert_eq!(
+            restored.area,
+            OperationArea::Legacy {
+                xy: None,
+                z: Some(AreaZ {
+                    top_depth_mm: 2.,
+                    bottom_depth_mm: 15.
+                })
+            }
+        );
+        let resaved = SavedOperation::capture(&restored);
+        assert_eq!(resaved.restore().unwrap().area, restored.area);
+        let wire = serde_json::to_value(resaved).unwrap();
+        assert_eq!(wire["area"]["mode"], json!("legacy"));
+        ops.items[i].kind = OperationKind::ParallelTest(Default::default());
+        let saved = SavedOperation::capture(&ops.items[i]);
+        assert_eq!(saved.restore().unwrap().area, OperationArea::Stock);
+    }
+
+    #[test]
     fn roughing_roundtrip_and_reject_mixed_payload() {
         let mut ops = crate::project::operations::Operations::default();
         let i = ops.add_new().unwrap();
         let op = &mut ops.items[i];
         op.kind = OperationKind::Roughing(Default::default());
-        op.area.z = Some(AreaZ::default());
+        op.area = OperationArea::Stock;
         op.conditions.feed_mm_min = Some(1234.0);
         op.status = OperationStatus::Ready;
         let mut saved = SavedOperation::capture(op);
