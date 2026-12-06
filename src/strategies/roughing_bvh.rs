@@ -333,6 +333,7 @@ fn compute_with_query(
         p.approach_mm,
         p.clearance_mm,
         p.zigzag,
+        &|| check_cancelled(cancelled),
     )?;
     check_cancelled(cancelled)?;
     Ok(result)

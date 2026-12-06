@@ -80,7 +80,12 @@ impl RowBounds<'_> {
     /// Une intervalos consecutivos admitidos, sin interpolar ni cruzar huecos.
     /// None significa ausencia de geometria objetivo, no ausencia de bruto.
     #[allow(dead_code, reason = "Pendiente de integrar en el desbaste")]
-    pub(crate) fn spans_at(&self, z: f64) -> Result<Vec<[f64; 2]>, String> {
+    pub(crate) fn spans_at(
+        &self,
+        z: f64,
+        check_cancelled: &impl Fn() -> Result<(), String>,
+    ) -> Result<Vec<[f64; 2]>, String> {
+        check_cancelled()?;
         if !z.is_finite() {
             return Err("Nivel Z invalido".into());
         }
@@ -109,6 +114,7 @@ impl RowBounds<'_> {
         };
         let mut start = None;
         for (i, bound) in self.upper.iter().enumerate() {
+            check_cancelled()?;
             if bound.is_none_or(|h| h <= z) {
                 start.get_or_insert(i);
             } else if let Some(first) = start.take() {
@@ -118,6 +124,7 @@ impl RowBounds<'_> {
         if let Some(first) = start {
             push([self.positions[first], self.positions[self.upper.len()]])?;
         }
+        check_cancelled()?;
         Ok(spans)
     }
 }
@@ -134,14 +141,17 @@ mod tests {
         let b = build_flat_row(&positions, 1., true, 2., 0., |_| Ok(Some(1.))).unwrap();
         assert_eq!(a.positions.as_ptr(), positions.as_ptr());
         assert_eq!(b.positions.as_ptr(), positions.as_ptr());
-        assert_eq!(a.spans_at(0.).unwrap(), vec![[0., 4.]]);
-        assert!(b.spans_at(0.).unwrap().is_empty());
+        assert_eq!(a.spans_at(0., &|| Ok(())).unwrap(), vec![[0., 4.]]);
+        assert!(b.spans_at(0., &|| Ok(())).unwrap().is_empty());
         let mut heights = [None, Some(1.), None, Some(1.)].into_iter();
         let c = build_flat_row(&positions, 2., true, 2., 0., |_| {
             Ok(heights.next().unwrap())
         })
         .unwrap();
-        assert_eq!(c.spans_at(0.).unwrap(), vec![[0., 1.], [2., 3.]]);
+        assert_eq!(
+            c.spans_at(0., &|| Ok(())).unwrap(),
+            vec![[0., 1.], [2., 3.]]
+        );
     }
 
     #[test]
@@ -162,14 +172,14 @@ mod tests {
         .unwrap()
         .iter()
         .collect();
-        assert_eq!(row.spans_at(levels[0]).unwrap(), vec![[0., 5.]]);
+        assert_eq!(row.spans_at(levels[0], &|| Ok(())).unwrap(), vec![[0., 5.]]);
         assert_eq!(
-            row.spans_at(levels[1]).unwrap(),
+            row.spans_at(levels[1], &|| Ok(())).unwrap(),
             vec![[0., 1.], [2., 3.], [4., 5.]]
         );
         assert_eq!(
-            row.spans_at(levels[2]).unwrap(),
-            row.spans_at(levels[1]).unwrap()
+            row.spans_at(levels[2], &|| Ok(())).unwrap(),
+            row.spans_at(levels[1], &|| Ok(())).unwrap()
         );
     }
 
@@ -187,8 +197,8 @@ mod tests {
             Ok(Some(1.0))
         })
         .unwrap();
-        assert!(row.spans_at(0.).unwrap().is_empty());
-        assert_eq!(row.spans_at(1.).unwrap(), vec![[2., 4.]]);
+        assert!(row.spans_at(0., &|| Ok(())).unwrap().is_empty());
+        assert_eq!(row.spans_at(1., &|| Ok(())).unwrap(), vec![[2., 4.]]);
     }
 
     #[test]
@@ -199,7 +209,7 @@ mod tests {
         assert!(build_flat_row(&[0., 1.], 0., true, 6., 0., |_| Err("cancelado".into())).is_err());
         assert!(build_flat_row(&[0., 1.], 0., true, 6., 0., |_| Ok(Some(f64::NAN))).is_err());
         let row = build_flat_row(&[0., 1.], 0., true, 6., 0., |_| Ok(None)).unwrap();
-        assert!(row.spans_at(f64::INFINITY).is_err());
+        assert!(row.spans_at(f64::INFINITY, &|| Ok(())).is_err());
     }
 }
 
@@ -227,7 +237,9 @@ impl RowBounds<'_> {
         z: f64,
         gap: f64,
         prefer_forward: bool,
+        check_cancelled: &impl Fn() -> Result<(), String>,
     ) -> Result<LateralSpans, String> {
+        check_cancelled()?;
         if stock_min
             .iter()
             .zip(stock_max)
@@ -261,16 +273,20 @@ impl RowBounds<'_> {
         {
             return Err("Fila sin extension lateral suficiente o fuera de rango".into());
         }
-        let mut spans = self.spans_at(z)?;
-        if !prefer_forward {
-            spans.reverse();
-        }
+        let spans = self.spans_at(z, check_cancelled)?;
         let mut accessible = Vec::new();
         accessible
             .try_reserve_exact(spans.len().min(2))
             .map_err(|e| e.to_string())?;
         let mut skipped_interior = 0;
-        for [a, b] in spans {
+        // Consumir en el orden original sin invertir todo el vector de golpe.
+        let mut spans = spans.into_iter();
+        while let Some([a, b]) = if prefer_forward {
+            spans.next()
+        } else {
+            spans.next_back()
+        } {
+            check_cancelled()?;
             // No emitir tramos cuyo centro y radio quedan fuera del bruto.
             if b <= overlap_left || a >= overlap_right {
                 continue;
@@ -285,6 +301,7 @@ impl RowBounds<'_> {
                 (false, false) => skipped_interior += 1,
             }
         }
+        check_cancelled()?;
         Ok(LateralSpans {
             accessible,
             skipped_interior,
@@ -302,8 +319,12 @@ mod lateral_tests {
     #[test]
     fn full_row_enters_from_either_side() {
         let row = build_flat_row(&[-3., 0., 10., 13.], 5., true, 2., 0., |_| Ok(None)).unwrap();
-        let a = row.lateral_spans(MIN, MAX, -5., 1., true).unwrap();
-        let b = row.lateral_spans(MIN, MAX, -5., 1., false).unwrap();
+        let a = row
+            .lateral_spans(MIN, MAX, -5., 1., true, &|| Ok(()))
+            .unwrap();
+        let b = row
+            .lateral_spans(MIN, MAX, -5., 1., false, &|| Ok(()))
+            .unwrap();
         assert_eq!(a.accessible.len(), 1);
         assert!(a.accessible[0][0] < -2. && a.accessible[0][1] > 12.);
         assert_eq!(b.accessible[0], [a.accessible[0][1], a.accessible[0][0]]);
@@ -317,14 +338,18 @@ mod lateral_tests {
             Ok(heights.next().unwrap())
         })
         .unwrap();
-        let result = row.lateral_spans(MIN, MAX, -5., 1., true).unwrap();
+        let result = row
+            .lateral_spans(MIN, MAX, -5., 1., true, &|| Ok(()))
+            .unwrap();
         assert_eq!(result.accessible.len(), 2);
         assert_eq!(result.accessible[0][1], 2.);
         assert_eq!(result.accessible[1][1], 8.);
         assert!(result.accessible[0][0] < -2.);
         assert!(result.accessible[1][0] > 12.);
         assert_eq!(result.skipped_interior, 1);
-        let reverse = row.lateral_spans(MIN, MAX, -5., 1., false).unwrap();
+        let reverse = row
+            .lateral_spans(MIN, MAX, -5., 1., false, &|| Ok(()))
+            .unwrap();
         assert_eq!(
             reverse.accessible,
             vec![result.accessible[1], result.accessible[0]]
@@ -337,23 +362,34 @@ mod lateral_tests {
         let max = [10., 30., 0.];
         let row = build_flat_row(&[17., 33.], 5., false, 2., 0., |_| Ok(None)).unwrap();
         assert_eq!(
-            row.lateral_spans(min, max, -5., 1., true)
+            row.lateral_spans(min, max, -5., 1., true, &|| Ok(()))
                 .unwrap()
                 .accessible
                 .len(),
             1
         );
-        assert!(row.lateral_spans(min, max, 0., 1., true).is_err());
-        assert!(row.lateral_spans(min, max, -5., 0., true).is_err());
+        assert!(
+            row.lateral_spans(min, max, 0., 1., true, &|| Ok(()))
+                .is_err()
+        );
+        assert!(
+            row.lateral_spans(min, max, -5., 0., true, &|| Ok(()))
+                .is_err()
+        );
         let short = build_flat_row(&[19., 31.], 5., false, 2., 0., |_| Ok(None)).unwrap();
-        assert!(short.lateral_spans(min, max, -5., 1., true).is_err());
+        assert!(
+            short
+                .lateral_spans(min, max, -5., 1., true, &|| Ok(()))
+                .is_err()
+        );
     }
 
     #[test]
     fn blocked_row_never_invents_an_entry() {
         let row = build_flat_row(&[-3., 13.], 5., true, 2., 0., |_| Ok(Some(0.))).unwrap();
         assert_eq!(
-            row.lateral_spans(MIN, MAX, -5., 1., true).unwrap(),
+            row.lateral_spans(MIN, MAX, -5., 1., true, &|| Ok(()))
+                .unwrap(),
             LateralSpans {
                 accessible: vec![],
                 skipped_interior: 0,
@@ -434,8 +470,10 @@ pub(crate) fn plan_lateral(
     approach_mm: f64,
     clearance_mm: f64,
     zigzag: bool,
+    check_cancelled: &impl Fn() -> Result<(), String>,
 ) -> Result<LateralPlan, String> {
     use cam_libre_visor::toolpath_links::{PlannedMove, PlannedMoveKind as K, PlannedToolpath};
+    check_cancelled()?;
     if stock_min
         .iter()
         .zip(stock_max)
@@ -451,12 +489,18 @@ pub(crate) fn plan_lateral(
         || clearance_mm <= approach_mm
         || clearance_mm > 1_000_000.0
         || rows.is_empty()
-        || rows
-            .iter()
-            .any(|r| r.diameter != rows[0].diameter || r.along_x != rows[0].along_x)
-        || rows.windows(2).any(|p| p[0].transverse >= p[1].transverse)
     {
         return Err("Entradas del plan lateral invalidas".into());
+    }
+    // Validar todas las filas sin un recorrido largo no cancelable.
+    for (i, row) in rows.iter().enumerate() {
+        check_cancelled()?;
+        if row.diameter != rows[0].diameter
+            || row.along_x != rows[0].along_x
+            || (i > 0 && rows[i - 1].transverse >= row.transverse)
+        {
+            return Err("Entradas del plan lateral invalidas".into());
+        }
     }
     let reference_z = model_top.max(stock_max[2]);
     let approach_z = reference_z + approach_mm;
@@ -475,12 +519,22 @@ pub(crate) fn plan_lateral(
     let left = (stock_min[axis] - margin).next_down();
     let right = (stock_max[axis] + margin).next_up();
     for z in levels.iter() {
+        check_cancelled()?;
         for (i, row) in rows.iter().enumerate() {
-            let spans = row.lateral_spans(stock_min, stock_max, z, gap, !zigzag || i % 2 == 0)?;
+            check_cancelled()?;
+            let spans = row.lateral_spans(
+                stock_min,
+                stock_max,
+                z,
+                gap,
+                !zigzag || i % 2 == 0,
+                check_cancelled,
+            )?;
             skipped_interior = skipped_interior
                 .checked_add(spans.skipped_interior)
                 .ok_or("Contador de tramos fuera de rango")?;
             for [a, b] in spans.accessible {
+                check_cancelled()?;
                 let point = |x, height| {
                     let mut p = [0.0, 0.0, height];
                     p[axis] = x;
@@ -519,6 +573,7 @@ pub(crate) fn plan_lateral(
             }
         }
     }
+    check_cancelled()?;
     if let Some(last) = moves.last().copied() {
         reserve_moves(&mut moves, 1, move_limit)?;
         moves.push(PlannedMove {
@@ -534,7 +589,10 @@ pub(crate) fn plan_lateral(
         approach_z,
         clearance_z,
     };
+    // El validador comun aun no es cooperativo (revision independiente).
+    check_cancelled()?;
     let report = cam_libre_visor::toolpath_validation::validate_planned_toolpath(&path);
+    check_cancelled()?;
     if !report.is_structurally_valid() {
         return Err(format!("Plan lateral invalido: {:?}", report.issues));
     }
@@ -560,7 +618,7 @@ mod lateral_plan_tests {
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
-        plan_lateral(rows, MIN, MAX, 0., levels, 1., 2., 5., zigzag).unwrap()
+        plan_lateral(rows, MIN, MAX, 0., levels, 1., 2., 5., zigzag, &|| Ok(())).unwrap()
     }
     #[test]
     fn full_rows_descend_outside_and_alternate() {
@@ -651,7 +709,7 @@ mod lateral_plan_tests {
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
-        assert!(plan_lateral(&[], MIN, MAX, 0., levels, 1., 2., 5., false).is_err());
+        assert!(plan_lateral(&[], MIN, MAX, 0., levels, 1., 2., 5., false, &|| Ok(())).is_err());
         let mismatched = super::super::layers::LevelPlan::new(
             1.,
             -5.,
@@ -661,7 +719,12 @@ mod lateral_plan_tests {
         )
         .unwrap();
         let row = build_flat_row(&[-3., 13.], 5., true, 2., 0., |_| Ok(None)).unwrap();
-        assert!(plan_lateral(&[row], MIN, MAX, 0., mismatched, 1., 2., 5., false).is_err());
+        assert!(
+            plan_lateral(&[row], MIN, MAX, 0., mismatched, 1., 2., 5., false, &|| Ok(
+                ()
+            ))
+            .is_err()
+        );
     }
     #[test]
     fn movement_growth_stays_within_budget() {
@@ -683,5 +746,65 @@ mod lateral_plan_tests {
         assert!(reserve_moves(&mut moves, 1, limit).is_err());
         assert_eq!(moves.len(), limit);
         assert!(movement_capacity(usize::MAX, 2).is_err());
+    }
+    #[test]
+    fn cancel_during_interval_scan_does_not_return_partial_spans() {
+        use std::cell::Cell;
+        let positions = [-3., 0., 2., 4., 6., 8., 10., 13.];
+        let row = build_flat_row(&positions, 5., true, 2., 0., |_| Ok(None)).unwrap();
+        let calls = Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 4 {
+                Err("Calculo cancelado".into())
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(row.spans_at(-5., &check).unwrap_err(), "Calculo cancelado");
+        assert_eq!(calls.get(), 4);
+        assert_eq!(row.spans_at(-5., &|| Ok(())).unwrap(), vec![[-3., 13.]]);
+    }
+
+    #[test]
+    fn every_planner_checkpoint_aborts_without_partial_result() {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let positions = [-3., 0., 10., 13.];
+        let rows =
+            [2., 5.].map(|y| build_flat_row(&positions, y, true, 2., 0., |_| Ok(None)).unwrap());
+        let cancel = AtomicBool::new(false);
+        let levels = super::super::layers::LevelPlan::new(MAX[2], -10., 5., 100, &cancel).unwrap();
+        let calls = Cell::new(0);
+        let baseline = plan_lateral(&rows, MIN, MAX, 0., levels, 1., 2., 5., true, &|| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(baseline.validation.cutting_moves, 4);
+        let checkpoints = calls.get();
+        assert!(checkpoints > 20);
+        // Determinista, sin carreras ni sleeps: activar la cancelacion en cada
+        // punto alcanzable, incluso tras emitir pasadas y tras validar.
+        for fail_at in 1..=checkpoints {
+            cancel.store(false, Ordering::Relaxed);
+            calls.set(0);
+            let check = || {
+                calls.set(calls.get() + 1);
+                if calls.get() == fail_at {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    Err("Calculo cancelado".into())
+                } else {
+                    Ok(())
+                }
+            };
+            let error =
+                plan_lateral(&rows, MIN, MAX, 0., levels, 1., 2., 5., true, &check).unwrap_err();
+            assert_eq!(error, "Calculo cancelado");
+            assert_eq!(calls.get(), fail_at);
+        }
+        assert_eq!(baseline.path, plan(&rows, -10., true).path);
     }
 }
