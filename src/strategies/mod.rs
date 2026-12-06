@@ -1,4 +1,5 @@
 //! Estrategias CAM incorporadas.
+pub(crate) mod layers;
 pub(crate) mod parallel;
 
 use crate::project::operations::OperationKind;
