@@ -589,9 +589,10 @@ pub(crate) fn plan_lateral(
         approach_z,
         clearance_z,
     };
-    // El validador comun aun no es cooperativo (revision independiente).
-    check_cancelled()?;
-    let report = cam_libre_visor::toolpath_validation::validate_planned_toolpath(&path);
+    let report = cam_libre_visor::toolpath_validation::validate_planned_toolpath_cancelable(
+        &path,
+        check_cancelled,
+    )?;
     check_cancelled()?;
     if !report.is_structurally_valid() {
         return Err(format!("Plan lateral invalido: {:?}", report.issues));

@@ -147,10 +147,24 @@ fn check_common_move(
     true
 }
 
-/// Valida el acabado paralelo: entrada/salida global, aproximaciones y
+/// Valida la trayectoria neutral: entrada/salida global, aproximaciones y
 /// retiradas locales, enlaces XY a Z de aproximacion. No altera la trayectoria.
 /// No inspecciona STL ni material restante; no certifica seguridad de maquina.
 pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
+    match validate_planned_toolpath_cancelable(path, || Ok::<(), std::convert::Infallible>(())) {
+        Ok(report) => report,
+        Err(never) => match never {},
+    }
+}
+
+/// Misma validacion, con cancelacion cooperativa antes de cada movimiento.
+/// Un error del callback interrumpe el recorrido y descarta el informe parcial.
+/// Ok contiene exclusivamente un informe terminado, favorable o desfavorable.
+pub fn validate_planned_toolpath_cancelable<E>(
+    path: &PlannedToolpath,
+    mut check_cancelled: impl FnMut() -> Result<(), E>,
+) -> Result<ValidationReport, E> {
+    check_cancelled()?;
     let mut report = ValidationReport::default();
     if !path.reference_z.is_finite()
         || !path.approach_z.is_finite()
@@ -167,7 +181,8 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
                 path.reference_z, path.approach_z, path.clearance_z
             ),
         );
-        return report;
+        check_cancelled()?;
+        return Ok(report);
     }
 
     if path.moves.is_empty() {
@@ -175,7 +190,8 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
             IssueCode::EmptyOperation,
             "No existen movimientos ni cortes",
         );
-        return report;
+        check_cancelled()?;
+        return Ok(report);
     }
 
     let mut phase = Phase::AtClearance;
@@ -186,6 +202,7 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
     let mut last_end: Option<[f64; 3]> = None;
 
     for (i, m) in path.moves.iter().enumerate() {
+        check_cancelled()?;
         let at = Some((i, m.pass_index));
         if !check_common_move(&mut report, i, m, &mut last_end) {
             continue;
@@ -367,7 +384,8 @@ pub fn validate_planned_toolpath(path: &PlannedToolpath) -> ValidationReport {
             "Hay movimientos, pero ningun segmento de corte",
         );
     }
-    report
+    check_cancelled()?;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -637,5 +655,63 @@ mod tests {
             &validate_planned_toolpath(&path),
             IssueCode::WrongOrder
         ));
+    }
+    #[test]
+    fn cancelable_reports_match_synchronous_validation() {
+        let valid = plan(RasterPattern::Zigzag);
+        let mut invalid = valid.clone();
+        invalid.moves[4].to[0] += 0.25;
+        let mut empty = valid.clone();
+        empty.moves.clear();
+        let mut bad_heights = valid.clone();
+        bad_heights.clearance_z = bad_heights.approach_z;
+        for path in [valid, invalid, empty, bad_heights] {
+            let expected = validate_planned_toolpath(&path);
+            let actual = validate_planned_toolpath_cancelable(&path, || Ok::<(), ()>(())).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn cancellation_at_every_checkpoint_discards_the_report() {
+        let valid = plan(RasterPattern::Unidirectional);
+        let mut invalid = valid.clone();
+        invalid.moves[0].to[0] += 1.0;
+        let mut empty = valid.clone();
+        empty.moves.clear();
+        let mut bad_heights = valid.clone();
+        bad_heights.reference_z = f64::NAN;
+        for (path, early_exit) in [
+            (valid, false),
+            (invalid, false),
+            (empty, true),
+            (bad_heights, true),
+        ] {
+            let mut calls = 0;
+            let expected = validate_planned_toolpath_cancelable(&path, || {
+                calls += 1;
+                Ok::<(), &'static str>(())
+            })
+            .unwrap();
+            let checkpoints = calls;
+            assert_eq!(
+                checkpoints,
+                if early_exit { 2 } else { path.moves.len() + 2 }
+            );
+            for stop in 1..=checkpoints {
+                calls = 0;
+                let result = validate_planned_toolpath_cancelable(&path, || {
+                    calls += 1;
+                    if calls == stop {
+                        Err("cancelado")
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(result, Err("cancelado"));
+                assert_eq!(calls, stop);
+            }
+            assert_eq!(validate_planned_toolpath(&path), expected);
+        }
     }
 }

@@ -27,7 +27,7 @@ use cam_libre_visor::cam_geometry::{
 use cam_libre_visor::toolpath::RasterPattern;
 use cam_libre_visor::toolpath::{ContactRasterBuilder, Toolpath};
 use cam_libre_visor::toolpath_links::PlannedToolpath;
-use cam_libre_visor::toolpath_validation::validate_planned_toolpath;
+use cam_libre_visor::toolpath_validation::validate_planned_toolpath_cancelable;
 use std::{
     fs,
     path::Path,
@@ -800,7 +800,13 @@ fn finish_contact_path(
         phases.advance(4);
     }
     let validation_start = std::time::Instant::now();
-    let validation = validate_planned_toolpath(&linked);
+    let validation = validate_planned_toolpath_cancelable(&linked, || {
+        if cancelled.load(Ordering::Relaxed) {
+            Err("Calculo cancelado".to_owned())
+        } else {
+            Ok(())
+        }
+    })?;
     let conditions = plan.conditions;
     // La misma trayectoria validada y sus datos F/S forman la vista CAM comun.
     // La vista NO cambia ni recalcula movimientos; la salida sigue en mm/modelo.
