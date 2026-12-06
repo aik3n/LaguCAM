@@ -37,6 +37,7 @@ mod sparse_runtime;
 mod sparse_scene_gpu;
 mod stl;
 mod stock_render;
+mod strategies;
 mod task_progress;
 mod test_parallel;
 mod tools;
