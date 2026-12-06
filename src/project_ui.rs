@@ -152,7 +152,7 @@ pub fn operation_commands(
         return None;
     };
     let op = project.operations.items.get(index)?;
-    let configured = matches!(op.kind, OperationKind::ParallelTest(_));
+    let configured = !matches!(op.kind, OperationKind::Placeholder);
     let mut command = None;
     ui.separator();
     ui.horizontal_wrapped(|ui| {
@@ -773,8 +773,32 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                     OperationKind::Placeholder => {
                         ui.label("Sin estrategia. Doble clic para seleccionar una.");
                     }
-                    OperationKind::Roughing(_) => {
-                        ui.label("Estrategia: Desbaste por niveles Z (integracion pendiente)");
+                    OperationKind::Roughing(p) => {
+                        ui.label("Estrategia: Desbaste por niveles Z");
+                        ui.label(format!("Paso lateral: {}", units.length(p.stepover, 3)));
+                        ui.label(format!(
+                            "Paso longitudinal: {}",
+                            units.length(p.longitudinal, 3)
+                        ));
+                        ui.label(format!(
+                            "Profundidad por capa: {}",
+                            units.length(p.stepdown, 3)
+                        ));
+                        ui.label(format!(
+                            "Profundidad total: {}",
+                            units.length(p.depth_mm, 3)
+                        ));
+                        ui.label(format!("Direccion: {}", if p.along_x { "X" } else { "Y" }));
+                        match &op.status {
+                            OperationStatus::NotCalculated => {
+                                ui.label("Estado: pendiente de calcular")
+                            }
+                            OperationStatus::Ready => ui.label("Estado: calculada (vista previa)"),
+                            OperationStatus::Error => ui.label("Estado: error de calculo"),
+                        };
+                        ui.separator();
+                        ui.small("Doble clic en la operacion para editarla.");
+                        ui.small("Trayectoria 3D no persistente.");
                     }
                     OperationKind::ParallelTest(p) => {
                         ui.label("Estrategia: Acabado paralelo — TEST");

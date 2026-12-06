@@ -2,6 +2,7 @@
 pub(crate) mod layers;
 pub(crate) mod parallel;
 pub(crate) mod roughing_bvh;
+pub(crate) mod roughing_editor;
 pub(crate) mod roughing_job;
 pub(crate) mod roughing_params;
 pub(crate) mod roughing_spans;

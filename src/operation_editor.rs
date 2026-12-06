@@ -7,10 +7,12 @@ use crate::{
         cam_coordinates::WorkFrame,
         operations::{OperationKind, default_cutting_conditions},
     },
-    strategies::parallel::{
-        editor as parallel_editor, params::ParallelTestParameters as Parameters,
+    strategies::{
+        parallel::{editor as parallel_editor, params::ParallelTestParameters as Parameters},
+        roughing_editor,
+        roughing_params::RoughingParameters,
     },
-    tools::model::ToolLibrary,
+    tools::model::{ToolGeometry, ToolLibrary},
 };
 use cam_libre_visor::cam_contract::CuttingConditions;
 use cam_libre_visor::toolpath_validation::{Severity, ValidationReport};
@@ -289,6 +291,12 @@ impl OperationEditor {
                                     if let Some(tool) = tool_library.get(id) {
                                         ui.small(format!("{} · Diametro Ø{} (biblioteca)",
                                             tool.geometry.kind().label(), units.length(tool.geometry.diameter_mm(), 3)));
+                                        if matches!(&draft.kind, OperationKind::Roughing(_))
+                                            && !matches!(&tool.geometry, ToolGeometry::Flat { .. })
+                                        {
+                                            ui.colored_label(egui::Color32::YELLOW,
+                                                "Desbaste: selecciona una fresa plana.");
+                                        }
                                         if cam.geometry_step_mm().is_none() && !matches!(&tool.geometry,
                                             crate::tools::model::ToolGeometry::BallNose { .. }
                                             | crate::tools::model::ToolGeometry::Flat { .. }
@@ -303,51 +311,67 @@ impl OperationEditor {
                             }
                             OperationEditorTab::Estrategia => {
                                 ui.heading("Estrategia de mecanizado");
-                                if matches!(&draft.kind, OperationKind::Roughing(_)) {
-                                    ui.label("Desbaste por niveles Z: editor pendiente de integrar.");
-                                } else {
-                                let was_parallel = matches!(&draft.kind, OperationKind::ParallelTest(_));
-                                let mut parallel = was_parallel;
+                                let previous = match &draft.kind {
+                                    OperationKind::Placeholder => 0,
+                                    OperationKind::ParallelTest(_) => 1,
+                                    OperationKind::Roughing(_) => 2,
+                                };
+                                let mut selected = previous;
                                 ui.add_enabled_ui(!running, |ui| {
                                     operation_editor_grid(ui, "editor_strategy_select", |ui| {
                                         operation_editor_label(ui, "Estrategia:");
                                         egui::ComboBox::from_id_salt("operation_editor_strategy")
                                             .width(240.0)
-                                            .selected_text(if was_parallel {
-                                                "Acabado paralelo - TEST"
-                                            } else {
-                                                "Sin seleccionar"
+                                            .selected_text(match previous {
+                                                1 => "Acabado paralelo - TEST",
+                                                2 => "Desbaste por niveles Z",
+                                                _ => "Sin seleccionar",
                                             })
                                             .show_ui(ui, |ui| {
-                                                ui.selectable_value(&mut parallel, false, "Sin seleccionar");
-                                                ui.selectable_value(&mut parallel, true, "Acabado paralelo - TEST");
+                                                ui.selectable_value(&mut selected, 0, "Sin seleccionar");
+                                                ui.selectable_value(&mut selected, 1, "Acabado paralelo - TEST");
+                                                ui.selectable_value(&mut selected, 2, "Desbaste por niveles Z");
                                             });
                                         ui.label("");
                                         ui.end_row();
                                     });
                                 });
-                                if parallel != was_parallel {
-                                    draft.kind = if parallel {
-                                        draft.conditions = default_cutting_conditions();
-                                        OperationKind::ParallelTest(Parameters::default())
+                                if selected != previous {
+                                    draft.kind = match selected {
+                                        1 => OperationKind::ParallelTest(Parameters::default()),
+                                        2 => OperationKind::Roughing(RoughingParameters::default()),
+                                        _ => OperationKind::Placeholder,
+                                    };
+                                    draft.conditions = if selected == 0 {
+                                        CuttingConditions::default()
                                     } else {
-                                        draft.conditions = CuttingConditions::default();
-                                        OperationKind::Placeholder
+                                        default_cutting_conditions()
                                     };
                                 }
-                                if let OperationKind::ParallelTest(ref mut p) = draft.kind {
-                                    parallel_editor::show_strategy_fields(ui, p, units, running, cam.geometry_step_mm());
-                                } else {
-                                    ui.small("Selecciona una estrategia para acceder a sus parametros.");
-                                }
+                                match &mut draft.kind {
+                                    OperationKind::ParallelTest(p) => parallel_editor::show_strategy_fields(
+                                        ui, p, units, running, cam.geometry_step_mm(),
+                                    ),
+                                    OperationKind::Roughing(p) => roughing_editor::show_strategy_fields(
+                                        ui, p, units, running, cam.geometry_step_mm(),
+                                    ),
+                                    OperationKind::Placeholder => {
+                                        ui.small("Selecciona una estrategia para acceder a sus parametros.");
+                                    }
                                 }
                             }
                             OperationEditorTab::Area => {
                                 ui.heading("Area de mecanizado");
-                                if let OperationKind::ParallelTest(ref mut p) = draft.kind {
-                                    parallel_editor::show_area_fields(ui, p, units, running, model_bounds);
-                                } else {
-                                    ui.label("Selecciona primero una estrategia en la pestana Estrategia.");
+                                match &mut draft.kind {
+                                    OperationKind::ParallelTest(p) => parallel_editor::show_area_fields(
+                                        ui, p, units, running, model_bounds,
+                                    ),
+                                    OperationKind::Roughing(p) => roughing_editor::show_area_fields(
+                                        ui, p, units, running,
+                                    ),
+                                    OperationKind::Placeholder => {
+                                        ui.label("Selecciona primero una estrategia en la pestana Estrategia.");
+                                    }
                                 }
                             }
                             OperationEditorTab::Condiciones => {
@@ -382,17 +406,23 @@ impl OperationEditor {
                             }
                             OperationEditorTab::Movimientos => {
                                 ui.heading("Movimientos");
-                                if let OperationKind::ParallelTest(ref mut p) = draft.kind {
-                                    parallel_editor::show_motion_fields(ui, p, units, running, project.clearance_mm);
-                                } else {
-                                    ui.small("Selecciona una estrategia para configurar las alturas.");
+                                match &mut draft.kind {
+                                    OperationKind::ParallelTest(p) => parallel_editor::show_motion_fields(
+                                        ui, p, units, running, project.clearance_mm,
+                                    ),
+                                    OperationKind::Roughing(p) => roughing_editor::show_motion_fields(
+                                        ui, p, units, running, project.clearance_mm,
+                                    ),
+                                    OperationKind::Placeholder => {
+                                        ui.small("Selecciona una estrategia para configurar las alturas.");
+                                    }
                                 }
                             }
                         }
                 ui.separator();
-                let validation = draft.validate().and_then(|()| {
-                    draft.kind.validate_with_clearance(project.clearance_mm)
-                });
+                let validation = draft.validate()
+                    .and_then(|()| draft.kind.validate_with_clearance(project.clearance_mm))
+                    .and_then(|()| validate_strategy_tool(&draft, tool_library));
                 if let Err(error) = &validation {
                     ui.colored_label(egui::Color32::YELLOW, error.as_str());
                 }
@@ -400,7 +430,7 @@ impl OperationEditor {
                     OperationKind::ParallelTest(p) => parallel_editor::show_estimate(
                         ui, p, project, draft.tool_id.as_deref(), tool_library, cam, validation.is_ok(),
                     ),
-                    OperationKind::Roughing(_) => { ui.small("Calculo de desbaste pendiente de integrar."); }
+                    OperationKind::Roughing(_) => {}
                     OperationKind::Placeholder => {
                         if validation.is_ok() {
                             ui.small("Una operacion sin estrategia no puede generar.");
@@ -597,6 +627,26 @@ impl OperationEditor {
     }
 }
 
+/// Restricciones de herramienta propias de la estrategia; la sesion CAM vuelve a comprobarlas.
+fn validate_strategy_tool(
+    draft: &OperationEditorDraft,
+    library: &ToolLibrary,
+) -> Result<(), String> {
+    if matches!(&draft.kind, OperationKind::Roughing(_)) {
+        let id = draft
+            .tool_id
+            .as_deref()
+            .ok_or("Selecciona una fresa plana de la biblioteca")?;
+        let tool = library
+            .get(id)
+            .ok_or("La herramienta seleccionada ya no existe")?;
+        if !matches!(&tool.geometry, ToolGeometry::Flat { .. }) {
+            return Err("El desbaste por niveles Z requiere una fresa plana".into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod operation_editor_tabs_tests {
     use super::*;
@@ -642,6 +692,27 @@ mod operation_editor_tabs_tests {
         assert_eq!(draft.conditions.feed_mm_min, Some(1000.0));
         assert_eq!(draft.conditions.spindle_rpm, Some(8123.0));
         assert_eq!(project.operations.items[index].conditions.feed_mm_min, None);
+    }
+
+    #[test]
+    fn roughing_draft_requires_flat_tool_and_valid_parameters() {
+        let draft = OperationEditorDraft {
+            name: "Desbaste".into(),
+            kind: OperationKind::Roughing(RoughingParameters::default()),
+            conditions: default_cutting_conditions(),
+            tool_id: None,
+            tool_number: Some(1),
+        };
+        assert!(draft.validate().is_ok());
+        assert!(validate_strategy_tool(&draft, &ToolLibrary::default()).is_err());
+        let invalid = OperationEditorDraft {
+            kind: OperationKind::Roughing(RoughingParameters {
+                stepdown: 0.0,
+                ..Default::default()
+            }),
+            ..draft
+        };
+        assert!(invalid.validate().is_err());
     }
 
     #[test]

@@ -3,7 +3,6 @@ use super::roughing_bvh::RoughingBvhParams;
 use cam_libre_visor::toolpath::RasterPattern;
 use serde::{Deserialize, Serialize};
 
-#[allow(dead_code, reason = "Pendiente de integrar en OperationKind")]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RoughingParameters {
@@ -34,7 +33,6 @@ impl Default for RoughingParameters {
     }
 }
 
-#[allow(dead_code, reason = "Pendiente de integrar en OperationKind")]
 impl RoughingParameters {
     pub(crate) fn validate(self) -> Result<(), String> {
         for (label, value) in [
