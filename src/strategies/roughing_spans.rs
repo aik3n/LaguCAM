@@ -320,3 +320,217 @@ mod lateral_tests {
         );
     }
 }
+
+/// Resultado provisional: movimientos neutrales y numero de tramos sin acceso.
+#[derive(Debug)]
+pub(crate) struct LateralPlan {
+    pub(crate) path: cam_libre_visor::toolpath_links::PlannedToolpath,
+    pub(crate) skipped_interior: usize,
+}
+
+/// Desbaste desde el bruto inicial. Los niveles se generan aqui para que no
+/// se pueda omitir una capa superior. Las filas deben compartir herramienta,
+/// direccion y dominio. Las consultas de RowBounds deben ser conservadoras.
+/// No acredita longitud de filo, fijaciones, mango ni redondeo del NC.
+#[allow(
+    dead_code,
+    reason = "Pendiente de integrar en la estrategia de desbaste"
+)]
+pub(crate) fn plan_lateral(
+    rows: &[RowBounds],
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    model_top: f64,
+    bottom_z: f64,
+    stepdown: f64,
+    gap: f64,
+    approach_mm: f64,
+    clearance_mm: f64,
+    zigzag: bool,
+) -> Result<LateralPlan, String> {
+    use super::layers::descending_levels;
+    use cam_libre_visor::toolpath_links::{PlannedMove, PlannedMoveKind as K, PlannedToolpath};
+    if stock_min
+        .iter()
+        .zip(stock_max)
+        .any(|(a, b)| !a.is_finite() || !b.is_finite() || *a >= b)
+        || !model_top.is_finite()
+        || !bottom_z.is_finite()
+        || bottom_z < stock_min[2]
+        || !gap.is_finite()
+        || gap <= 0.0
+        || !approach_mm.is_finite()
+        || approach_mm <= 0.0
+        || !clearance_mm.is_finite()
+        || clearance_mm <= approach_mm
+        || clearance_mm > 1_000_000.0
+        || rows.is_empty()
+        || rows
+            .iter()
+            .any(|r| r.diameter != rows[0].diameter || r.along_x != rows[0].along_x)
+        || rows.windows(2).any(|p| p[0].transverse >= p[1].transverse)
+    {
+        return Err("Entradas del plan lateral invalidas".into());
+    }
+    let reference_z = model_top.max(stock_max[2]);
+    let approach_z = reference_z + approach_mm;
+    let clearance_z = reference_z + clearance_mm;
+    if !clearance_z.is_finite() || !(reference_z < approach_z && approach_z < clearance_z) {
+        return Err("Alturas del plan lateral fuera de rango".into());
+    }
+    let levels = descending_levels(stock_max[2], bottom_z, stepdown)
+        .map_err(|e| format!("Niveles de desbaste: {e:?}"))?;
+    let mut moves = Vec::<PlannedMove>::new();
+    let mut skipped_interior = 0usize;
+    let mut pass_index = 0usize;
+    let axis = if rows[0].along_x { 0 } else { 1 };
+    let across = 1 - axis;
+    let r = rows[0].diameter * 0.5;
+    let margin = (r + gap).next_up();
+    let left = (stock_min[axis] - margin).next_down();
+    let right = (stock_max[axis] + margin).next_up();
+    for z in levels {
+        for (i, row) in rows.iter().enumerate() {
+            let spans = row.lateral_spans(stock_min, stock_max, z, gap, !zigzag || i % 2 == 0)?;
+            skipped_interior = skipped_interior
+                .checked_add(spans.skipped_interior)
+                .ok_or("Contador de tramos fuera de rango")?;
+            for [a, b] in spans.accessible {
+                let point = |x, height| {
+                    let mut p = [0.0, 0.0, height];
+                    p[axis] = x;
+                    p[across] = row.transverse;
+                    p
+                };
+                let start = point(a, z);
+                let end = point(b, z);
+                let above = point(a, approach_z);
+                // Solo retirar verticalmente en un extremo exterior certificado.
+                let exit = if b <= left || b >= right { end } else { start };
+                let exit_above = [exit[0], exit[1], approach_z];
+                // Limite defensivo del resultado provisional, no tecnologico.
+                if moves.len() > 5_000_000 - 6 {
+                    return Err("Limite de movimientos de desbaste".into());
+                }
+                moves.try_reserve(6).map_err(|e| e.to_string())?;
+                let previous = moves.last().map(|m| m.to);
+                let mut push = |kind, from, to| {
+                    if from != to {
+                        moves.push(PlannedMove {
+                            kind,
+                            from,
+                            to,
+                            pass_index,
+                        });
+                    }
+                };
+                match previous {
+                    None => push(K::Approach, point(a, clearance_z), above),
+                    Some(p) => push(K::RapidTraverse, p, above),
+                }
+                push(K::Approach, above, start);
+                push(K::Cutting, start, end);
+                push(K::Cutting, end, exit);
+                push(K::Retract, exit, exit_above);
+                pass_index = pass_index
+                    .checked_add(1)
+                    .ok_or("Contador de pasadas fuera de rango")?;
+            }
+        }
+    }
+    if let Some(last) = moves.last().copied() {
+        moves.try_reserve(1).map_err(|e| e.to_string())?;
+        moves.push(PlannedMove {
+            kind: K::Retract,
+            from: last.to,
+            to: [last.to[0], last.to[1], clearance_z],
+            pass_index: last.pass_index,
+        });
+    }
+    let path = PlannedToolpath {
+        moves,
+        reference_z,
+        approach_z,
+        clearance_z,
+    };
+    let report = cam_libre_visor::toolpath_validation::validate_planned_toolpath(&path);
+    if !report.is_structurally_valid() {
+        return Err(format!("Plan lateral invalido: {:?}", report.issues));
+    }
+    Ok(LateralPlan {
+        path,
+        skipped_interior,
+    })
+}
+
+#[cfg(test)]
+mod lateral_plan_tests {
+    use super::*;
+    use cam_libre_visor::toolpath_links::PlannedMoveKind as K;
+    const MIN: [f64; 3] = [0., 0., -10.];
+    const MAX: [f64; 3] = [10., 10., 0.];
+    fn plan(rows: &[RowBounds], bottom: f64, zigzag: bool) -> LateralPlan {
+        plan_lateral(rows, MIN, MAX, 0., bottom, 5., 1., 2., 5., zigzag).unwrap()
+    }
+    #[test]
+    fn full_rows_descend_outside_and_alternate() {
+        let rows = [2., 5.]
+            .map(|y| build_flat_row(&[-3., 0., 10., 13.], y, true, 2., 0., |_| Ok(None)).unwrap());
+        let p = plan(&rows, -10., true);
+        let cuts: Vec<_> = p
+            .path
+            .moves
+            .iter()
+            .filter(|m| m.kind == K::Cutting)
+            .collect();
+        assert_eq!(cuts.len(), 4);
+        assert_eq!(
+            cuts.iter().map(|m| m.from[2]).collect::<Vec<_>>(),
+            vec![-5., -5., -10., -10.]
+        );
+        assert!(cuts[0].from[0] < -2. && cuts[1].from[0] > 12.);
+        assert_eq!(p.path.moves.first().unwrap().from[2], 5.);
+        assert_eq!(p.path.moves.last().unwrap().to[2], 5.);
+        for m in &p.path.moves {
+            if matches!(m.kind, K::Approach | K::Retract) {
+                assert!(m.from[0] < -2. || m.from[0] > 12.);
+            }
+            if m.kind == K::RapidTraverse {
+                assert_eq!(m.from[2], 2.);
+                assert_eq!(m.to[2], 2.);
+            }
+        }
+        assert_eq!(p.path, plan(&rows, -10., true).path);
+    }
+    #[test]
+    fn blocked_spans_return_before_retracting() {
+        let mut h = [None, Some(0.), None, Some(0.), None].into_iter();
+        let row = build_flat_row(&[-3., 2., 4., 6., 8., 13.], 5., true, 2., 0., |_| {
+            Ok(h.next().unwrap())
+        })
+        .unwrap();
+        let p = plan(&[row], -5., false);
+        assert_eq!(p.skipped_interior, 1);
+        let cuts: Vec<_> = p
+            .path
+            .moves
+            .iter()
+            .filter(|m| m.kind == K::Cutting)
+            .collect();
+        assert_eq!(cuts.len(), 4);
+        assert_eq!(cuts[0].to, cuts[1].from);
+        assert_eq!(cuts[0].from, cuts[1].to);
+        assert_eq!(cuts[2].from, cuts[3].to);
+        for m in &p.path.moves {
+            if m.kind == K::Retract {
+                assert!(m.from[0] < -2. || m.from[0] > 12.);
+            }
+        }
+    }
+    #[test]
+    fn empty_and_invalid_plans() {
+        let row = build_flat_row(&[-3., 13.], 5., true, 2., 0., |_| Ok(Some(0.))).unwrap();
+        assert!(plan(&[row], -5., false).path.moves.is_empty());
+        assert!(plan_lateral(&[], MIN, MAX, 0., -5., 5., 1., 2., 5., false).is_err());
+    }
+}
