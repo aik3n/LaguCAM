@@ -1,0 +1,271 @@
+//! Referencias independientes del contacto y de la simulacion CAM.
+//! Fresa plana vertical, sobrematerial cero; solo geometrias sinteticas.
+use super::{
+    fixtures::{Fixture, STOCK_MAX, STOCK_MIN},
+    geometry::{RoughingBvhParams, RoughingWorkPlan, compute_bvh, compute_zgrid},
+    spans::LateralPlan,
+};
+use cam_libre_visor::{
+    cam_geometry::{
+        contact_solver::ContactSolver, service::ContactEngineLimits, zgrid::GridSource,
+    },
+    toolpath_links::{PlannedMove, PlannedMoveKind, PlannedToolpath},
+};
+use std::sync::atomic::AtomicBool;
+
+const RADIUS: f64 = 1.0;
+const EPS: f64 = 1e-8;
+const LEVELS: [f64; 3] = [9.0, 6.0, 3.0];
+const SAMPLE: f64 = 0.5;
+const CELLS: usize = 48;
+const BUDGET: usize = 128 * 1024 * 1024;
+
+// Rectangulos XY de objetivo estrictamente por encima de la punta.
+// La rampa tambien es un rectangulo al intersectarla con un semiespacio Z.
+// No usa la malla, el solver, el grid ni las cotas calculadas por la estrategia.
+fn forbidden(fixture: Fixture, z: f64) -> Vec<[f64; 4]> {
+    let full = [0.0, 0.0, 24.0, 24.0];
+    match fixture {
+        Fixture::Flat if z < 8.0 => vec![full],
+        Fixture::Flat => vec![],
+        _ if z < 4.0 => vec![full],
+        _ if z >= 12.0 => vec![],
+        Fixture::Step => vec![[12.0, 0.0, 24.0, 24.0]],
+        Fixture::Ramp => vec![[3.0 * (z - 4.0), 0.0, 24.0, 24.0]],
+        Fixture::Island => vec![[8.0, 8.0, 16.0, 16.0]],
+        Fixture::Pocket => vec![
+            [0.0, 0.0, 8.0, 24.0],
+            [16.0, 0.0, 24.0, 24.0],
+            [8.0, 0.0, 16.0, 8.0],
+            [8.0, 16.0, 16.0, 24.0],
+        ],
+        Fixture::Channel => vec![[0.0, 0.0, 8.0, 24.0], [12.0, 0.0, 24.0, 24.0]],
+    }
+}
+
+fn bounds_xy(m: &PlannedMove) -> [f64; 4] {
+    [
+        m.from[0].min(m.to[0]),
+        m.from[1].min(m.to[1]),
+        m.from[0].max(m.to[0]),
+        m.from[1].max(m.to[1]),
+    ]
+}
+
+fn rect_distance2(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0.0);
+    let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0.0);
+    dx * dx + dy * dy
+}
+
+// Bajo la cima del bruto, el algoritmo actual solo produce segmentos
+// horizontales paralelos a un eje o verticales. Su caja XY es el segmento
+// exacto (no una envolvente aproximada). Rechazar otros movimientos aqui:
+// una estrategia futura debera ampliar el oraculo, no omitir su comprobacion.
+fn low_segment(m: &PlannedMove) -> Option<([f64; 4], f64)> {
+    assert!(m.from.iter().chain(&m.to).all(|x| x.is_finite()));
+    let z = m.from[2].min(m.to[2]);
+    if z >= STOCK_MAX[2] {
+        return None;
+    }
+    let xy = bounds_xy(m);
+    assert!(
+        xy[0] == xy[2] || xy[1] == xy[3],
+        "Movimiento diagonal bajo bruto: {m:?}"
+    );
+    assert!(
+        m.from[2] == m.to[2] || (xy[0] == xy[2] && xy[1] == xy[3]),
+        "Movimiento XYZ no soportado por el oraculo: {m:?}"
+    );
+    Some((xy, z))
+}
+
+fn protected(fixture: Fixture, m: &PlannedMove) -> bool {
+    let Some((xy, z)) = low_segment(m) else {
+        return true;
+    };
+    forbidden(fixture, z + EPS)
+        .into_iter()
+        .all(|region| rect_distance2(xy, region) >= (RADIUS - EPS).powi(2))
+}
+
+// Altura restante en un punto por barrido exacto del disco nominal sobre
+// los segmentos del banco. Se incluyen entradas, retiradas y travesias;
+// no se usa el Heightfield de produccion ni se recorta contra el objetivo.
+fn remaining_at(path: &PlannedToolpath, x: f64, y: f64) -> f64 {
+    let point = [x, y, x, y];
+    path.moves
+        .iter()
+        .filter_map(low_segment)
+        .filter_map(|(xy, z)| (rect_distance2(xy, point) <= RADIUS * RADIUS).then_some(z))
+        .fold(STOCK_MAX[2], f64::min)
+}
+
+#[derive(Debug)]
+struct Coverage {
+    eligible: usize,
+    reached: usize,
+    removed_mm3: f64,
+    residual_mm3: f64,
+}
+
+// Cobertura puntual de los niveles programados, no accesibilidad global.
+// El volumen se estima con cuadratura de puntos medios XY de 0.5 mm.
+// El material restante sobre el objetivo puede ser intencional (stepdown).
+fn coverage(fixture: Fixture, path: &PlannedToolpath) -> Coverage {
+    let mut result = Coverage {
+        eligible: 0,
+        reached: 0,
+        removed_mm3: 0.0,
+        residual_mm3: 0.0,
+    };
+    for iy in 0..CELLS {
+        for ix in 0..CELLS {
+            let x = (ix as f64 + 0.5) * SAMPLE;
+            let y = (iy as f64 + 0.5) * SAMPLE;
+            let target = fixture.height_at(x, y).unwrap();
+            let remaining = remaining_at(path, x, y);
+            assert!(
+                remaining + EPS >= target,
+                "{fixture:?} ({x},{y}): {remaining} < {target}"
+            );
+            let required = LEVELS
+                .into_iter()
+                .filter(|z| *z >= target - EPS)
+                .fold(STOCK_MAX[2], f64::min);
+            if required < STOCK_MAX[2] {
+                result.eligible += 1;
+                if remaining <= required + EPS {
+                    result.reached += 1;
+                }
+            }
+            result.removed_mm3 += (STOCK_MAX[2] - remaining) * SAMPLE * SAMPLE;
+            result.residual_mm3 += (remaining - target) * SAMPLE * SAMPLE;
+        }
+    }
+    assert!(
+        (result.removed_mm3 + result.residual_mm3 - (24.0 * 24.0 * 12.0 - fixture.volume())).abs()
+            < 1e-6
+    );
+    result
+}
+
+fn params(fixture: Fixture, along_x: bool) -> RoughingBvhParams {
+    RoughingBvhParams {
+        stock_min: STOCK_MIN,
+        stock_max: STOCK_MAX,
+        model_top: if fixture == Fixture::Flat { 8.0 } else { 12.0 },
+        bottom_z: 3.0,
+        diameter: RADIUS * 2.0,
+        allowance: 0.0,
+        longitudinal_step: 0.5,
+        lateral_step: 1.0,
+        stepdown: 3.0,
+        gap: 0.5,
+        approach_mm: 2.0,
+        clearance_mm: 5.0,
+        along_x,
+        zigzag: true,
+    }
+}
+
+fn assert_case(fixture: Fixture, along_x: bool, engine: &str, plan: &LateralPlan) {
+    assert!(plan.validation.is_structurally_valid());
+    for (i, m) in plan.path.moves.iter().enumerate() {
+        assert!(
+            protected(fixture, m),
+            "{engine} {fixture:?} along_x={along_x} move={i}: {m:?}"
+        );
+    }
+    let c = coverage(fixture, &plan.path);
+    eprintln!(
+        "[ROUGHING COVERAGE] engine={engine} fixture={fixture:?} along_x={along_x} eligible={} reached={} removed_mm3={:.3} residual_mm3={:.3} skipped_interior={}",
+        c.eligible, c.reached, c.removed_mm3, c.residual_mm3, plan.skipped_interior
+    );
+    assert!(c.eligible > 0);
+    // Referencias funcionales de zonas amplias, lejos de paredes y limites.
+    let witness = match fixture {
+        Fixture::Flat => {
+            assert_eq!(c.reached, c.eligible);
+            assert_eq!(c.removed_mm3, 24.0 * 24.0 * 3.0);
+            Some(([12.0, 12.0], 9.0))
+        }
+        Fixture::Step => Some(([4.0, 12.0], 6.0)),
+        Fixture::Ramp => Some(([2.0, 12.0], 6.0)),
+        Fixture::Island => Some(([2.0, 12.0], 6.0)),
+        // Limitacion vigente: solo entrada por extremos de fila. Estas
+        // expectativas documentan la base y se revisaran al ampliar el acceso.
+        Fixture::Pocket => None,
+        Fixture::Channel if along_x => None,
+        Fixture::Channel => Some(([10.0, 12.0], 6.0)),
+    };
+    if let Some(([x, y], z)) = witness {
+        assert!(c.reached > 0, "{engine} {fixture:?}");
+        assert!(
+            remaining_at(&plan.path, x, y) <= z + EPS,
+            "{engine} {fixture:?} along_x={along_x} witness=({x},{y})"
+        );
+    } else {
+        assert!(plan.skipped_interior > 0, "{engine} {fixture:?}");
+        assert_eq!(c.reached, 0);
+        assert_eq!(c.removed_mm3, 0.0);
+    }
+}
+
+#[test]
+fn synthetic_protection_and_coverage_bvh_zgrid() {
+    let cancel = AtomicBool::new(false);
+    let limits = ContactEngineLimits {
+        max_triangles: 10_000,
+        max_accounted_bytes: BUDGET,
+        cache_bytes: 8 * 1024 * 1024,
+    };
+    for fixture in Fixture::ALL {
+        let file = fixture.write_stl().unwrap();
+        let (mut solver, _) = ContactSolver::open_stl(file.path(), limits, &cancel).unwrap();
+        let source = GridSource::open(file.path(), 0.25, 32 * 1024 * 1024, None, &cancel).unwrap();
+        for along_x in [true, false] {
+            let work = RoughingWorkPlan::new(params(fixture, along_x), BUDGET, &cancel).unwrap();
+            let bvh = compute_bvh(&mut solver, &work, &cancel, None).unwrap();
+            let grid =
+                compute_zgrid(source.grid(), &work, 32 * 1024 * 1024, &cancel, None).unwrap();
+            assert_case(fixture, along_x, "BVH", &bvh);
+            assert_case(fixture, along_x, "Z-grid", &grid);
+        }
+    }
+}
+
+#[test]
+fn protection_oracle_rejects_crossing_and_detects_remaining_material() {
+    let cutting = |from, to| PlannedMove {
+        kind: PlannedMoveKind::Cutting,
+        from,
+        to,
+        pass_index: 0,
+    };
+    let crossing = cutting([2.0, 12.0, 6.0], [22.0, 12.0, 6.0]);
+    assert!(!protected(Fixture::Island, &crossing));
+    assert!(protected(
+        Fixture::Island,
+        &cutting([2.0, 12.0, 6.0], [6.0, 12.0, 6.0])
+    ));
+    assert!(protected(
+        Fixture::Island,
+        &cutting([2.0, 12.0, 12.0], [22.0, 12.0, 12.0])
+    ));
+    assert!(!protected(
+        Fixture::Ramp,
+        &cutting([2.0, 12.0, 6.0], [10.0, 12.0, 6.0])
+    ));
+    assert!(!protected(
+        Fixture::Pocket,
+        &cutting([8.5, 12.0, 6.0], [8.5, 12.0, 6.0])
+    ));
+    let path = PlannedToolpath {
+        moves: vec![crossing],
+        ..Default::default()
+    };
+    assert_eq!(remaining_at(&path, 12.0, 12.0), 6.0);
+    assert_eq!(remaining_at(&path, 12.0, 14.0), 12.0);
+    assert_eq!(remaining_at(&PlannedToolpath::default(), 12.0, 12.0), 12.0);
+}

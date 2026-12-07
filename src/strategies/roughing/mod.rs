@@ -7,5 +7,7 @@ mod geometry;
 pub(crate) mod job;
 mod layers;
 pub(crate) mod params;
+#[cfg(test)]
+mod protection;
 pub(crate) mod result;
 mod spans;
