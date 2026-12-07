@@ -4,7 +4,59 @@ pub(crate) mod roughing;
 
 use roughing::result::RoughingResultDetails;
 
-use crate::project::operations::OperationKind;
+use crate::{
+    cam_session::CamSession,
+    project::{Project, operations::OperationKind},
+    tools::model::ToolLibrary,
+};
+use std::path::Path;
+
+/// Comprueba el area y delega el trabajo en la estrategia seleccionada.
+pub(crate) fn calculate_operation(
+    cam: &mut CamSession,
+    index: usize,
+    project: &mut Project,
+    stl_path: Option<&Path>,
+    tool_library: &ToolLibrary,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    if cam.calculation_running() {
+        return Err("Ya hay un calculo CAM en curso".into());
+    }
+    let operation = project
+        .operations
+        .items
+        .get(index)
+        .ok_or("La operacion ya no existe")?;
+    let area = operation.area;
+    operation
+        .kind
+        .validate_area_for_calculation(area, project)?;
+    let params = match &operation.kind {
+        OperationKind::ParallelTest(params) => *params,
+        OperationKind::Placeholder => return Err("Selecciona primero una estrategia".into()),
+        OperationKind::Roughing(params) => {
+            return crate::strategies::roughing::job::start(
+                cam,
+                index,
+                project,
+                stl_path,
+                tool_library,
+                ctx,
+                *params,
+            );
+        }
+    };
+    crate::strategies::parallel::job::start(
+        cam,
+        index,
+        project,
+        stl_path,
+        tool_library,
+        ctx,
+        params,
+    )
+}
 
 /// Contrato de material CAM, distinto de la simulacion del NC definitivo.
 /// Independent sigue dependiendo del STL, bruto inicial y herramienta efectiva;

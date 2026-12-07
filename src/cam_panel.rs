@@ -1,5 +1,5 @@
-//! Despacho de operaciones CAM, informes y previsualizacion.
-//! La preparacion y el calculo pertenecen a cada estrategia.
+//! Informes y previsualizacion comunes de operaciones CAM.
+//! El despacho, la preparacion y el calculo pertenecen a strategies.
 #[cfg(test)]
 use crate::cam_execution::CamJob;
 #[cfg(test)]
@@ -20,17 +20,13 @@ use crate::strategies::{StrategyResultDetails, roughing::result::RoughingResultD
 #[cfg(test)]
 use crate::{project::cam_provenance::CamProvenance, tools::cam_adapter::resolve_cutter};
 
+use crate::project::{
+    Project, cam_coordinates::WorkFrame, model::ModelReference, operations::OperationStatus,
+};
 #[cfg(test)]
 use crate::stl::Bounds;
-use crate::{
-    project::{
-        Project,
-        cam_coordinates::WorkFrame,
-        model::ModelReference,
-        operations::{OperationKind, OperationStatus},
-    },
-    tools::model::ToolLibrary,
-};
+#[cfg(test)]
+use crate::{project::operations::OperationKind, tools::model::ToolLibrary};
 #[cfg(test)]
 use cam_libre_visor::cam_contract::CuttingConditions;
 #[cfg(test)]
@@ -44,7 +40,6 @@ use cam_libre_visor::toolpath_validation::ValidationReport;
 use cam_libre_visor::toolpath_validation::validate_planned_toolpath;
 use eframe::egui;
 use glam::Vec3;
-use std::path::Path;
 #[cfg(test)]
 use std::time::Duration;
 #[cfg(test)]
@@ -89,7 +84,7 @@ impl NamedCamReport {
 }
 
 #[derive(Default)]
-pub struct TestParallelPanel {
+pub struct CamPanel {
     last_reports: Vec<NamedCamReport>,
     report_group_pending: bool,
     operation_report: Option<NamedCamReport>,
@@ -97,54 +92,7 @@ pub struct TestParallelPanel {
     report_copied: bool,
 }
 
-impl TestParallelPanel {
-    /// Comprueba el area y delega el trabajo en la estrategia seleccionada.
-    pub(crate) fn calculate_operation(
-        cam: &mut CamSession,
-        index: usize,
-        project: &mut Project,
-        stl_path: Option<&Path>,
-        tool_library: &ToolLibrary,
-        ctx: &egui::Context,
-    ) -> Result<(), String> {
-        if cam.calculation_running() {
-            return Err("Ya hay un calculo CAM en curso".into());
-        }
-        let operation = project
-            .operations
-            .items
-            .get(index)
-            .ok_or("La operacion ya no existe")?;
-        let area = operation.area;
-        operation
-            .kind
-            .validate_area_for_calculation(area, project)?;
-        let params = match &operation.kind {
-            OperationKind::ParallelTest(params) => *params,
-            OperationKind::Placeholder => return Err("Selecciona primero una estrategia".into()),
-            OperationKind::Roughing(params) => {
-                return crate::strategies::roughing::job::start(
-                    cam,
-                    index,
-                    project,
-                    stl_path,
-                    tool_library,
-                    ctx,
-                    *params,
-                );
-            }
-        };
-        crate::strategies::parallel::job::start(
-            cam,
-            index,
-            project,
-            stl_path,
-            tool_library,
-            ctx,
-            params,
-        )
-    }
-
+impl CamPanel {
     pub fn clear_source(&mut self) {
         self.last_reports.clear();
         self.report_group_pending = false;
@@ -169,7 +117,7 @@ impl TestParallelPanel {
         show_report: bool,
     ) {
         // La publicacion y el estado ya pertenecen a la sesion comun.
-        // La presentacion conserva los detalles propios del acabado paralelo.
+        // La presentacion conserva los detalles propios de cada estrategia.
         let outcome = cam.results().get(&index).expect("Resultado CAM publicado");
         let first_issue = outcome
             .validation
@@ -854,7 +802,7 @@ mod operation_editor_tabs_tests {
         let mut project = Project::default();
         let index = project.operations.add_new().unwrap();
         let mut cam = CamSession::default();
-        let error = TestParallelPanel::calculate_operation(
+        let error = crate::strategies::calculate_operation(
             &mut cam,
             index,
             &mut project,

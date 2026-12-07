@@ -5,6 +5,7 @@ mod cam_combined_nc;
 mod cam_execution;
 mod cam_geometry_cache;
 mod cam_markers_3d;
+mod cam_panel;
 mod cam_results;
 mod cam_session;
 mod diagnostics;
@@ -43,7 +44,6 @@ mod stl;
 mod stock_render;
 mod strategies;
 mod task_progress;
-mod test_parallel;
 mod tools;
 mod tools_profile;
 mod tools_ui;
@@ -186,7 +186,7 @@ struct App {
     nc_playback_ui: nc_playback_ui::NcPlaybackUi,
     cam: cam_session::CamSession,
     operation_editor: operation_editor::OperationEditor,
-    test_parallel: test_parallel::TestParallelPanel,
+    cam_panel: cam_panel::CamPanel,
     pending_cam_command: Option<project_ui::OperationCommand>,
     batch_calculation: Option<cam_batch::BatchCalculation>,
     cam_progress_started: Option<Instant>,
@@ -267,7 +267,7 @@ impl App {
             nc_playback_ui: nc_playback_ui::NcPlaybackUi::default(),
             cam: cam_session::CamSession::default(),
             operation_editor: operation_editor::OperationEditor::default(),
-            test_parallel: test_parallel::TestParallelPanel::default(),
+            cam_panel: cam_panel::CamPanel::default(),
             pending_cam_command: None,
             batch_calculation: None,
             cam_progress_started: None,
@@ -339,7 +339,7 @@ impl App {
         self.opening_project = opening;
         self.cam.clear_source();
         self.operation_editor.clear_source();
-        self.test_parallel.clear_source();
+        self.cam_panel.clear_source();
         self.pending_cam_command = None;
         self.batch_calculation = None;
         self.pending_stl_path = Some(path.clone());
@@ -624,7 +624,7 @@ impl App {
             FileAction::New => {
                 self.cam.clear_source();
                 self.operation_editor.clear_source();
-                self.test_parallel.clear_source();
+                self.cam_panel.clear_source();
                 self.pending_cam_command = None;
                 self.batch_calculation = None;
                 self.section_profiles = None;
@@ -728,7 +728,7 @@ impl App {
                 let restored = doc.state.restore(String::new(), None)?;
                 self.cam.clear_source();
                 self.operation_editor.clear_source();
-                self.test_parallel.clear_source();
+                self.cam_panel.clear_source();
                 self.pending_cam_command = None;
                 self.batch_calculation = None;
                 self.section_profiles = None;
@@ -1001,13 +1001,13 @@ impl App {
                 ui.separator();
                 if ui
                     .add_enabled(
-                        self.test_parallel.has_calculation_report(&self.cam)
+                        self.cam_panel.has_calculation_report(&self.cam)
                             && self.batch_calculation.is_none(),
                         egui::Button::new("Último resumen CAM…"),
                     )
                     .clicked()
                 {
-                    self.test_parallel.open_calculation_report(&self.cam);
+                    self.cam_panel.open_calculation_report(&self.cam);
                     ui.close();
                 }
                 ui.separator();
@@ -1213,8 +1213,8 @@ impl App {
             self.message = "ERROR: Ya se esta calculando otra operacion".into();
             return;
         }
-        self.test_parallel.begin_report_group();
-        match test_parallel::TestParallelPanel::calculate_operation(
+        self.cam_panel.begin_report_group();
+        match strategies::calculate_operation(
             &mut self.cam,
             index,
             &mut self.project,
@@ -1285,7 +1285,7 @@ impl App {
             return;
         };
         batch.simulate_after = simulate_after;
-        self.test_parallel.begin_report_group();
+        self.cam_panel.begin_report_group();
         self.batch_calculation = Some(batch);
         self.continue_batch_calculation(ctx);
     }
@@ -1302,7 +1302,7 @@ impl App {
         batch.queued.retain(|&i| i <= index);
         batch.total = batch.queued.len();
         batch.simulate_operation = Some(index);
-        self.test_parallel.begin_report_group();
+        self.cam_panel.begin_report_group();
         self.batch_calculation = Some(batch);
         self.continue_batch_calculation(ctx);
     }
@@ -1356,7 +1356,7 @@ impl App {
                 batch.reused += 1;
                 continue;
             }
-            match test_parallel::TestParallelPanel::calculate_operation(
+            match strategies::calculate_operation(
                 &mut self.cam,
                 index,
                 &mut self.project,
@@ -1705,11 +1705,7 @@ impl App {
         let stock_geometry = stock_render::StockGeometry::from_project(&self.project)
             .map(|geometry| geometry.with_input_status(input_status));
         let marker_instances = self.project.model.as_ref().map_or_else(Vec::new, |model| {
-            test_parallel::TestParallelPanel::marker_instances_3d(
-                self.cam.results(),
-                model,
-                &self.project,
-            )
+            cam_panel::CamPanel::marker_instances_3d(self.cam.results(), model, &self.project)
         });
         let lod_enabled = self.options.dynamic_lod();
         let picking = self.pending_pick.take();
@@ -1835,7 +1831,7 @@ impl App {
             sections.paint(ui, rect, model, yaw, pitch, distance, pan, projection);
         }
         if let Some(model) = &self.project.model {
-            test_parallel::TestParallelPanel::paint(
+            cam_panel::CamPanel::paint(
                 self.cam.results(),
                 ui,
                 rect,
@@ -2049,7 +2045,7 @@ impl eframe::App for App {
         self.poll(ui.ctx());
         self.cam.sync_tools(&mut self.project, &self.tool_library);
         if let Some(index) = self.cam.poll(&mut self.project) {
-            self.test_parallel.result_published(
+            self.cam_panel.result_published(
                 &mut self.cam,
                 index,
                 &self.project,
@@ -2140,7 +2136,7 @@ impl eframe::App for App {
         }
         if let Some(index) = self.panels.take_report_operation() {
             if let Err(error) =
-                self.test_parallel
+                self.cam_panel
                     .open_operation_report(&self.cam, index, &self.project)
             {
                 self.message = format!("ERROR: {error}");
@@ -2258,8 +2254,7 @@ impl eframe::App for App {
             && self.pending_cam_command.is_none()
             && !self.ask_unsaved
         {
-            self.test_parallel
-                .show_calculation_report(&self.cam, ui.ctx());
+            self.cam_panel.show_calculation_report(&self.cam, ui.ctx());
         }
     }
 
