@@ -3,6 +3,7 @@ pub enum Selection {
     #[default]
     Model,
     Stock,
+    Workspace,
     Origin,
     Operations,
     Operation(usize),

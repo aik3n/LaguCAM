@@ -13,6 +13,7 @@ enum TreeIcon {
     Project,
     Model,
     Stock,
+    Workspace,
     Origin,
     Operations,
     Operation,
@@ -27,6 +28,8 @@ fn paint_tree_icon(ui: &egui::Ui, rect: egui::Rect, icon: TreeIcon, header: bool
     };
     let color = if selected {
         ui.visuals().selection.stroke.color
+    } else if matches!(icon, TreeIcon::Workspace) {
+        egui::Color32::from_rgb(50, 130, 235)
     } else {
         ui.visuals().widgets.inactive.fg_stroke.color
     };
@@ -34,6 +37,7 @@ fn paint_tree_icon(ui: &egui::Ui, rect: egui::Rect, icon: TreeIcon, header: bool
         TreeIcon::Project => crate::icons::FOLDER,
         TreeIcon::Model => crate::icons::BOX,
         TreeIcon::Stock => crate::icons::STOCK,
+        TreeIcon::Workspace => crate::icons::BOX,
         TreeIcon::Origin => crate::icons::ORIGIN,
         TreeIcon::Operations => crate::icons::LIST,
         TreeIcon::Operation => crate::icons::ROUTE,
@@ -233,6 +237,16 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
             .clicked()
             {
                 project.selection = Selection::Stock;
+            }
+            if icon_selectable_label(
+                ui,
+                project.selection == Selection::Workspace,
+                "Área de trabajo",
+                TreeIcon::Workspace,
+            )
+            .clicked()
+            {
+                project.selection = Selection::Workspace;
             }
             if icon_selectable_label(
                 ui,
@@ -649,6 +663,65 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
             } else {
                 ui.label("Abre un STL primero.");
             }
+        }
+        Selection::Workspace => {
+            ui.checkbox(&mut project.workspace.visible, "Mostrar área de trabajo");
+            ui.label(format!("Márgenes respecto al bruto ({})", units.symbol()));
+            let mut candidate = project.workspace;
+            let mut changed = false;
+            for (axis, label) in ["X", "Y"].iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{label}-"));
+                    changed |= units
+                        .drag_mm(
+                            ui,
+                            &mut candidate.margins[2 * axis],
+                            0.1,
+                            Some((0.0, f64::MAX)),
+                        )
+                        .changed();
+                    ui.label(format!("{label}+"));
+                    changed |= units
+                        .drag_mm(
+                            ui,
+                            &mut candidate.margins[2 * axis + 1],
+                            0.1,
+                            Some((0.0, f64::MAX)),
+                        )
+                        .changed();
+                });
+            }
+            if changed {
+                match candidate.validate() {
+                    Ok(()) => {
+                        project.workspace = candidate;
+                        error.clear();
+                    }
+                    Err(message) => *error = message.into(),
+                }
+            }
+            if let Some(stock) = &project.stock {
+                let rect = stock
+                    .max()
+                    .ok_or("Limites del bruto fuera del rango numerico")
+                    .and_then(|max| project.workspace.rectangle(stock.min, max));
+                match rect {
+                    Ok(rect) => {
+                        ui.label(format!(
+                            "Dimensiones: {} × {} {}",
+                            units.display(rect.max[0] - rect.min[0]),
+                            units.display(rect.max[1] - rect.min[1]),
+                            units.symbol(),
+                        ));
+                    }
+                    Err(message) => {
+                        ui.colored_label(egui::Color32::RED, message);
+                    }
+                }
+            } else {
+                ui.small("Sin bruto: el área se representará al disponer de él.");
+            }
+            ui.small("Solo visualización; no limita ni verifica movimientos CAM.");
         }
         Selection::Origin => {
             if let (Some(stock), Some(model)) = (&project.stock, &project.model) {

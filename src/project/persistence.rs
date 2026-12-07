@@ -11,6 +11,7 @@ use crate::{
         selection::Selection,
         stock::Stock,
         validate_clearance_mm,
+        workspace::Workspace,
     },
     stl::{Bounds, StlInfo},
 };
@@ -54,6 +55,8 @@ pub struct StlReference {
 #[serde(deny_unknown_fields)]
 pub struct ProjectState {
     pub stock: Option<SavedStock>,
+    #[serde(default, skip_serializing_if = "Workspace::is_default")]
+    pub workspace: Workspace,
     pub clearance_mm: f64,
     #[serde(default, skip_serializing_if = "ModelTransform::is_identity")]
     pub model_transform: ModelTransform,
@@ -121,6 +124,7 @@ impl ProjectState {
         let origin = &project.origin;
         Self {
             stock,
+            workspace: project.workspace,
             clearance_mm: project.clearance_mm,
             model_transform: project.model_transform,
             stock_display: SavedDisplay {
@@ -166,6 +170,7 @@ impl ProjectState {
 
     pub fn validate(&self, model_bounds: Option<Bounds>) -> Result<(), String> {
         self.model_transform.validate()?;
+        self.workspace.validate().map_err(str::to_owned)?;
         validate_clearance_mm(self.clearance_mm)?;
         // P1-M2: el mismo contrato transforma geometria en visor y CAM.
         if self.stock_display.opacity_percent > 100 {
@@ -237,6 +242,7 @@ impl ProjectState {
             project.loaded(name, info);
         }
         project.model_transform = self.model_transform;
+        project.workspace = self.workspace;
         project.clearance_mm = self.clearance_mm;
         if let Some(model) = &mut project.model {
             model.bounds = self.model_transform.transformed_bounds(&model.raw_bounds)?;
@@ -717,6 +723,43 @@ mod tests {
         ];
         project
     }
+    #[test]
+    fn workspace_roundtrip_and_legacy_default() {
+        let dir = workspace();
+        let file = dir.join("workspace.lagucam");
+        let mut project = Project::default();
+        let legacy = ProjectDocument::from_project(&project, None, &file).unwrap();
+        write_project(&file, &legacy).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert!(value["state"].get("workspace").is_none());
+        let restored = read_project(&file)
+            .unwrap()
+            .state
+            .restore(String::new(), None)
+            .unwrap();
+        assert_eq!(restored.workspace, Workspace::default());
+
+        project.workspace = Workspace {
+            margins: [1.25, 2.5, 3.75, 4.125],
+            visible: true,
+        };
+        let doc = ProjectDocument::from_project(&project, None, &file).unwrap();
+        write_project(&file, &doc).unwrap();
+        let restored = read_project(&file)
+            .unwrap()
+            .state
+            .restore(String::new(), None)
+            .unwrap();
+        assert_eq!(restored.workspace, project.workspace);
+        assert_ne!(ProjectState::capture(&project), legacy.state);
+
+        let mut invalid = serde_json::to_value(&doc).unwrap();
+        invalid["state"]["workspace"]["margins"][0] = serde_json::json!(-1.0);
+        fs::write(&file, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(read_project(&file).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn roundtrip_all_settings_and_exact_f64() {
         let dir = workspace();

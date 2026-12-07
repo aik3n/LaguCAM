@@ -10,6 +10,7 @@ pub mod origin;
 pub mod persistence;
 pub mod selection;
 pub mod stock;
+pub mod workspace;
 
 use crate::stl::StlInfo;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +32,7 @@ use operations::Operations;
 use origin::WorkOrigin;
 use selection::Selection;
 use stock::Stock;
+use workspace::Workspace;
 
 #[derive(Clone)]
 pub struct Project {
@@ -40,6 +42,7 @@ pub struct Project {
     pub model_transform: ModelTransform,
     pub stock: Option<Stock>,
     pub stock_display: StockDisplay,
+    pub workspace: Workspace,
     pub model_color: [u8; 3],
     pub origin: WorkOrigin,
     /// Despeje comun sobre max(Z superior del STL, Z superior del bruto).
@@ -56,6 +59,7 @@ impl Default for Project {
             model_transform: ModelTransform::default(),
             stock: None,
             stock_display: StockDisplay::default(),
+            workspace: Workspace::default(),
             model_color: [160, 180, 150],
             origin: WorkOrigin::default(),
             clearance_mm: DEFAULT_CLEARANCE_MM,
@@ -94,6 +98,11 @@ impl Project {
     }
 
     pub fn loaded(&mut self, name: String, info: StlInfo) {
+        // La primera importacion conserva la configuracion de un proyecto vacio.
+        // Abrir otro STL directamente inicia un nuevo montaje, como el bruto/origen.
+        if self.model.is_some() {
+            self.workspace = Workspace::default();
+        }
         self.model_session = NEXT_MODEL_SESSION.fetch_add(1, Ordering::Relaxed);
         let model = ModelReference::from_stl(name, info);
         self.stock = Some(Stock::from_bounds(&model.bounds));

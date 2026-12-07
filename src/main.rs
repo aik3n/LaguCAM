@@ -48,6 +48,7 @@ mod tools;
 mod tools_profile;
 mod tools_ui;
 mod work_units;
+mod workspace_render;
 
 use eframe::{egui, egui_glow, glow};
 use egui::mutex::Mutex;
@@ -170,6 +171,7 @@ impl NavigationBindings {
 struct App {
     renderer: Arc<Mutex<render::Render3d>>,
     stock_renderer: Arc<Mutex<stock_render::StockRenderer>>,
+    workspace_renderer: Arc<workspace_render::WorkspaceRenderer>,
     cam_marker_renderer: Arc<Mutex<cam_markers_3d::MarkerRenderer3d>>,
     project: project::Project,
     property_error: String,
@@ -240,6 +242,15 @@ impl App {
                 return Err(error);
             }
         };
+        let workspace_renderer = match workspace_render::WorkspaceRenderer::new(gl) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                marker_renderer.destroy(gl);
+                stock_renderer.destroy(gl);
+                mesh_renderer.destroy(gl);
+                return Err(error);
+            }
+        };
         // Biblioteca independiente de proyectos STL y ficheros .lagucam.
         let (tool_library, tool_library_path, tool_error) = match tools::storage::config_path() {
             Ok(path) => match tools::storage::load(&path) {
@@ -251,6 +262,7 @@ impl App {
         let mut app = Self {
             renderer: Arc::new(Mutex::new(mesh_renderer)),
             stock_renderer: Arc::new(Mutex::new(stock_renderer)),
+            workspace_renderer: Arc::new(workspace_renderer),
             cam_marker_renderer: Arc::new(Mutex::new(marker_renderer)),
             project: project::Project::default(),
             property_error: String::new(),
@@ -1697,6 +1709,8 @@ impl App {
             .unwrap_or(glam::Mat4::IDENTITY);
         let renderer = Arc::clone(&self.renderer);
         let stock_renderer = Arc::clone(&self.stock_renderer);
+        let workspace_renderer = Arc::clone(&self.workspace_renderer);
+        let workspace_geometry = workspace_render::WorkspaceGeometry::from_project(&self.project);
         let cam_marker_renderer = Arc::clone(&self.cam_marker_renderer);
         let (input_status, input_surface) = self.nc_playback_ui.operation_input_preview(
             &self.project,
@@ -1792,6 +1806,16 @@ impl App {
                     );
                     *pick_result.lock() = Some(hit);
                     pick_ctx.request_repaint();
+                }
+                // El plano es un overlay independiente; no altera picking ni la malla.
+                if let Some(geometry) = &workspace_geometry {
+                    workspace_renderer.paint(
+                        painter.gl(),
+                        geometry,
+                        navigation::view_projection_mode(
+                            yaw, pitch, distance, aspect, pan, projection,
+                        ),
+                    );
                 }
                 // El STL ya ha escrito el depth buffer. No se modifica su importador.
                 stock_renderer.lock().paint(
@@ -2268,6 +2292,7 @@ impl eframe::App for App {
         if let Some(gl) = gl {
             self.nc_playback_ui.destroy_scene_gl(gl);
             self.cam_marker_renderer.lock().destroy(gl);
+            self.workspace_renderer.destroy(gl);
             self.stock_renderer.lock().destroy(gl);
             self.renderer.lock().destroy(gl);
         }
