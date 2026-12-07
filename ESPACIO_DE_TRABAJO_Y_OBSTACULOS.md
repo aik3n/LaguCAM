@@ -1,166 +1,57 @@
-# LaguCAM — Espacio de trabajo y obstáculos
+# LaguCAM — Área de trabajo y obstáculos
 
-**Estado:** propuesta de diseño acordada en concepto; implementación aplazada.  
-**Fecha:** 2026-12-07.  
-**Referencia de desarrollo:** v0.1.211 (`c48a769842a98355745f473ed060868ba9ca57cf`).  
-**Ubicación propuesta:** `docs/ESPACIO_DE_TRABAJO_Y_OBSTACULOS.md`.
+**Estado vigente:** área XY y obstáculos editables, persistentes y visualizados; manipulador de traslación XYZ incorporado, pendiente de validación local. Las restricciones CAM/NC son trabajos posteriores. No se acredita detección de colisiones ni seguridad de máquina.
 
-## 1. Objetivo
+## 1. Objetivo y responsabilidades
 
-Introducir un espacio de trabajo configurable, independiente del bruto y del modelo STL, y permitir definir obstáculos mediante cajas rectangulares que representen de forma simplificada amarres, pinzas, mordazas, topes y otros elementos del montaje.
+Definir el montaje de mecanizado con geometría simple, sin convertir LaguCAM en un CAD. El STL es el objetivo de mecanizado; el bruto es el material inicial; el área de mecanizado pertenece a cada operación. El área de trabajo y los obstáculos son configuraciones globales del proyecto. Los recorridos y límites físicos de máquina son independientes.
 
-El objetivo es proporcionar restricciones geométricas comunes a todas las estrategias CAM y al planificador de movimientos, sin convertir LaguCAM en un CAD ni desarrollar un sistema de modelado de utillajes.
+El montaje toma como referencia la esquina mínima del bruto, `(Xmin, Ymin, Zmin)` en coordenadas físicas del proyecto. El origen CNC no es esta referencia y no desplaza el montaje. No se alteran STL ni bruto al editar el montaje.
 
-La funcionalidad se desarrollará en dos fases, **cuando la estrategia de desbaste esté suficientemente avanzada**. Este documento no autoriza cambios de código ni altera la prioridad de desarrollo vigente.
+## 2. Área de trabajo
 
-## 2. Conceptos y responsabilidades
-
-| Concepto | Significado | Ámbito |
-| --- | --- | --- |
-| Modelo STL | Geometría objetivo que se pretende mecanizar. | Proyecto |
-| Bruto | Volumen inicial de material disponible. | Proyecto |
-| Área de mecanizado | Región que una operación pretende mecanizar. | Operación |
-| Espacio de trabajo | Dominio geométrico permitido para los movimientos planificados. | Proyecto |
-| Obstáculo | Volumen físico fijo que debe evitar la herramienta. | Proyecto |
-| Recorridos físicos de máquina | Límites de los ejes respecto al sistema de coordenadas de máquina. | Configuración de máquina; concepto independiente |
-
-El espacio de trabajo no se deduce permanentemente del bruto. Puede ser mayor, menor o estar desplazado respecto a él. El bruto no se recorta ni cambia de dimensiones al editar el espacio de trabajo. Los obstáculos tampoco forman parte del material mecanizable.
-
-El espacio de trabajo es una restricción de planificación; no constituye por sí solo una certificación de seguridad de máquina.
-
-## 3. Fase 1 — Definir el espacio de trabajo
-
-### 3.1. Geometría
-
-Una única caja rectangular alineada con los ejes del sistema físico de referencia del proyecto (AABB). No se necesitan rotaciones ni geometrías arbitrarias.
-
-Datos mínimos:
-
-- Posición de la esquina de coordenadas mínimas: X, Y, Z.
-- Dimensiones positivas: longitud X, anchura Y, altura Z.
-- Estado de habilitación de la restricción.
-- Estado de visibilidad en el visor, independiente de su habilitación.
-
-Representación interna propuesta: `min: [f64; 3]` y `max: [f64; 3]`, con coordenadas finitas y `max > min` por eje. La interfaz puede mostrar posición y dimensiones en las unidades de trabajo habituales; internamente se mantienen milímetros y `f64`.
-
-Los límites Z deben permitir representar tanto el mecanizado como las aproximaciones, retiradas y enlaces elevados. No elevar automáticamente la Z de seguridad si ello infringe el espacio permitido.
-
-### 3.2. Interfaz
-
-Añadir el nodo **Área de trabajo** al árbol de proyecto, al mismo nivel que el bruto y el modelo.
-
-- Crear o configurar el espacio de trabajo desde el árbol.
-- Editar posición y dimensiones numéricamente.
-- Mostrarlo como caja azul translúcida, preferiblemente con aristas visibles y sin ocultar el modelo ni el bruto.
-- Permitir mostrar/ocultar su representación sin desactivar las restricciones CAM.
-- Opcionalmente, ofrecer una inicialización a partir del bruto con márgenes configurables. Esta acción sería una copia puntual, no una dependencia permanente.
-
-La creación y edición deben ser sencillas y coherentes con los controles actuales de LaguCAM. No se requiere un manipulador gráfico para la caja de trabajo en esta primera fase.
-
-### 3.3. Integración CAM
-
-El espacio de trabajo debe estar disponible mediante un contrato común, independiente de las estrategias.
-
-- Las estrategias lo utilizan para limitar dominios, entradas, retiradas y movimientos internos.
-- El planificador comprueba enlaces entre operaciones, incluidos movimientos rápidos.
-- La validación comprueba segmentos completos; no basta con que sus extremos sean admisibles cuando existen obstáculos.
-- Si una operación no puede generar una trayectoria válida, informar del motivo. No recortar movimientos arbitrariamente, omitir cortes sin diagnóstico ni publicar como válida una trayectoria que incumpla las restricciones.
-- No modificar la geometría del STL, el bruto, el postprocesador ni el núcleo Heightfield por el mero hecho de definir este espacio.
-
-**Decisión pendiente antes de implementar:** concretar si las fronteras de la caja limitan la punta/eje de referencia de la herramienta o la envolvente cortante completa. Son semánticas distintas. Se propone que el contrato represente explícitamente la elegida, sin aplicar márgenes implícitos ni confundirla con los recorridos de los ejes de máquina. Para un volumen físico que no debe ser invadido, se debe considerar el volumen de la herramienta, no únicamente su centro.
-
-### 3.4. Criterios de aceptación
-
-- El espacio puede definirse, editarse, visualizarse y persistirse sin alterar el bruto.
-- Cambiar el cero de trabajo no desplaza físicamente el espacio.
-- Mostrar u ocultar la caja no afecta a los resultados CAM.
-- Se detectan límites incompatibles con aproximaciones, retiradas y enlaces.
-- Una restricción activa invalida los resultados afectados y evita su uso como resultados vigentes.
-- Con la restricción deshabilitada, se conserva el comportamiento anterior.
-
-## 4. Fase 2 — Crear y gestionar obstáculos
-
-### 4.1. Geometría admitida
-
-Exclusivamente cajas rectangulares alineadas con los ejes (AABB). No se implementarán cilindros, rotaciones, polígonos, extrusiones, importación STL/DXF/SVG ni herramientas de modelado CAD.
-
-Una mordaza de forma compleja puede aproximarse conservadoramente mediante varias cajas. El usuario es responsable de definir volúmenes que cubran los elementos físicos reales.
-
-Cada obstáculo tendrá, como mínimo:
-
-| Campo | Descripción |
-| --- | --- |
-| Identificador estable | Identidad independiente del nombre y posición en el árbol. |
-| Nombre | Por ejemplo, «Mordaza izquierda». |
-| Posición XYZ | Esquina de coordenadas mínimas. |
-| Dimensiones XYZ | Longitud, anchura y altura positivas. |
-| Visibilidad | Control exclusivamente gráfico. |
-
-La geometría se guardará como dos vectores XYZ en `f64`. No se necesita una malla STL por obstáculo. La superposición de cajas se permite: representa la unión de sus volúmenes prohibidos.
-
-Se propone que todos los obstáculos existentes actúen como restricciones cuando esta funcionalidad esté habilitada. Si en el futuro se añade una propiedad de activación por obstáculo, deberá distinguirse claramente de su visibilidad. Ocultar una mordaza nunca debe desactivar su comprobación.
-
-### 4.2. Árbol de proyecto
+`src/project/workspace.rs`: `Workspace { margins: [f64; 4], visible: bool }`, márgenes exteriores finitos y no negativos en milímetros, orden X−, X+, Y−, Y+. Se resuelve con los límites físicos actuales del bruto:
 
 ```text
-Proyecto
-├── Modelo STL
-├── Bruto
-├── Área de trabajo                 [azul]
-│   ├── Mordaza izquierda           [rojo]
-│   ├── Pinza frontal               [rojo]
-│   └── Tope trasero                 [rojo]
-└── Operaciones
-    ├── Desbaste
-    └── Acabado
+xmin = bruto.xmin - margen X−
+xmax = bruto.xmax + margen X+
+ymin = bruto.ymin - margen Y−
+ymax = bruto.ymax + margen Y+
+z    = bruto.zmin
 ```
 
-Menú contextual del área de trabajo: **Crear obstáculo**.
+Es un rectángulo 2D XY, **no una caja con altura Z**. No tiene centro, posición, dimensiones ni desplazamiento Z almacenados. Se actualiza al cambiar el bruto, sin botón de ajuste, eventos de sincronización ni geometría persistida redundante. Su Z solo sitúa la representación gráfica; no limita alturas de trayectoria.
 
-Acciones sobre un obstáculo: seleccionar, renombrar, duplicar, mostrar/ocultar y eliminar. Al crearlo, seleccionarlo y mostrar sus propiedades para que el usuario pueda ajustar posición y dimensiones.
+El nodo Área de trabajo existe en el árbol del proyecto. Sus propiedades permiten editar los cuatro márgenes en unidades de presentación y mostrar/ocultar el plano azul translúcido. Sin bruto no se representa; por defecto los márgenes son cero y la visibilidad está desactivada. La visibilidad no es una política de activación CAM.
 
-La posición y dimensiones iniciales de una caja nueva se decidirán al implementar la interfaz. Deben ser explícitas, visibles y fáciles de modificar; no se presupone que una caja recién creada represente un amarre real válido.
+## 3. Obstáculos
 
-### 4.3. Editor numérico y manipulación gráfica
+`src/project/obstacle.rs`: cajas alineadas con los ejes, con UUID estable, nombre, offset XYZ respecto a la esquina mínima del bruto, dimensiones XYZ positivas y visibilidad individual. Los offsets finitos pueden ser negativos. Se guarda la geometría en milímetros (`f64`); los límites físicos se resuelven mediante `min = stock_min + offset`, `max = min + size`. No se guarda una segunda posición absoluta.
 
-La edición numérica permitirá introducir X, Y, Z y las tres dimensiones con precisión. Será la referencia para ajustes exactos.
+- Al desplazar el bruto, las cajas lo acompañan. Al redimensionarlo conservan offsets y tamaños; no se escalan ni se anclan a caras individuales. Si cambia la esquina mínima, cambia su posición física.
+- Cambiar márgenes, ocultar el área o cambiar el cero CNC no altera las cajas. Se permiten cajas superpuestas, sobre el bruto o fuera del rectángulo XY.
+- La colección de obstáculos es independiente de `Workspace` en `Project`; su agrupación bajo Área de trabajo es organizativa. El menú contextual crea cajas, y cada caja permite seleccionar, renombrar, duplicar, eliminar y mostrar/ocultar. El nuevo obstáculo parte de offset cero y tamaño 20 × 20 × 10 mm, valores editables, no un amarre físicamente validado.
+- Se representan en rojo translúcido, con resaltado del seleccionado, mediante los shaders y buffers de `workspace_render.rs`. Doce triángulos y doce aristas por caja, sin BVH ni Heightfield de obstáculos.
 
-Al seleccionar una caja en el árbol o en el visor, resaltarla y mostrar un manipulador 3D de traslación (*Transform Gizmo*):
+La persistencia conserva márgenes, offsets, tamaños, nombres, UUID y visibilidad. Los proyectos anteriores sin estos campos conservan la configuración por defecto. No hay un modo de anclaje fijo a máquina; si aparece una necesidad real se evaluará aparte.
 
-```text
-                     Z (azul)
-                     ↑
-                     │
-              Y ↙    ● ─────→ X
-             (verde)        (rojo)
-                  [caja seleccionada]
-```
+## 4. Selección y edición en visor
 
-- Arrastrar una flecha desplaza la caja exclusivamente en ese eje.
-- No se permite rotación; la caja permanece alineada con los ejes.
-- La posición numérica se actualiza durante el arrastre.
-- La selección y el arrastre no deben interferir con orbitar, desplazar o ampliar la cámara.
-- Durante el arrastre se usa un estado provisional; confirmar al soltar el ratón y permitir cancelar la edición, restaurando la posición original.
-- No recalcular CAM por cada evento del ratón. Invalidar una vez al confirmar una modificación geométrica efectiva. Mientras exista una edición provisional, impedir usar resultados obsoletos para exportación o cálculo dependiente, o mantener explícitamente la geometría confirmada como única entrada de cálculo.
-- Cambiar la cámara no modifica la caja.
+Seleccionar exclusivamente desde el árbol. La posición y las dimensiones se editan numéricamente en propiedades. No seleccionar cajas haciendo clic sobre la escena; conservar la interacción existente del pivote y del origen CNC.
 
-La selección puede resolverse mediante intersección rayo–AABB, y el arrastre mediante proyección del ratón sobre el eje seleccionado. Es necesario tratar las vistas en las que un eje es casi paralelo a la dirección de cámara. Priorizar una interacción estable frente a incorporar múltiples modos de manipulación.
+El manipulador XYZ se muestra solo para el obstáculo seleccionado y visible, en la esquina mínima (origen físico de la caja). Se dibuja como overlay de egui con flechas de longitud constante en puntos de pantalla, alineadas con los ejes físicos, no los del cero CNC. El desplazamiento se resuelve con la proyección exacta de la recta del eje; tanto en perspectiva como en ortográfica. Los ejes con proyección inferior al 12 % de la más fuerte no se muestran; girar la cámara o editar numéricamente para moverlos. No hay picking de cajas ni redimensionamiento gráfico, rotación, snap o CAD. El overlay no está sujeto a la profundidad del STL y se recorta al visor.
 
-El ajuste a incrementos (*snap*) puede añadirse si resulta útil. Redimensionar arrastrando caras queda aplazado: las dimensiones se editan numéricamente.
+Pulsar una flecha captura el gesto antes de que pueda iniciar órbita; la cámara queda estable durante el arrastre. Solo cambia el offset del eje elegido, en mm internos y referido al mínimo del bruto. La edición actualiza el dato existente para que el panel muestre su valor; soltar confirma, Escape revierte el offset inicial y conserva la captura hasta soltar. Se identifica el obstáculo por UUID y sesión; un cambio incompatible de vista, selección o montaje cancela, sin sobrescribir una edición externa del offset. Guardar o iniciar una acción de archivo cancela primero el arrastre. La fase descriptiva no utiliza el montaje en CAM, por lo que no invalida trayectorias. Cuando se integre CAM será necesario mantener la geometría confirmada como entrada de cálculo y controlar la edición provisional.
 
-### 4.4. Representación visual
+Pendiente de validación local: selección solo desde el árbol, arrastre X/Y/Z en ambas proyecciones, vistas axiales, tamaño visual constante, Escape, navegación tras soltar y guardado. No es una comprobación de colisiones.
 
-- Espacio de trabajo: azul translúcido, aristas azules.
-- Obstáculos: rojo, con resaltado del seleccionado.
-- Bruto y STL: conservar su representación actual.
-- Visibilidad independiente de la validez CAM.
-- Reutilizar el renderizado de primitivas del visor cuando resulte adecuado; no incorporar un motor CAD ni una segunda escena geométrica.
+## 5. Restricciones CAM y NC (pendientes, no implementadas)
 
-### 4.5. Protección geométrica e integración de trayectorias
+El rectángulo de trabajo y las AABB físicas resueltas se podrán suministrar por un contrato común de entrada, sin que cada estrategia acceda a la interfaz o al proyecto completo. Las estrategias y el planificador deberán usar la misma semántica y comprobar segmentos completos, incluidos aproximaciones, retiradas y enlaces rápidos. El área no es el material protegido P ni el dominio del campo de contacto STL. La sección de un obstáculo depende de su altura; no extrapolar la monotonía de contacto del STL a cajas de altura finita.
 
-La caja física del obstáculo no es directamente la región prohibida para el centro de la fresa. Es necesario considerar el volumen de la herramienta y una holgura definida.
+Antes de integrar, acordar si los límites XY afectan al eje/punta de la herramienta o a su envolvente, cómo se habilitan y cuál es la holgura. No utilizar la visibilidad como desactivación de una restricción: ocultar una mordaza no debe permitir atravesarla. No imponer una frontera Z por el plano visual.
 
-Para una primera implementación se propone envolver la parte de herramienta representada mediante un cilindro conservador de radio `R` y longitud axial `L`, medidos desde la punta hacia Z positiva. Con holgura no negativa `s`, puede transformarse cada obstáculo en una AABB prohibida para la posición de la punta:
+Como candidato inicial, representar la parte nominal de herramienta mediante un cilindro de radio R y longitud axial L desde la punta hacia Z positiva. Con holgura no negativa s, una caja expandida conservadora para el punto de referencia es:
 
 ```text
 X prohibida = [xmin - R - s, xmax + R + s]
@@ -168,112 +59,14 @@ Y prohibida = [ymin - R - s, ymax + R + s]
 Z prohibida = [zmin - L - s, zmax + s]
 ```
 
-La intersección entre un segmento de trayectoria y esa caja expandida constituye una comprobación conservadora para el cilindro representado, no una comprobación exacta de todo el conjunto de herramienta. La expansión rectangular es deliberadamente más restrictiva en las esquinas que la expansión por disco.
+La intersección segmento–AABB expandida sería una comprobación suficiente para evitar ese cilindro, más restrictiva en esquinas. No es una comprobación exacta del conjunto completo. Definir política de contacto (no considerar tangencia física como separación) y utilizar dimensiones nominales, no sobrematerial. Verificar el NC final tras transformaciones y redondeo; no sustituir la verificación por la admisibilidad de la trayectoria neutral. Detectar/rechazar una colisión y encontrar una ruta alternativa son problemas diferentes. Incorporar diagnóstico y después evasión de forma incremental, sin recortar trayectorias u omitir cortes sin explicación.
 
-- La holgura y el tratamiento del contacto con la frontera se definirán expresamente. En obstáculos físicos, no admitir contacto tangencial como separación suficiente.
-- Utilizar dimensiones nominales de la herramienta efectiva, no su diámetro inflado por el sobrematerial CAM. El sobrematerial y la holgura de obstáculos son conceptos independientes.
-- Considerar Z: una pinza no prohíbe necesariamente toda su proyección XY si la herramienta pasa por encima con separación suficiente.
-- Comprobar el segmento completo (intersección segmento–AABB mediante intervalos por eje), tanto en corte como en rápidos, aproximaciones, retiradas y enlaces entre operaciones.
-- Usar las mismas restricciones en generación y validación, sin duplicar la matemática de colisiones en cada estrategia.
-- El NC definitivo debe respetar las restricciones tras la conversión de coordenadas y el redondeo del post; una trayectoria neutral admisible no basta para garantizar que el NC lo sea.
+La procedencia futura incluirá restricciones efectivas, herramienta y holgura. Un cambio geométrico deberá invalidar resultados afectados y trabajos activos incompatibles, también NC y material derivados; seleccionar, renombrar u ocultar no los invalidará. No reconstruir BVH/Z-grid del STL por mover una caja. Hasta esa integración, el montaje es descriptivo y editarlo no invalida CAM.
 
-La primera integración puede rechazar y diagnosticar trayectorias incompatibles. **Detectar una colisión y encontrar automáticamente una ruta alternativa son problemas diferentes.** La evasión automática se incorporará de forma incremental en las estrategias y el planificador cuando exista una solución validada; no se presupone un planificador universal de colisiones.
+## 6. Rendimiento y validación
 
-Si la envolvente implementada no incluye mango, portaherramientas, husillo o fijaciones no modeladas, comunicar esa limitación. No presentar la protección nominal como verificación integral de seguridad física.
+La geometría de cada obstáculo ocupa seis `f64` (48 bytes, excluyendo metadatos, contenedor y render). 20 cajas tienen 240 triángulos. El gizmo solo proyecta los tres ejes del obstáculo seleccionado; no consulta la malla ni otras cajas. Para futuras restricciones, N segmentos y K cajas implican hasta N × K pruebas de intervalos por eje; precalcular expansiones por herramienta, filtrar rangos y reutilizar las cajas relevantes por nivel Z sin omitir movimientos inclinados o verticales. No introducir GPU, rejillas ni BVH sin evidencia. Medir tiempos y memoria, con y sin cajas, por separado de la búsqueda de rutas alternativas.
 
-### 4.6. Criterios de aceptación
+Validar la persistencia, el desplazamiento relativo, los límites inválidos, la independencia del origen y visibilidad, el manipulador y la navegación. En la fase CAM, probar cruces con extremos exteriores, tangencias, movimientos elevados/verticales, radio y longitud de herramienta, cajas superpuestas, cambios de montaje durante cálculo y redondeo NC. Los proyectos sin restricciones efectivas deben conservar su comportamiento de referencia.
 
-- Crear, seleccionar, duplicar, renombrar, ocultar y eliminar cajas desde el árbol.
-- Seleccionar una caja visible desde el visor y desplazarla de forma estable por X/Y/Z.
-- Confirmar o cancelar el arrastre sin alterar otras cajas ni el bruto.
-- Conservar exactamente posición y dimensiones tras guardar y recuperar el proyecto.
-- Detectar cruces de cajas aunque ambos extremos del segmento estén fuera de ellas.
-- Diferenciar movimientos que atraviesan una caja de aquellos que pasan por encima con holgura.
-- Comprobar la influencia del radio y longitud de la herramienta y los límites del espacio de trabajo.
-- Ocultar una caja no elimina su restricción.
-- No publicar trayectorias incompatibles como válidas ni exportar resultados invalidados.
-- Sin obstáculos, conservar el comportamiento y rendimiento de referencia de las estrategias.
-
-## 5. Recursos y rendimiento
-
-### Memoria
-
-Una AABB contiene seis valores `f64`: 48 bytes de geometría, sin contar nombre, identificador, capacidad del contenedor ni estructuras gráficas.
-
-| Número de obstáculos | Geometría almacenada |
-| ---: | ---: |
-| 1 | 48 B |
-| 10 | 480 B |
-| 100 | 4.69 KiB |
-| 1 000 | 46.88 KiB |
-
-Una caja se puede representar con 12 triángulos; 20 cajas requerirían 240 triángulos, sin contar aristas ni manipuladores. El coste gráfico esperado es reducido respecto a un STL típico, pero se verificará con el visor real.
-
-### Cálculo
-
-Con `N` segmentos y `K` obstáculos, una comprobación directa requiere hasta `N × K` pruebas segmento–AABB. Un millón de segmentos y diez obstáculos supondrían hasta diez millones de pruebas sencillas, no diez millones de consultas STL.
-
-Optimizaciones iniciales de bajo coste:
-
-- Precalcular las cajas expandidas para cada herramienta efectiva y margen.
-- Descartar rápidamente cajas que no afectan al rango espacial del segmento.
-- En desbaste por niveles Z, reutilizar la lista de obstáculos relevantes para cada capa horizontal, sin omitir la comprobación específica de movimientos verticales o inclinados.
-- No construir BVH de obstáculos ni recurrir a vóxeles, GPU o Heightfield para las cajas salvo necesidad demostrada.
-
-No se fija un tiempo de ejecución sin mediciones. Comparar la misma operación con cero, cuatro, diez y veinte cajas, registrando tiempo de planificación, validación, número de comprobaciones y RAM. Medir también el coste de buscar rutas alternativas por separado: puede ser mucho mayor que el de detectar intersecciones.
-
-## 6. Arquitectura, coordenadas y persistencia
-
-- El espacio y los obstáculos pertenecen al proyecto/montaje, no a una estrategia ni al modelo STL importado.
-- Guardar coordenadas físicas en una referencia común del proyecto. Cambiar el cero CNC solo modifica la representación en coordenadas de trabajo; no mueve el montaje. No aplicar automáticamente una transformación del STL a los amarres.
-- Antes de implementar, comprobar las convenciones de coordenadas de `Project`, `WorkFrame` y el visor. No introducir un segundo sistema de referencia incompatible.
-- La persistencia en `.lagucam` debe usar datos simples y validados. Decidir la adaptación del formato vigente al iniciar el trabajo; los proyectos sin la nueva configuración deben conservar su comportamiento anterior.
-- Incluir las restricciones efectivas en la procedencia CAM. Cambiar geometría, holgura o política de límites invalida los resultados afectados y los trabajos activos incompatibles; renombrar, seleccionar u ocultar no los invalida.
-- Invalidar también NC y material simulado derivados de trayectorias que hayan dejado de ser vigentes, reutilizando los mecanismos existentes.
-- La geometría objetivo BVH/Z-grid no necesita reconstruirse únicamente porque se haya movido una mordaza. Mantener separada su identidad de la identidad de las restricciones de montaje.
-- Compartir el contrato de restricciones entre estrategias, planificador y validación. Evitar comprobaciones divergentes en cada estrategia.
-- Mantener la edición gráfica independiente del núcleo matemático y de los trabajadores CAM.
-
-## 7. Validación técnica
-
-Añadir pruebas pequeñas y deterministas para:
-
-| Caso | Resultado esperado |
-| --- | --- |
-| Caja con tamaño nulo, negativo o coordenadas no finitas | Rechazo explícito. |
-| Trayectoria que atraviesa una caja con extremos exteriores | Intersección detectada. |
-| Trayectoria tangente a un obstáculo expandido | Aplicación consistente de la política de contacto. |
-| Trayectoria elevada sobre una mordaza | Admisible si toda la envolvente representada mantiene la holgura. |
-| Fresa grande frente a una fresa pequeña | Cambia la región prohibida de forma coherente. |
-| Movimiento vertical junto a una caja | Se comprueba la longitud axial representada. |
-| Dos cajas superpuestas | Protección de la unión de ambas. |
-| Cambio del cero de trabajo | Misma geometría física y mismas restricciones. |
-| Cambio del modelo STL | Los amarres mantienen su posición salvo edición explícita. |
-| Obstáculo movido durante un cálculo | No se publica un resultado incompatible con la configuración confirmada. |
-| Obstáculo oculto | Misma restricción geométrica. |
-| NC redondeado en proximidad a una frontera | No aceptar una invasión introducida por el redondeo. |
-| Proyecto sin restricciones | Equivalencia funcional con el comportamiento previo. |
-
-Completar con pruebas de interfaz de selección y arrastre desde distintas orientaciones de cámara, cancelación de edición y guardado/apertura. Las pruebas de dominio no sustituyen la comprobación del montaje y la ejecución segura en una máquina real.
-
-## 8. Alcance excluido y decisiones pendientes
-
-**Excluido de esta funcionalidad:** modelado CAD libre, importación de geometrías de amarre, rotación de obstáculos, simulación física, colisión integral de portaherramientas y máquina, cinemáticas multieje, optimización GPU y redimensionamiento gráfico avanzado. Tampoco se requiere implementar Rest Machining para editar y comprobar cajas.
-
-**Pendiente de acordar al retomar el desarrollo:**
-
-1. Semántica exacta de la frontera del espacio de trabajo (referencia de herramienta o envolvente).
-2. Valores iniciales, edición de márgenes y comportamiento de habilitación.
-3. Envolvente nominal de herramienta que se protegerá y valor/política de holgura.
-4. Nivel de integración inicial con estrategias y NC: detección, diagnóstico y, posteriormente, evasión de obstáculos.
-5. Detalles de persistencia y del manipulador según el código vigente del visor.
-
-## 9. Plan de incorporación
-
-**Fase 1:** datos, persistencia, nodo del árbol, visualización azul, edición numérica y contrato/validación del espacio de trabajo.
-
-**Fase 2:** datos y persistencia de obstáculos, árbol y propiedades, representación roja, selección y manipulador XYZ, comprobaciones geométricas e integración incremental con las estrategias y los enlaces.
-
-Cada fase debe descomponerse en tareas concretas, verificables y sin refactorizaciones generales innecesarias. Antes de empezar, revisar el commit vigente, `AGENTS.md`, `docs/CONTEXTO.md` y `docs/RESPONSABILIDADES_CAM_NC.md`; acordar el alcance de cada iteración y aplicar el procedimiento habitual de parches autocontenidos con `-CheckOnly`, compilación, pruebas y consolidación mediante Git por el usuario.
-
-**Prioridad actual:** continuar el desarrollo de las estrategias CAM. Este diseño queda reservado para una fase posterior, sin iniciar su implementación ahora.
+**Excluido:** CAD libre, importación de utillajes, rotación, simulación física y colisión integral de portaherramientas, husillo y máquina. La seguridad física sigue siendo responsabilidad del operador conforme a `docs/RESPONSABILIDADES_CAM_NC.md`.

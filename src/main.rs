@@ -20,6 +20,7 @@ mod nc_playback_ui;
 mod nc_scene_gl;
 mod nc_tool_link;
 mod nc_tool_overlay;
+mod obstacle_gizmo;
 mod operation_editor;
 mod options;
 mod overlay;
@@ -217,6 +218,7 @@ struct App {
     pick_result: PickMailbox,
     orbit_pivot: Option<glam::Vec3>,
     pivot_press: PivotPress,
+    obstacle_gizmo: obstacle_gizmo::ObstacleGizmo,
     navigation_bindings: NavigationBindings,
     panels: panel_layout::PanelLayout,
     options: options::Options,
@@ -310,6 +312,7 @@ impl App {
             pick_result: Arc::new(Mutex::new(None)),
             orbit_pivot: None,
             pivot_press: PivotPress::default(),
+            obstacle_gizmo: obstacle_gizmo::ObstacleGizmo::default(),
             navigation_bindings: NavigationBindings::default(),
             panels: panel_layout::PanelLayout::load(),
             options: options::Options::load(&cc.egui_ctx),
@@ -620,6 +623,7 @@ impl App {
     }
 
     fn request_action(&mut self, action: FileAction, ctx: egui::Context) {
+        self.obstacle_gizmo.cancel(&mut self.project);
         if self.busy() {
             return;
         }
@@ -663,6 +667,7 @@ impl App {
     }
 
     fn save_project(&mut self, save_as: bool) -> bool {
+        self.obstacle_gizmo.cancel(&mut self.project);
         if self.busy() {
             self.message = "ERROR: espera a que finalice la importación STL".into();
             return false;
@@ -1591,6 +1596,7 @@ impl App {
         self.pivot_press.sync_held(bindings.orbit_down(ui.ctx()));
         let size = ui.available_size();
         if size.x <= 5.0 || size.y <= 5.0 {
+            self.obstacle_gizmo.cancel(&mut self.project);
             return;
         }
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
@@ -1628,7 +1634,27 @@ impl App {
         // si el mismo gesto se transforma en arrastre.
         // V3D-05: el pivote sigue el puntero tambien al editar Origen CNC.
         // El clic sin arrastre en un marcador rojo sigue gestionado por overlay::paint.
-        if bindings.orbit_pressed(ui.ctx())
+        // El gizmo intercepta solo la pulsacion sobre una de sus flechas.
+        let gizmo_mvp = navigation::view_projection_mode(
+            self.yaw,
+            self.pitch,
+            self.distance,
+            rect.width() / rect.height(),
+            self.pan,
+            self.projection,
+        );
+        let gizmo_enabled = !self.busy();
+        let gizmo_blocks_navigation = self.obstacle_gizmo.update(
+            ui,
+            &mut self.project,
+            rect,
+            gizmo_mvp,
+            bindings.orbit,
+            response.hovered() && !over_projection_control && !over_nav_cube,
+            gizmo_enabled,
+        );
+        if !gizmo_blocks_navigation
+            && bindings.orbit_pressed(ui.ctx())
             && response.hovered()
             && !over_projection_control
             && !over_nav_cube
@@ -1642,7 +1668,7 @@ impl App {
             self.pivot_press.start();
             ui.ctx().request_repaint();
         }
-        if !over_nav_cube && bindings.orbit_dragged(&response) {
+        if !gizmo_blocks_navigation && !over_nav_cube && bindings.orbit_dragged(&response) {
             // La seleccion mediante GL termina antes de ejecutar el arrastre.
             // La primera fraccion de movimiento no se pierde ni usa el pivote viejo.
             if let Some(drag) = self.pivot_press.motion(response.drag_motion()) {
@@ -1650,7 +1676,7 @@ impl App {
             }
             ui.ctx().request_repaint();
         }
-        if !over_nav_cube && bindings.pan_dragged(&response) {
+        if !gizmo_blocks_navigation && !over_nav_cube && bindings.pan_dragged(&response) {
             let drag = response.drag_motion();
             // Usar la misma base que la proyeccion y el zoom:
             // Z x direccion se anula en una vista superior exacta.
@@ -1660,7 +1686,11 @@ impl App {
             self.pan += (-right * drag.x + up * drag.y) * units;
             ui.ctx().request_repaint();
         }
-        if response.hovered() && !over_projection_control && !over_nav_cube {
+        if !gizmo_blocks_navigation
+            && response.hovered()
+            && !over_projection_control
+            && !over_nav_cube
+        {
             let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
             if scroll.is_finite() && scroll != 0.0 {
                 let old_zoom = self.distance;
@@ -1850,7 +1880,7 @@ impl App {
                 pan,
                 projection,
             },
-            response.clicked() && !over_nav_cube,
+            !gizmo_blocks_navigation && response.clicked() && !over_nav_cube,
             response.hover_pos(),
         );
         if self.project.model_transform.is_identity()
@@ -1958,7 +1988,21 @@ impl App {
                 })),
             });
         }
-        if self.pivot_press.marker_visible()
+        if gizmo_enabled {
+            self.obstacle_gizmo.paint(
+                ui,
+                &self.project,
+                rect,
+                mount_mvp,
+                if over_projection_control || over_nav_cube {
+                    None
+                } else {
+                    response.hover_pos()
+                },
+            );
+        }
+        if !gizmo_blocks_navigation
+            && self.pivot_press.marker_visible()
             && let Some(pivot) = self.orbit_pivot
         {
             // El indicador marca el punto REAL seleccionado, no el centro de pantalla.
@@ -2011,7 +2055,7 @@ impl App {
                 yaw,
                 pitch,
                 response.hover_pos(),
-                response.clicked(),
+                !gizmo_blocks_navigation && response.clicked(),
             )
         {
             self.cube_view(target);
@@ -2063,7 +2107,10 @@ impl App {
                 let button = egui::Button::new(egui::RichText::new(label).color(text_color))
                     .fill(fill)
                     .stroke(egui::Stroke::new(1.0, border));
-                if ui.place(segment_rect, button).on_hover_text(help).clicked() && !active {
+                if ui.place(segment_rect, button).on_hover_text(help).clicked()
+                    && !active
+                    && !gizmo_blocks_navigation
+                {
                     self.projection = mode;
                     ui.ctx().request_repaint();
                 }
@@ -2188,6 +2235,9 @@ impl eframe::App for App {
             self.file_dialog(ui.ctx().clone());
         }
         self.panels.save_if_needed(ui.ctx());
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            self.obstacle_gizmo.cancel(&mut self.project);
+        }
         if ui.ctx().input(|i| i.viewport().close_requested())
             && !self.exit_approved
             && self.is_dirty()
