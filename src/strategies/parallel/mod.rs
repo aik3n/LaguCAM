@@ -1,6 +1,7 @@
 //! Nucleo del acabado paralelo: muestreo, contactos BVH/Z-grid y trayectoria neutral.
 //! Sin interfaz, sin NC y sin simulacion de material.
 pub(crate) mod editor;
+pub(crate) mod job;
 pub mod params;
 pub(crate) mod result;
 
