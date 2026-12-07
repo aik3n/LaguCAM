@@ -93,50 +93,55 @@ fn label_screen_point(rect: egui::Rect, mvp: Mat4, point: glam::Vec3) -> Option<
     rect.contains(pos).then_some(pos)
 }
 
-/// Etiqueta descriptiva del seleccionado; no captura eventos ni modifica el proyecto.
-fn paint_obstacle_name(painter: &egui::Painter, project: &Project, rect: egui::Rect, mvp: Mat4) {
-    let Selection::Obstacle(index) = project.selection else {
+/// Seleccion de etiquetas independiente de la visibilidad del plano de trabajo.
+fn label_obstacles(project: &Project) -> impl Iterator<Item = &crate::project::obstacle::Obstacle> {
+    let obstacles = match project.selection {
+        Selection::Workspace => project.obstacles.as_slice(),
+        Selection::Obstacle(index) => project
+            .obstacles
+            .get(index)
+            .map_or(&[][..], std::slice::from_ref),
+        _ => &[],
+    };
+    obstacles.iter().filter(|obstacle| obstacle.visible)
+}
+
+/// Etiquetas descriptivas; no capturan eventos ni modifican el proyecto.
+fn paint_obstacle_names(painter: &egui::Painter, project: &Project, rect: egui::Rect, mvp: Mat4) {
+    let (Some(model), Some(stock)) = (&project.model, &project.stock) else {
         return;
     };
-    let (Some(obstacle), Some(model), Some(stock)) = (
-        project.obstacles.get(index),
-        project.model.as_ref(),
-        project.stock.as_ref(),
-    ) else {
-        return;
-    };
-    if !obstacle.visible {
-        return;
+    for obstacle in label_obstacles(project) {
+        let Ok((min, max)) = obstacle.bounds(stock.min) else {
+            continue;
+        };
+        let Some(point) = model.visual_point(label_top_center(min, max)) else {
+            continue;
+        };
+        let Some(anchor) = label_screen_point(rect, mvp, point) else {
+            continue;
+        };
+        let white = egui::Color32::WHITE;
+        let galley = painter.layout_no_wrap(
+            obstacle.name.clone(),
+            egui::FontId::proportional(12.0),
+            white,
+        );
+        let padding = egui::vec2(5.0, 3.0);
+        let size = galley.size() + padding * 2.0;
+        // Mantener la etiqueta dentro del visor cuando cabe; los nombres largos se recortan.
+        let left =
+            (anchor.x - size.x * 0.5).clamp(rect.left(), (rect.right() - size.x).max(rect.left()));
+        let top =
+            (anchor.y - 10.0 - size.y).clamp(rect.top(), (rect.bottom() - size.y).max(rect.top()));
+        let background = egui::Rect::from_min_size(egui::pos2(left, top), size);
+        painter.rect_filled(
+            background,
+            egui::CornerRadius::same(3),
+            egui::Color32::from_rgba_unmultiplied(25, 31, 40, 205),
+        );
+        painter.galley(background.min + padding, galley, white);
     }
-    let Ok((min, max)) = obstacle.bounds(stock.min) else {
-        return;
-    };
-    let Some(point) = model.visual_point(label_top_center(min, max)) else {
-        return;
-    };
-    let Some(anchor) = label_screen_point(rect, mvp, point) else {
-        return;
-    };
-    let white = egui::Color32::WHITE;
-    let galley = painter.layout_no_wrap(
-        obstacle.name.clone(),
-        egui::FontId::proportional(12.0),
-        white,
-    );
-    let padding = egui::vec2(5.0, 3.0);
-    let size = galley.size() + padding * 2.0;
-    // Mantener la etiqueta dentro del visor cuando cabe; los nombres largos se recortan.
-    let left =
-        (anchor.x - size.x * 0.5).clamp(rect.left(), (rect.right() - size.x).max(rect.left()));
-    let top =
-        (anchor.y - 10.0 - size.y).clamp(rect.top(), (rect.bottom() - size.y).max(rect.top()));
-    let background = egui::Rect::from_min_size(egui::pos2(left, top), size);
-    painter.rect_filled(
-        background,
-        egui::CornerRadius::same(3),
-        egui::Color32::from_rgba_unmultiplied(25, 31, 40, 205),
-    );
-    painter.galley(background.min + padding, galley, white);
 }
 
 struct Handles {
@@ -481,7 +486,7 @@ impl ObstacleGizmo {
         }
         let painter = ui.painter().with_clip_rect(rect);
         // Primero la etiqueta, despues los tiradores, sin nuevas zonas interactivas.
-        paint_obstacle_name(&painter, project, rect, mvp);
+        paint_obstacle_names(&painter, project, rect, mvp);
         let active = self.drag.as_ref().map(|d| (d.mode, d.axis_index));
         // El gizmo pequeno se pinta al final para que sus cuadrados sean accesibles.
         for mode in [Mode::Translate, Mode::Resize] {
@@ -545,6 +550,41 @@ impl ObstacleGizmo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_follow_tree_selection_and_individual_visibility() {
+        let mut project = Project::default();
+        for name in ["Uno", "Dos", "Tres"] {
+            project
+                .obstacles
+                .push(crate::project::obstacle::Obstacle::new(name.into()));
+        }
+        project.obstacles[1].visible = false;
+        project.selection = Selection::Workspace;
+        for visible in [false, true] {
+            project.workspace.visible = visible;
+            assert_eq!(
+                label_obstacles(&project)
+                    .map(|o| o.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["Uno", "Tres"]
+            );
+        }
+        project.selection = Selection::Obstacle(2);
+        assert_eq!(label_obstacles(&project).next().unwrap().name, "Tres");
+        assert_eq!(label_obstacles(&project).count(), 1);
+        for selection in [
+            Selection::Obstacle(1),
+            Selection::Obstacle(99),
+            Selection::Stock,
+            Selection::Origin,
+            Selection::Model,
+            Selection::Operations,
+        ] {
+            project.selection = selection;
+            assert_eq!(label_obstacles(&project).count(), 0);
+        }
+    }
 
     #[test]
     fn selected_label_anchor_and_projection() {

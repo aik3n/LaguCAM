@@ -27,15 +27,24 @@ fn paint_tree_icon(ui: &egui::Ui, rect: egui::Rect, icon: TreeIcon, header: bool
     } else {
         egui::pos2(rect.left() + 9.0, rect.center().y)
     };
-    let color = if selected {
-        ui.visuals().selection.stroke.color
-    } else if matches!(icon, TreeIcon::Obstacle) {
-        egui::Color32::from_rgb(220, 65, 65)
-    } else if matches!(icon, TreeIcon::Workspace) {
-        egui::Color32::from_rgb(50, 130, 235)
-    } else {
-        ui.visuals().widgets.inactive.fg_stroke.color
+    // Identidad de cada nodo, independiente del estado de seleccion y del CAM.
+    // En tema claro sin seleccionar se usan tonos mas oscuros para el contraste.
+    let (bright, dark) = match icon {
+        TreeIcon::Project => ([240, 190, 75], [135, 94, 15]),
+        TreeIcon::Model => ([185, 157, 250], [115, 67, 170]),
+        TreeIcon::Stock => ([230, 160, 70], [148, 87, 17]),
+        TreeIcon::Origin => ([75, 210, 115], [20, 120, 55]),
+        TreeIcon::Workspace => ([90, 165, 255], [29, 101, 200]),
+        TreeIcon::Obstacle => ([245, 100, 100], [182, 38, 38]),
+        TreeIcon::Operations => ([65, 205, 200], [12, 118, 117]),
+        TreeIcon::Operation => ([65, 205, 200], [12, 118, 117]),
     };
+    let [r, g, b] = if ui.visuals().dark_mode || selected {
+        bright
+    } else {
+        dark
+    };
+    let color = egui::Color32::from_rgb(r, g, b);
     let glyph = match icon {
         TreeIcon::Project => crate::icons::FOLDER,
         TreeIcon::Model => crate::icons::BOX,
@@ -242,6 +251,16 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
             {
                 project.selection = Selection::Stock;
             }
+            if icon_selectable_label(
+                ui,
+                project.selection == Selection::Origin,
+                "Origen CNC",
+                TreeIcon::Origin,
+            )
+            .clicked()
+            {
+                project.selection = Selection::Origin;
+            }
             let workspace_id = ui.make_persistent_id("lagucam_workspace_group");
             let workspace_state = egui::collapsing_header::CollapsingState::load_with_default_open(
                 ui.ctx(), workspace_id, true,
@@ -311,16 +330,6 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                     project.selection = Selection::Obstacle(project.obstacles.len() - 1);
                 }
             });
-            if icon_selectable_label(
-                ui,
-                project.selection == Selection::Origin,
-                "Origen CNC",
-                TreeIcon::Origin,
-            )
-            .clicked()
-            {
-                project.selection = Selection::Origin;
-            }
             ui.vertical(|ui| {
                 let group_id = ui.make_persistent_id("       Operaciones");
                 let mut group_selected = false;
