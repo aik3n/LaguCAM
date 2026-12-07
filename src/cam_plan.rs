@@ -10,6 +10,8 @@ pub struct CamMove {
     pub from_work_mm: [f64; 3],
     pub to_work_mm: [f64; 3],
     pub pass_index: usize,
+    /// Mismo avance opcional de PlannedMove, siempre en mm/min.
+    pub feed_mm_min: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +48,7 @@ fn rapid(from: [f64; 3], to: [f64; 3]) -> Option<CamMove> {
         from_work_mm: from,
         to_work_mm: to,
         pass_index: 0,
+        feed_mm_min: None,
     })
 }
 
@@ -179,12 +182,14 @@ mod tests {
                 from_work_mm: at,
                 to_work_mm: tip,
                 pass_index: 11,
+                feed_mm_min: None,
             },
             CamMove {
                 kind: PlannedMoveKind::Retract,
                 from_work_mm: tip,
                 to_work_mm: at,
                 pass_index: 11,
+                feed_mm_min: None,
             },
         ]
     }

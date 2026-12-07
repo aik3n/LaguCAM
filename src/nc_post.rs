@@ -15,7 +15,7 @@
 use crate::cam_contract::ConfiguredCuttingConditions;
 use crate::cam_plan::{BatchPlan, PlannedBatchOperation, plan_batch, plan_single};
 use crate::nc_contract::{MAX_NC_TEXT_BYTES, NcUnits};
-use crate::toolpath_links::PlannedMoveKind;
+use crate::toolpath_links::{PlannedMoveKind, valid_move_feed};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -452,6 +452,9 @@ impl NcWriter {
 
 fn validate_moves(moves_work_mm: &[PostMove]) -> Result<(), PostError> {
     for (index, move_) in moves_work_mm.iter().enumerate() {
+        if !valid_move_feed(move_.kind, move_.feed_mm_min) {
+            return Err(PostError::InvalidCuttingConditions);
+        }
         if !move_
             .from_work_mm
             .iter()
@@ -711,14 +714,37 @@ fn emit_plan(
         if i > 0 {
             last_written = Some(entry_words);
         }
-        let mut feed_written = false;
+        // El estado modal de F se reinicia por operacion, tambien tras M6.
+        // None en G1 recupera el avance general, NO el ultimo override.
+        // Comparar las palabras realmente redondeadas; no emitir F en G0.
+        let mut last_effective: Option<f64> = None;
+        let mut modal_feed: Option<String> = None;
         for movement in operation.moves_work_mm {
-            let print_feed = if movement.kind != PlannedMoveKind::RapidTraverse && !feed_written {
-                feed_written = true;
-                Some(feed.as_str())
+            let effective = movement
+                .feed_mm_min
+                .unwrap_or(operation.conditions.feed_mm_min);
+            let next_feed = if movement.kind != PlannedMoveKind::RapidTraverse
+                && last_effective != Some(effective)
+            {
+                let word = if effective == operation.conditions.feed_mm_min {
+                    feed.clone()
+                } else {
+                    format_number(
+                        effective / profile.units.mm_per_unit(),
+                        profile.feed_decimals,
+                    )?
+                };
+                if word.parse::<f64>().ok().is_none_or(|value| value <= 0.0) {
+                    return Err(PostError::InvalidCuttingConditions);
+                }
+                last_effective = Some(effective);
+                Some(word)
             } else {
                 None
             };
+            let print_feed = next_feed
+                .as_deref()
+                .filter(|word| modal_feed.as_deref() != Some(*word));
             emit_move(
                 &mut output,
                 profile,
@@ -726,6 +752,9 @@ fn emit_plan(
                 &mut last_written,
                 print_feed,
             )?;
+            if let Some(word) = next_feed {
+                modal_feed = Some(word);
+            }
             count += 1;
         }
         if mode == NcGenerationMode::Batch {
@@ -793,12 +822,14 @@ mod batch_generation_tests {
                 from_work_mm: at,
                 to_work_mm: tip,
                 pass_index: 0,
+                feed_mm_min: None,
             },
             PostMove {
                 kind: PlannedMoveKind::Retract,
                 from_work_mm: tip,
                 to_work_mm: at,
                 pass_index: 0,
+                feed_mm_min: None,
             },
         ]
     }
@@ -831,6 +862,7 @@ mod batch_generation_tests {
                 from_work_mm: [(i % 2) as f64, 0.0, 0.0],
                 to_work_mm: [((i + 1) % 2) as f64, 0.0, 0.0],
                 pass_index: 0,
+                feed_mm_min: None,
             })
             .collect();
         let nc = generate_program(
@@ -1107,24 +1139,28 @@ mod tests {
                 from_work_mm: [0.0, 0.0, 25.4],
                 to_work_mm: [25.4, 0.0, 25.4],
                 pass_index: 0,
+                feed_mm_min: None,
             },
             PostMove {
                 kind: PlannedMoveKind::Approach,
                 from_work_mm: [25.4, 0.0, 25.4],
                 to_work_mm: [25.4, 0.0, 12.7],
                 pass_index: 0,
+                feed_mm_min: None,
             },
             PostMove {
                 kind: PlannedMoveKind::Cutting,
                 from_work_mm: [25.4, 0.0, 12.7],
                 to_work_mm: [50.8, 0.0, 12.7],
                 pass_index: 0,
+                feed_mm_min: None,
             },
             PostMove {
                 kind: PlannedMoveKind::Retract,
                 from_work_mm: [50.8, 0.0, 12.7],
                 to_work_mm: [50.8, 0.0, 25.4],
                 pass_index: 0,
+                feed_mm_min: None,
             },
         ]
     }
@@ -1134,6 +1170,119 @@ mod tests {
             feed_mm_min: 254.0,
             spindle_rpm: 14000.0,
         }
+    }
+
+    #[test]
+    fn d6_move_feed_override_restores_operation_feed_and_uses_post_units() {
+        use crate::nc_contract::{
+            NcDistanceMode, NcEventKind, NcInitialState, NcMotionKind, NcSpindleMode,
+        };
+        use crate::nc_interpreter::interpret_program;
+        let mut path = moves();
+        path[1].feed_mm_min = Some(63.5);
+        path[2].feed_mm_min = Some(63.5);
+        for units in [PostUnits::Millimeters, PostUnits::Inches] {
+            let mut profile = PostProcessorProfile::grbl_3axis_mm();
+            profile.units = units;
+            let nc = generate_program(
+                &profile,
+                PostInput {
+                    moves_work_mm: &path,
+                    conditions: conditions(),
+                },
+            )
+            .unwrap();
+            let words: Vec<_> = nc
+                .text
+                .lines()
+                .filter(|line| line.starts_with("G1 ") && line.contains(" F"))
+                .collect();
+            assert_eq!(words.len(), 2);
+            assert!(words[0].ends_with(if units == PostUnits::Millimeters {
+                " F63.500"
+            } else {
+                " F2.500"
+            }));
+            assert!(words[1].ends_with(if units == PostUnits::Millimeters {
+                " F254.000"
+            } else {
+                " F10.000"
+            }));
+            assert!(
+                nc.text
+                    .lines()
+                    .filter(|line| line.starts_with("G0 "))
+                    .all(|line| !line.contains(" F"))
+            );
+            let trace = interpret_program(
+                &nc.text,
+                NcInitialState {
+                    position_work_mm: nc.required_first_move_position_work_mm,
+                    units: NcUnits::Millimeters,
+                    distance_mode: NcDistanceMode::Absolute,
+                    feed_mm_min: None,
+                    spindle_rpm: None,
+                    spindle_mode: NcSpindleMode::Stopped,
+                    tool_number: None,
+                },
+            )
+            .unwrap();
+            let actual: Vec<_> = trace
+                .events
+                .iter()
+                .filter_map(|event| match event.kind {
+                    NcEventKind::Motion(m) if m.kind == NcMotionKind::LinearFeed => {
+                        m.effective_feed_mm_min
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(actual, vec![63.5, 63.5, 254.0]);
+        }
+    }
+
+    #[test]
+    fn d6_invalid_move_feed_and_rounded_zero_are_rejected() {
+        let mut profile = PostProcessorProfile::grbl_3axis_mm();
+        let mut path = moves();
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 1_000_001.0] {
+            path[1].feed_mm_min = Some(bad);
+            assert_eq!(
+                generate_program(
+                    &profile,
+                    PostInput {
+                        moves_work_mm: &path,
+                        conditions: conditions()
+                    }
+                ),
+                Err(PostError::InvalidCuttingConditions)
+            );
+        }
+        path[1].feed_mm_min = None;
+        path[0].feed_mm_min = Some(100.0);
+        assert_eq!(
+            generate_program(
+                &profile,
+                PostInput {
+                    moves_work_mm: &path,
+                    conditions: conditions()
+                }
+            ),
+            Err(PostError::InvalidCuttingConditions)
+        );
+        path[0].feed_mm_min = None;
+        profile.feed_decimals = 0;
+        path[1].feed_mm_min = Some(0.001);
+        assert_eq!(
+            generate_program(
+                &profile,
+                PostInput {
+                    moves_work_mm: &path,
+                    conditions: conditions()
+                }
+            ),
+            Err(PostError::InvalidCuttingConditions)
+        );
     }
 
     #[test]
@@ -1291,6 +1440,7 @@ mod tests {
             from_work_mm: [0.0, 0.0, 0.0],
             to_work_mm: [0.0001, 0.0, 0.0],
             pass_index: 0,
+            feed_mm_min: None,
         }];
         assert_eq!(
             generate_program(

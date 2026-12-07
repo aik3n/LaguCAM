@@ -61,6 +61,8 @@ pub struct WorkMove {
     pub from_work_mm: [f64; 3],
     pub to_work_mm: [f64; 3],
     pub pass_index: usize,
+    /// La transformacion del origen no modifica un avance en mm/min.
+    pub feed_mm_min: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +147,7 @@ impl WorkFrame {
                 from_work_mm: self.model_to_work(movement.from)?,
                 to_work_mm: self.model_to_work(movement.to)?,
                 pass_index: movement.pass_index,
+                feed_mm_min: movement.feed_mm_min,
             });
         }
         Ok(WorkToolpath {
@@ -200,24 +203,28 @@ mod tests {
                     from: [10.0, 20.0, 70.0],
                     to: [10.0, 20.0, 40.0],
                     pass_index: 0,
+                    feed_mm_min: None,
                 },
                 PlannedMove {
                     kind: PlannedMoveKind::Cutting,
                     from: [10.0, 20.0, 40.0],
                     to: [20.0, 20.0, 40.0],
                     pass_index: 0,
+                    feed_mm_min: None,
                 },
                 PlannedMove {
                     kind: PlannedMoveKind::Retract,
                     from: [20.0, 20.0, 40.0],
                     to: [20.0, 20.0, 70.0],
                     pass_index: 0,
+                    feed_mm_min: None,
                 },
                 PlannedMove {
                     kind: PlannedMoveKind::RapidTraverse,
                     from: [20.0, 20.0, 70.0],
                     to: [20.0, 30.0, 70.0],
                     pass_index: 1,
+                    feed_mm_min: None,
                 },
             ],
             reference_z: 60.0,

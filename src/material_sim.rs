@@ -1401,12 +1401,14 @@ mod tests {
                     from_work_mm: [x, 5.0, 8.0],
                     to_work_mm: [x, 5.0, z],
                     pass_index: 0,
+                    feed_mm_min: None,
                 },
                 PostMove {
                     kind: PlannedMoveKind::Retract,
                     from_work_mm: [x, 5.0, z],
                     to_work_mm: [x, 5.0, 8.0],
                     pass_index: 0,
+                    feed_mm_min: None,
                 },
             ]
         };

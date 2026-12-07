@@ -49,7 +49,7 @@ mod material;
 mod metrics;
 #[allow(
     dead_code,
-    reason = "D6: adaptador experimental pendiente de contrato de avance y activacion"
+    reason = "D6: adaptador experimental pendiente de parametros y activacion"
 )]
 mod operational;
 pub(crate) mod params;

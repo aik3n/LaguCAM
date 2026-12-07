@@ -46,6 +46,7 @@ fn post_moves(frame: &WorkFrame, path: &PlannedToolpath) -> Vec<PostMove> {
             from_work_mm: m.from_work_mm,
             to_work_mm: m.to_work_mm,
             pass_index: m.pass_index,
+            feed_mm_min: m.feed_mm_min,
         })
         .collect()
 }

@@ -6,6 +6,7 @@ Este documento especifica **responsabilidades**, no certifica su cumplimiento fu
 
 - Produce trayectoria **neutral** con corte, aproximación, retirada y enlaces internos entre pasadas.
 - Empieza y termina a la **Z de seguridad global del proyecto**, en coordenadas modelo. La entrada es su primer XY; no obliga a desplazarse primero al origen o a un aparcamiento. El despeje se mide sobre el máximo Z superior del STL y bruto. La aproximación sigue siendo propia de cada operación. El acabado paralelo enlaza sus tramos internos a la altura de aproximación y solo retira a la Z global al terminar. Si los contactos o la aproximación exceden el despeje, no se eleva automáticamente: se rechaza la planificación.
+- Cada movimiento controlado admite un avance específico opcional en mm/min; None usa el avance general de la operación. G0 exige None. El avance específico no sustituye los parámetros de corte globales ni acredita seguridad.
 - No emite G-code, G53, M6, homing ni transiciones entre operaciones. No conoce la posición física inicial de la CNC.
 
 ## C2. Planificador de operaciones
@@ -13,11 +14,13 @@ Este documento especifica **responsabilidades**, no certifica su cumplimiento fu
 - Recibe operaciones **activas y ordenadas**, trayectorias válidas, fresas y condiciones de mecanizado.
 - Produce enlaces neutrales entre operaciones y solicitudes de herramienta **T**, incluso repetidas, cuando correspondan. Una operación individual es un caso del mismo motor interno de planificación.
 - Para enlazar operaciones usa desplazamientos **G0** y la Z de seguridad global. El planificador conserva las etapas geométricas y la cota de entrada, incluso si el desplazamiento es nulo. Cada operación emite Z antes de XY después de preparar su herramienta, también en NC individual. El enlace se asigna a la operación de destino. No asume espacio libre si no ha sido verificado.
+- Conserva el avance específico opcional de cada movimiento al transformar coordenadas y enlazar operaciones. Los enlaces rápidos no tienen avance específico.
 - No transforma los cortes ni inventa condiciones de despeje. La salida individual y la conjunta mantienen sus contratos específicos.
 
 ## C3. Postprocesador
 
 - Traduce el plan neutral a **G-code definitivo** del controlador configurado (cabecera, modos, F/S, T/M6, G53 y final cuando procedan).
+- Resuelve el avance efectivo de cada G1: específico si existe, general si no. Convierte a las unidades NC, rechaza avances inválidos o redondeados a cero, emite F al cambiar la palabra modal y restablece el avance general tras una excepción. Reinicia el estado modal de avance por operación; G0 no emite F.
 - **No calcula trayectorias ni enlaces**. Emitir M6 no significa ejecutar ni verificar un cambio físico de herramienta. No se admiten bloques NC libres por operación. Se conservan los bloques Start/End del perfil global y las restricciones actuales del NC individual/conjunto.
 - Mantiene reglas diferenciadas para NC individual y conjunto, aunque compartan el motor interno de emisión. La macro M6 debe restablecer el sistema de trabajo y modos del perfil; la interpretación nominal supone que devuelve la punta a la misma posición y no reconstruye sus movimientos internos.
 

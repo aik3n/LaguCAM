@@ -251,6 +251,7 @@ fn protection_oracle_rejects_crossing_and_detects_remaining_material() {
         from,
         to,
         pass_index: 0,
+        feed_mm_min: None,
     };
     let crossing = cutting([2.0, 12.0, 6.0], [22.0, 12.0, 6.0]);
     assert!(!protected(Fixture::Island, &crossing));

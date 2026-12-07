@@ -565,6 +565,7 @@ pub(crate) fn plan_lateral(
                             from,
                             to,
                             pass_index,
+                            feed_mm_min: None,
                         });
                     }
                 };
@@ -596,6 +597,7 @@ pub(crate) fn plan_lateral(
             from: last.to,
             to: [last.to[0], last.to[1], clearance_z],
             pass_index: last.pass_index,
+            feed_mm_min: None,
         });
     }
     let path = PlannedToolpath {
@@ -785,6 +787,7 @@ mod lateral_plan_tests {
             from: [0.; 3],
             to: [1., 0., 0.],
             pass_index: 0,
+            feed_mm_min: None,
         };
         for _ in 0..limit {
             reserve_moves(&mut moves, 1, limit).unwrap();

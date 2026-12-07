@@ -257,6 +257,7 @@ fn build_nc(
             from_work_mm: movement.from_work_mm,
             to_work_mm: movement.to_work_mm,
             pass_index: movement.pass_index,
+            feed_mm_min: movement.feed_mm_min,
         })
         .collect();
     generate_program(
@@ -991,12 +992,14 @@ mod tests {
                     from: [0.0, 0.0, 25.4],
                     to: [25.4, 0.0, 25.4],
                     pass_index: 0,
+                    feed_mm_min: None,
                 },
                 PlannedMove {
                     kind: PlannedMoveKind::Approach,
                     from: [25.4, 0.0, 25.4],
                     to: [25.4, 0.0, 12.7],
                     pass_index: 0,
+                    feed_mm_min: None,
                 },
             ],
             ..Default::default()

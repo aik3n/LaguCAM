@@ -15,12 +15,14 @@ fn path(at: [f64; 3], tip: [f64; 3]) -> [PostMove; 2] {
             from_work_mm: at,
             to_work_mm: tip,
             pass_index: 0,
+            feed_mm_min: None,
         },
         PostMove {
             kind: PlannedMoveKind::Retract,
             from_work_mm: tip,
             to_work_mm: at,
             pass_index: 0,
+            feed_mm_min: None,
         },
     ]
 }
@@ -46,6 +48,32 @@ fn m6_profile() -> PostProcessorProfile {
     let mut profile = PostProcessorProfile::grbl_3axis_mm();
     profile.tool_change = PostToolChange::M6;
     profile
+}
+
+#[test]
+fn d6_batch_resets_modal_feed_between_operations() {
+    let mut a = path([0.0, 0.0, 12.0], [0.0, 0.0, 1.0]);
+    let b = path([5.0, 0.0, 12.0], [5.0, 0.0, 1.0]);
+    a[0].feed_mm_min = Some(25.0);
+    // La ultima orden de A restaura su F general, B declara su propio F.
+    let nc = generate_batch_program(
+        &m6_profile(),
+        &[op(&a, Some(1), 100.0, 12.0), op(&b, Some(1), 100.0, 12.0)],
+    )
+    .unwrap();
+    let words: Vec<_> = nc
+        .text
+        .lines()
+        .filter(|line| line.starts_with("G1 ") && line.contains(" F"))
+        .map(|line| line.split(" F").last().unwrap())
+        .collect();
+    assert_eq!(words, vec!["25.000", "100.000", "100.000"]);
+    assert!(
+        nc.text
+            .lines()
+            .filter(|line| line.starts_with("G0 "))
+            .all(|line| !line.contains(" F"))
+    );
 }
 
 #[test]
@@ -186,24 +214,28 @@ fn golden_single_start_end_inches_crlf_modal_precision_and_line_numbers() {
             from_work_mm: [0.0, 0.0, 25.4],
             to_work_mm: [25.4, 0.0, 25.4],
             pass_index: 3,
+            feed_mm_min: None,
         },
         PostMove {
             kind: PlannedMoveKind::Approach,
             from_work_mm: [25.4, 0.0, 25.4],
             to_work_mm: [25.4, 0.0, 12.7],
             pass_index: 3,
+            feed_mm_min: None,
         },
         PostMove {
             kind: PlannedMoveKind::Cutting,
             from_work_mm: [25.4, 0.0, 12.7],
             to_work_mm: [50.8, 0.0, 12.7],
             pass_index: 3,
+            feed_mm_min: None,
         },
         PostMove {
             kind: PlannedMoveKind::Retract,
             from_work_mm: [50.8, 0.0, 12.7],
             to_work_mm: [50.8, 0.0, 25.4],
             pass_index: 3,
+            feed_mm_min: None,
         },
     ];
     let mut profile = PostProcessorProfile::grbl_3axis_mm();
@@ -373,6 +405,7 @@ fn golden_input_policies_and_error_precedence_are_unchanged() {
         from_work_mm: [1.0, 2.0, 3.0],
         to_work_mm: [2.0, 2.0, 3.0],
         pass_index: 0,
+        feed_mm_min: None,
     }];
     let single = generate_program(
         &profile,

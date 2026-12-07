@@ -5638,18 +5638,21 @@ mod tests {
                     from_work_mm: [2., y, clearance],
                     to_work_mm: [2., y, z],
                     pass_index: 0,
+                    feed_mm_min: None,
                 },
                 PostMove {
                     kind: PlannedMoveKind::Cutting,
                     from_work_mm: [2., y, z],
                     to_work_mm: [18., y, z],
                     pass_index: 0,
+                    feed_mm_min: None,
                 },
                 PostMove {
                     kind: PlannedMoveKind::Retract,
                     from_work_mm: [18., y, z],
                     to_work_mm: [18., y, clearance],
                     pass_index: 0,
+                    feed_mm_min: None,
                 },
             ]
         };

@@ -1323,23 +1323,120 @@ mod tests {
             sections[0].protected()
         );
         assert!(preview.path.moves.windows(2).all(|m| m[0].to == m[1].from));
-        assert_eq!(preview.path.moves.len(), preview.feeds_mm_min.len());
         assert!(
             preview
                 .path
                 .moves
                 .iter()
-                .zip(&preview.feeds_mm_min)
-                .any(|(m, f)| m.kind == K::Cutting && *f == Some(250.0))
+                .any(|m| m.kind == K::Cutting && m.feed_mm_min == Some(250.0))
         );
         assert!(
             preview
                 .path
                 .moves
                 .iter()
-                .zip(&preview.feeds_mm_min)
-                .all(|(m, f)| (m.kind == K::RapidTraverse) == f.is_none())
+                .all(|m| (m.kind == K::RapidTraverse) == m.feed_mm_min.is_none())
         );
+        // La salida integrada atraviesa el contrato comun hasta NC definitivo.
+        // Usar precision alta para no confundir este ensayo de F con el ensayo
+        // posterior de redondeo geometrico del postprocesador.
+        use crate::{
+            project::{cam_coordinates::WorkFrame, origin::WorkOrigin, stock::Stock},
+            stl::Bounds,
+        };
+        use cam_libre_visor::{
+            cam_contract::ConfiguredCuttingConditions,
+            nc_contract::{
+                NcDistanceMode, NcEventKind, NcInitialState, NcMotionKind, NcSpindleMode, NcUnits,
+            },
+            nc_interpreter::interpret_program,
+            nc_post::{
+                PostBatchOperation, PostInput, PostMove, PostProcessorProfile,
+                generate_batch_program, generate_program,
+            },
+        };
+        let stock = Stock {
+            min: spec.stock_min,
+            size: [10.0, 10.0, 5.0],
+            visible: true,
+        };
+        let bounds = Bounds {
+            min: spec.stock_min,
+            max: [13.0, 13.0, 6.0],
+        };
+        let frame = WorkFrame::new(&WorkOrigin::default(), &stock, &bounds).unwrap();
+        let converted = frame.convert(&preview.path).unwrap();
+        let post: Vec<_> = converted
+            .moves
+            .iter()
+            .map(|m| PostMove {
+                kind: m.kind,
+                from_work_mm: m.from_work_mm,
+                to_work_mm: m.to_work_mm,
+                pass_index: m.pass_index,
+                feed_mm_min: m.feed_mm_min,
+            })
+            .collect();
+        let conditions = ConfiguredCuttingConditions {
+            feed_mm_min: 1000.0,
+            spindle_rpm: 12000.0,
+        };
+        let expected: Vec<_> = preview
+            .path
+            .moves
+            .iter()
+            .filter(|m| m.kind != K::RapidTraverse)
+            .map(|m| m.feed_mm_min.unwrap_or(conditions.feed_mm_min))
+            .collect();
+        assert!(expected.contains(&250.0));
+        let mut profile = PostProcessorProfile::grbl_3axis_mm();
+        profile.xyz_decimals = 8;
+        let clearance = post.first().unwrap().from_work_mm[2];
+        for nc in [
+            generate_program(
+                &profile,
+                PostInput {
+                    moves_work_mm: &post,
+                    conditions,
+                },
+            )
+            .unwrap(),
+            generate_batch_program(
+                &profile,
+                &[PostBatchOperation {
+                    moves_work_mm: &post,
+                    conditions,
+                    tool_number: None,
+                    clearance_z_work_mm: clearance,
+                }],
+            )
+            .unwrap(),
+        ] {
+            let trace = interpret_program(
+                &nc.text,
+                NcInitialState {
+                    position_work_mm: nc.required_first_move_position_work_mm,
+                    units: NcUnits::Millimeters,
+                    distance_mode: NcDistanceMode::Absolute,
+                    feed_mm_min: None,
+                    spindle_rpm: None,
+                    spindle_mode: NcSpindleMode::Stopped,
+                    tool_number: None,
+                },
+            )
+            .unwrap();
+            let actual: Vec<_> = trace
+                .events
+                .iter()
+                .filter_map(|e| match e.kind {
+                    NcEventKind::Motion(m) if m.kind == NcMotionKind::LinearFeed => {
+                        m.effective_feed_mm_min
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
         for short in [
             OperationalLimits {
                 protection_cells: 0,

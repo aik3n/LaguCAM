@@ -4,7 +4,7 @@
 //! no se conocen fijaciones, portaherramientas, maquina o material restante.
 //! La entrada es inmutable. Los errores identifican un movimiento concreto.
 
-use crate::toolpath_links::{PlannedMove, PlannedMoveKind, PlannedToolpath};
+use crate::toolpath_links::{PlannedMove, PlannedMoveKind, PlannedToolpath, valid_move_feed};
 
 const MAX_ISSUES: usize = 64;
 
@@ -20,6 +20,7 @@ pub enum IssueCode {
     EmptyOperation,
     NoCutting,
     InvalidCoordinates,
+    InvalidFeed,
     NumericOverflow,
     Discontinuity,
     ZeroLength,
@@ -106,6 +107,13 @@ fn check_common_move(
 ) -> bool {
     let at = Some((i, m.pass_index));
     report.checked_moves += 1;
+    if !valid_move_feed(m.kind, m.feed_mm_min) {
+        report.error(
+            IssueCode::InvalidFeed,
+            at,
+            "Avance especifico invalido o asignado a G0",
+        );
+    }
     if m.kind == PlannedMoveKind::Cutting {
         report.cutting_moves += 1;
     }
@@ -414,6 +422,35 @@ mod tests {
     }
 
     #[test]
+    fn d6_optional_move_feed_structural_contract() {
+        let mut path = plan(RasterPattern::Zigzag);
+        let cutting = path
+            .moves
+            .iter()
+            .position(|m| m.kind == PlannedMoveKind::Cutting)
+            .unwrap();
+        path.moves[cutting].feed_mm_min = Some(250.0);
+        assert!(validate_planned_toolpath(&path).is_structurally_valid());
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 1_000_001.0] {
+            path.moves[cutting].feed_mm_min = Some(bad);
+            let report = validate_planned_toolpath(&path);
+            assert!(!report.is_structurally_valid());
+            assert!(has(&report, IssueCode::InvalidFeed));
+        }
+        path.moves[cutting].feed_mm_min = None;
+        let rapid = path
+            .moves
+            .iter()
+            .position(|m| m.kind == PlannedMoveKind::RapidTraverse)
+            .unwrap();
+        path.moves[rapid].feed_mm_min = Some(100.0);
+        assert!(has(
+            &validate_planned_toolpath(&path),
+            IssueCode::InvalidFeed
+        ));
+    }
+
+    #[test]
     fn common_move_checks_preserve_counts_order_and_reset_continuity() {
         let mut report = ValidationReport::default();
         let mut last_end = None;
@@ -422,6 +459,7 @@ mod tests {
             from: [0.0, 0.0, 0.0],
             to: [1.0, 0.0, 0.0],
             pass_index: 9,
+            feed_mm_min: None,
         };
         let jump_and_zero = PlannedMove {
             from: [2.0, 0.0, 0.0],

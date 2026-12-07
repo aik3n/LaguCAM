@@ -1,5 +1,5 @@
 //! D6.16b: adaptador experimental de geometria, accesos y trayectoria neutral.
-//! No conectar a CamResult/NC: el contrato comun aun no transporta F por movimiento.
+//! La geometria neutral conserva F especifico; activacion del trabajo pendiente de parametros D6.
 //! Modelo nominal de fresa plana y bruto rectangular, con acceso desde arriba.
 use super::{
     contact_field::{ContactField, FieldPlan, FieldSpec},
@@ -47,11 +47,8 @@ pub(super) struct OperationalLimits {
 #[derive(Debug, PartialEq)]
 pub(super) struct OperationalPreview {
     pub(super) integrated: IntegratedLevels,
-    // Solo geometria para validar/inspeccionar. NO exportar este campo aislado.
     pub(super) path: PlannedToolpath,
     pub(super) validation: ValidationReport,
-    // Misma longitud/orden que path.moves. None solo para G0.
-    pub(super) feeds_mm_min: Vec<Option<f64>>,
 }
 
 fn check(cancelled: &AtomicBool) -> Result<(), String> {
@@ -345,7 +342,6 @@ fn review_batch(
 
 fn append(
     path: &mut PlannedToolpath,
-    feeds: &mut Vec<Option<f64>>,
     kind: K,
     from: [f64; 3],
     to: [f64; 3],
@@ -365,14 +361,13 @@ fn append(
         return Err("Limite de movimientos neutrales excedido".into());
     }
     path.moves.try_reserve(1).map_err(|e| e.to_string())?;
-    feeds.try_reserve(1).map_err(|e| e.to_string())?;
     path.moves.push(PlannedMove {
         kind,
         from,
         to,
         pass_index: pass,
+        feed_mm_min: feed,
     });
-    feeds.push(feed);
     Ok(())
 }
 
@@ -394,7 +389,6 @@ fn neutral(
         approach_z,
         clearance_z,
     };
-    let mut feeds = Vec::new();
     let mut pass = 0usize;
     let f = Some(spec.pocket.direct.cutting_feed_mm_min);
     let mut last = None;
@@ -407,7 +401,6 @@ fn neutral(
             match last {
                 None => append(
                     &mut path,
-                    &mut feeds,
                     K::Approach,
                     at(p, clearance_z),
                     approach,
@@ -418,7 +411,6 @@ fn neutral(
                 )?,
                 Some(q) => append(
                     &mut path,
-                    &mut feeds,
                     K::RapidTraverse,
                     q,
                     approach,
@@ -430,7 +422,6 @@ fn neutral(
             }
             append(
                 &mut path,
-                &mut feeds,
                 K::Approach,
                 approach,
                 p,
@@ -443,7 +434,6 @@ fn neutral(
             for m in &batch.moves {
                 append(
                     &mut path,
-                    &mut feeds,
                     K::Cutting,
                     m.from,
                     m.to,
@@ -455,17 +445,7 @@ fn neutral(
                 end = m.to;
             }
             let up = at(end, approach_z);
-            append(
-                &mut path,
-                &mut feeds,
-                K::Retract,
-                end,
-                up,
-                pass,
-                f,
-                limit,
-                cancelled,
-            )?;
+            append(&mut path, K::Retract, end, up, pass, f, limit, cancelled)?;
             last = Some(up);
             pass = pass
                 .checked_add(1)
@@ -475,7 +455,6 @@ fn neutral(
     if let Some(q) = last {
         append(
             &mut path,
-            &mut feeds,
             K::Retract,
             q,
             at(q, clearance_z),
@@ -497,7 +476,6 @@ fn neutral(
         integrated,
         path,
         validation,
-        feeds_mm_min: feeds,
     })
 }
 
@@ -850,16 +828,14 @@ mod tests {
         )
         .unwrap();
         assert!(preview.validation.is_structurally_valid());
-        assert_eq!(preview.path.moves.len(), preview.feeds_mm_min.len());
         assert_eq!(preview.path.moves.first().unwrap().from[2], 11.0);
         assert_eq!(preview.path.moves.last().unwrap().to[2], 11.0);
         let cutting: Vec<_> = preview
             .path
             .moves
             .iter()
-            .zip(&preview.feeds_mm_min)
-            .filter(|(m, _)| m.kind == K::Cutting)
-            .map(|(_, f)| *f)
+            .filter(|m| m.kind == K::Cutting)
+            .map(|m| m.feed_mm_min)
             .collect();
         assert_eq!(cutting, vec![Some(250.0), Some(1000.0)]);
     }

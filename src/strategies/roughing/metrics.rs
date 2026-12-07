@@ -115,6 +115,7 @@ fn metrics_count_lengths_and_immediate_reverse_without_double_counting_total() {
         from,
         to,
         pass_index,
+        feed_mm_min: None,
     };
     let a = [0.0, 0.0, 12.0];
     let b = [0.0, 0.0, 8.0];
@@ -191,6 +192,7 @@ fn empty_metrics_are_zero_and_reverse_requires_same_pass_and_adjacent_cut() {
         from,
         to,
         pass_index,
+        feed_mm_min: None,
     };
     let path = PlannedToolpath {
         moves: vec![

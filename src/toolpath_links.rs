@@ -26,6 +26,22 @@ pub struct PlannedMove {
     pub from: [f64; 3],
     pub to: [f64; 3],
     pub pass_index: usize,
+    /// None: avance general de la operacion en G1; G0 exige None.
+    /// Some: avance especifico en mm/min, independiente de unidades NC.
+    pub feed_mm_min: Option<f64>,
+}
+
+/// Contrato compartido por validacion CAM y postprocesado.
+pub(crate) fn valid_move_feed(kind: PlannedMoveKind, feed: Option<f64>) -> bool {
+    match feed {
+        None => true,
+        Some(value) => {
+            kind != PlannedMoveKind::RapidTraverse
+                && value.is_finite()
+                && value > 0.0
+                && value <= 1_000_000.0
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -137,6 +153,7 @@ impl PlannedToolpath {
                     from: safe_start,
                     to: approach_start,
                     pass_index: segment.pass_index,
+                    feed_mm_min: None,
                 });
             } else if let Some(safe) = previous_safe
                 && safe != approach_start
@@ -146,6 +163,7 @@ impl PlannedToolpath {
                     from: safe,
                     to: approach_start,
                     pass_index: segment.pass_index,
+                    feed_mm_min: None,
                 });
             }
             moves.push(PlannedMove {
@@ -153,6 +171,7 @@ impl PlannedToolpath {
                 from: approach_start,
                 to: first,
                 pass_index: segment.pass_index,
+                feed_mm_min: None,
             });
             for pair in segment.points.windows(2) {
                 moves.push(PlannedMove {
@@ -160,6 +179,7 @@ impl PlannedToolpath {
                     from: pair[0],
                     to: pair[1],
                     pass_index: segment.pass_index,
+                    feed_mm_min: None,
                 });
             }
             moves.push(PlannedMove {
@@ -167,6 +187,7 @@ impl PlannedToolpath {
                 from: last,
                 to: approach_end,
                 pass_index: segment.pass_index,
+                feed_mm_min: None,
             });
             if index + 1 == path.segments.len() {
                 moves.push(PlannedMove {
@@ -174,6 +195,7 @@ impl PlannedToolpath {
                     from: approach_end,
                     to: safe_end,
                     pass_index: segment.pass_index,
+                    feed_mm_min: None,
                 });
             }
             previous_safe = Some(approach_end);

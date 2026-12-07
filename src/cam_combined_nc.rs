@@ -311,6 +311,7 @@ impl NcBatchExportUi {
                     from_work_mm: movement.from_work_mm,
                     to_work_mm: movement.to_work_mm,
                     pass_index: movement.pass_index,
+                    feed_mm_min: movement.feed_mm_min,
                 })
                 .collect();
             conditions.push(configured);
