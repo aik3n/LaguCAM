@@ -465,6 +465,217 @@ mod tests {
                 pair_checks: 100_000,
             };
             let graph = ContourGraph::build(&family, graph_limits, &cancel).unwrap();
+            use super::super::contour_links::{Direction, LinkLimits, LinkedContours, SegmentKind};
+            let link_limits = LinkLimits {
+                segments: 100_000,
+                candidates: 100_000,
+                row_checks: 100_000,
+            };
+            for direction in [Direction::AsGenerated, Direction::Reversed] {
+                let plan = LinkedContours::build(
+                    &topo,
+                    &family,
+                    &graph,
+                    direction,
+                    2.0,
+                    link_limits,
+                    &cancel,
+                )
+                .unwrap();
+                assert_eq!(
+                    plan,
+                    LinkedContours::build(
+                        &topo,
+                        &family,
+                        &graph,
+                        direction,
+                        2.0,
+                        link_limits,
+                        &cancel
+                    )
+                    .unwrap()
+                );
+                let mut seen = vec![0usize; graph.nodes.len()];
+                for chain in &plan.chains {
+                    assert!(!chain.nodes.is_empty());
+                    assert!(!chain.segments.is_empty());
+                    assert!(chain.segments.windows(2).all(|s| s[0].to == s[1].from));
+                    for &id in &chain.nodes {
+                        seen[id] += 1;
+                        let node = graph.nodes[id];
+                        assert!(node.admissible);
+                        let c = &family.levels[node.level].contours[node.index];
+                        let cut: Vec<_> = chain
+                            .segments
+                            .iter()
+                            .filter(|s| s.kind == SegmentKind::Contour(id))
+                            .collect();
+                        assert_eq!(cut.len(), c.points.len());
+                        assert_eq!(cut.first().unwrap().from, cut.last().unwrap().to);
+                        for s in cut {
+                            let i = c.points.iter().position(|&p| p == s.from).unwrap();
+                            let n = c.points.len();
+                            let next = match direction {
+                                Direction::AsGenerated => (i + 1) % n,
+                                Direction::Reversed => (i + n - 1) % n,
+                            };
+                            assert_eq!(s.to, c.points[next]);
+                        }
+                    }
+                    let mut row_checks = 100_000;
+                    for s in &chain.segments {
+                        assert!(
+                            segment_admissible(&topo, 0, s.from, s.to, &mut row_checks, &cancel)
+                                .unwrap()
+                        );
+                        if let SegmentKind::Link { from, to } = s.kind {
+                            assert!(graph.edges.iter().any(|e| e.from == from && e.to == to));
+                            assert!((s.from[0] - s.to[0]).hypot(s.from[1] - s.to[1]) <= 2.0);
+                        }
+                    }
+                }
+                for &id in &plan.rejected {
+                    seen[id] += 1;
+                }
+                assert!(seen.iter().all(|&n| n == 1));
+                if !hole {
+                    assert!(plan.rejected.is_empty());
+                    assert_eq!(plan.chains.len(), 1);
+                    assert_eq!(plan.chains[0].nodes.len(), 5);
+                    assert_eq!(plan.chains[0].segments.len(), 24);
+                    let separate = LinkedContours::build(
+                        &topo,
+                        &family,
+                        &graph,
+                        direction,
+                        0.0,
+                        link_limits,
+                        &cancel,
+                    )
+                    .unwrap();
+                    assert_eq!(separate.chains.len(), 5);
+                    assert!(
+                        separate
+                            .chains
+                            .iter()
+                            .all(|c| c.nodes.len() == 1 && c.segments.len() == 4)
+                    );
+                    for short in [
+                        LinkLimits {
+                            segments: 0,
+                            ..link_limits
+                        },
+                        LinkLimits {
+                            candidates: 0,
+                            ..link_limits
+                        },
+                        LinkLimits {
+                            row_checks: 0,
+                            ..link_limits
+                        },
+                    ] {
+                        assert!(
+                            LinkedContours::build(
+                                &topo, &family, &graph, direction, 2.0, short, &cancel
+                            )
+                            .is_err()
+                        );
+                    }
+                }
+            }
+            assert!(
+                LinkedContours::build(
+                    &topo,
+                    &family,
+                    &graph,
+                    Direction::AsGenerated,
+                    f64::NAN,
+                    link_limits,
+                    &cancel
+                )
+                .is_err()
+            );
+            if hole {
+                // Una arista candidata no autoriza cruzar el agujero. Se
+                // inyecta deliberadamente una correspondencia no geometrica
+                // entre dos lazos a ambos lados para probar el verificador.
+                use super::super::{
+                    contour_graph::GraphEdge,
+                    contours::{Contour, ContourLevel},
+                };
+                let mut artificial = ContourFamily {
+                    component: 0,
+                    z: 3.0,
+                    step_mm: 1.0,
+                    frame: family.frame,
+                    levels: Vec::new(),
+                };
+                for (level, points) in [
+                    vec![[2.0, 5.0], [3.0, 5.0], [3.0, 5.5], [2.0, 5.5]],
+                    vec![[7.0, 5.0], [8.0, 5.0], [8.0, 5.5], [7.0, 5.5]],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    artificial.levels.push(ContourLevel {
+                        distance_mm: level as f64 + 0.001,
+                        contours: vec![Contour {
+                            component: 0,
+                            level,
+                            index: 0,
+                            kind: ContourKind::Outer,
+                            points,
+                            admissible: true,
+                        }],
+                    });
+                }
+                let mut candidate =
+                    ContourGraph::build(&artificial, graph_limits, &cancel).unwrap();
+                assert!(candidate.edges.is_empty());
+                candidate.edges.push(GraphEdge { from: 0, to: 1 });
+                candidate.nodes[0].children = 1;
+                candidate.nodes[1].parents = 1;
+                let blocked = LinkedContours::build(
+                    &topo,
+                    &artificial,
+                    &candidate,
+                    Direction::AsGenerated,
+                    10.0,
+                    link_limits,
+                    &cancel,
+                )
+                .unwrap();
+                assert_eq!(blocked.chains.len(), 2);
+                assert!(blocked.rejected.is_empty());
+                // Un lazo marcado admisible pero degenerado se rechaza al revalidar.
+                artificial.levels[1].contours[0].points[1] =
+                    artificial.levels[1].contours[0].points[0];
+                let rejected = LinkedContours::build(
+                    &topo,
+                    &artificial,
+                    &candidate,
+                    Direction::AsGenerated,
+                    10.0,
+                    link_limits,
+                    &cancel,
+                )
+                .unwrap();
+                assert_eq!(rejected.rejected, vec![1]);
+                assert_eq!(rejected.chains.len(), 1);
+            }
+            let stopped = AtomicBool::new(true);
+            assert!(
+                LinkedContours::build(
+                    &topo,
+                    &family,
+                    &graph,
+                    Direction::AsGenerated,
+                    2.0,
+                    link_limits,
+                    &stopped
+                )
+                .is_err()
+            );
             assert_eq!(
                 graph,
                 ContourGraph::build(&family, graph_limits, &cancel).unwrap()
@@ -633,6 +844,45 @@ mod tests {
             row_checks: 100_000,
         };
         let family = ContourFamily::generate(&topo, 1, 0.75, limits, &cancel).unwrap();
+        use super::super::{
+            contour_graph::{ContourGraph, GraphLimits},
+            contour_links::{Direction, LinkLimits, LinkedContours},
+        };
+        let graph = ContourGraph::build(
+            &family,
+            GraphLimits {
+                nodes: 1000,
+                edges: 1000,
+                vertices: 100_000,
+                pair_checks: 100_000,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(graph.nodes[0].children, 2);
+        let plan = LinkedContours::build(
+            &topo,
+            &family,
+            &graph,
+            Direction::AsGenerated,
+            3.0,
+            LinkLimits {
+                segments: 100_000,
+                candidates: 100_000,
+                row_checks: 100_000,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert!(plan.chains.len() >= 2);
+        let mut ids: Vec<_> = plan
+            .chains
+            .iter()
+            .flat_map(|c| c.nodes.iter().copied())
+            .chain(plan.rejected.iter().copied())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..graph.nodes.len()).collect::<Vec<_>>());
         assert_eq!(
             family.levels[0]
                 .contours

@@ -401,6 +401,52 @@ fn d6_contact_field_protects_complete_cells_bvh_zgrid() {
                             )
                             .unwrap();
                             assert_eq!(graph.component, id);
+                            use super::contour_links::{Direction, LinkLimits, LinkedContours};
+                            let plan = LinkedContours::build(
+                                &topology,
+                                &family,
+                                &graph,
+                                Direction::AsGenerated,
+                                6.0,
+                                LinkLimits {
+                                    segments: 200_000,
+                                    candidates: 1_000_000,
+                                    row_checks: 2_000_000,
+                                },
+                                &cancel,
+                            )
+                            .unwrap();
+                            let mut seen = vec![0usize; graph.nodes.len()];
+                            for chain in &plan.chains {
+                                assert!(chain.segments.windows(2).all(|s| s[0].to == s[1].from));
+                                for &node in &chain.nodes {
+                                    seen[node] += 1;
+                                }
+                                for s in &chain.segments {
+                                    let n = ((s.to[0] - s.from[0]).hypot(s.to[1] - s.from[1]) / 0.1)
+                                        .ceil()
+                                        .max(1.0)
+                                        as usize;
+                                    for i in 0..=n {
+                                        let t = i as f64 / n as f64;
+                                        let x = s.from[0] + (s.to[0] - s.from[0]) * t;
+                                        let y = s.from[1] + (s.to[1] - s.from[1]) * t;
+                                        assert!(
+                                            regions.iter().all(|&r| rect_distance2(
+                                                [x, y, x, y],
+                                                r
+                                            ) >= (RADIUS + allowance
+                                                - EPS)
+                                                .powi(2)),
+                                            "{engine} {fixture:?} Z={z} enlace ({x},{y})"
+                                        );
+                                    }
+                                }
+                            }
+                            for &node in &plan.rejected {
+                                seen[node] += 1;
+                            }
+                            assert!(seen.iter().all(|&n| n == 1));
                             assert_eq!(graph.z, z);
                             assert_eq!(
                                 graph.nodes.len(),
