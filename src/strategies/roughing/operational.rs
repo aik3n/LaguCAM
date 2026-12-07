@@ -1,5 +1,5 @@
 //! D6.16b: adaptador experimental de geometria, accesos y trayectoria neutral.
-//! La geometria neutral conserva F especifico; activacion del trabajo pendiente de parametros D6.
+//! La geometria neutral conserva F especifico; seleccion experimental en contour_job.
 //! Modelo nominal de fresa plana y bruto rectangular, con acceso desde arriba.
 use super::{
     contact_field::{ContactField, FieldPlan, FieldSpec},

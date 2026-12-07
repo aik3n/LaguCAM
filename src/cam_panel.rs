@@ -129,13 +129,26 @@ impl CamPanel {
             let StrategyResultDetails::Roughing(details) = &outcome.details else {
                 unreachable!()
             };
-            let message = format!(
-                "Desbaste: {} movimientos de corte, {} tramos interiores omitidos. Validacion: {}.{}",
-                outcome.validation.cutting_moves,
-                details.skipped_interior,
-                validation_label(&outcome.validation),
-                first_issue
-            );
+            let message = if let Some(r) = &details.contour_preview {
+                format!(
+                    "Contornos (experimental, solo vista CAM): {} cortes, {} grupos aceptados, {} rechazados, {} contornos sin resolver, {} interiores omitidos. NC no habilitado. {}{}",
+                    outcome.validation.cutting_moves,
+                    r.accepted_batches,
+                    r.rejected_batches,
+                    r.unresolved_nodes,
+                    details.skipped_interior,
+                    validation_label(&outcome.validation),
+                    first_issue
+                )
+            } else {
+                format!(
+                    "Desbaste: {} movimientos de corte, {} tramos interiores omitidos. Validacion: {}.{}",
+                    outcome.validation.cutting_moves,
+                    details.skipped_interior,
+                    validation_label(&outcome.validation),
+                    first_issue
+                )
+            };
             let report = CamReportDetails::Roughing(details.clone());
             if self.report_group_pending {
                 self.last_reports.clear();
@@ -293,6 +306,16 @@ impl CamPanel {
                                             "Tramos interiores omitidos: {}",
                                             r.skipped_interior
                                         ));
+                                        if let Some(d) = &r.contour_preview {
+                                            ui.colored_label(egui::Color32::YELLOW, "Contornos experimental: NC y simulacion no habilitados");
+                                            ui.label(format!("Grupos aceptados: {} · rechazados: {}", d.accepted_batches, d.rejected_batches));
+                                            ui.label(format!("Contornos sin resolver: {}", d.unresolved_nodes));
+                                            ui.collapsing("Material pendiente estimado por nivel (mm²)", |ui| {
+                                                for &(z, area) in &d.pending_by_z {
+                                                    ui.label(format!("Z={z:.3} mm: {area:.3} mm²"));
+                                                }
+                                            });
+                                        }
                                         ui.label(entry.validation.as_str());
                                         ui.collapsing("Detalles técnicos", |ui| {
                                             ui.monospace(entry.full_text());

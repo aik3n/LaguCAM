@@ -106,7 +106,19 @@ impl StrategyCalculationInputs {
     pub(crate) fn version(self) -> u32 {
         match self {
             Self::Parallel(_) => parallel::params::CALCULATION_VERSION,
-            Self::Roughing(_) => 1,
+            Self::Roughing(_) => 2,
+        }
+    }
+
+    pub(crate) fn contour_feed(
+        self,
+        conditions: cam_libre_visor::cam_contract::CuttingConditions,
+    ) -> Option<f64> {
+        match self {
+            Self::Roughing(p) if p.algorithm == roughing::params::RoughingAlgorithm::Contours => {
+                conditions.feed_mm_min
+            }
+            _ => None,
         }
     }
 
@@ -184,6 +196,7 @@ mod roughing_result_tests {
             phase_seconds: [0.1, 0.2, 0.3, 0.3, 0.1],
             queries: 100,
             row_levels: 20,
+            contour_preview: None,
         };
         assert!(details.full_text().contains("skipped_interior=3"));
         assert!(details.full_text().contains("engine=Z-grid"));

@@ -4,7 +4,9 @@ use super::operations::{
     AreaXY, AreaZ, Operation, OperationArea, OperationKind, OperationStatus, nc_tool_number_valid,
 };
 use crate::strategies::parallel::params::SavedParallelParameters;
-use crate::strategies::roughing::params::RoughingParameters;
+use crate::strategies::roughing::params::{
+    ContourParameters, RoughingAlgorithm, RoughingParameters,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +34,10 @@ struct SavedRoughingParameters {
     approach_mm: f64,
     along_x: bool,
     pass_pattern: RasterPattern,
+    #[serde(default, skip_serializing_if = "RoughingAlgorithm::is_legacy")]
+    algorithm: RoughingAlgorithm,
+    #[serde(default, skip_serializing_if = "ContourParameters::is_default")]
+    contours: ContourParameters,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     depth_mm: Option<f64>,
 }
@@ -47,6 +53,8 @@ impl From<RoughingParameters> for SavedRoughingParameters {
             approach_mm: p.approach_mm,
             along_x: p.along_x,
             pass_pattern: p.pass_pattern,
+            algorithm: p.algorithm,
+            contours: p.contours,
             depth_mm: None,
         }
     }
@@ -63,6 +71,8 @@ impl SavedRoughingParameters {
             approach_mm: self.approach_mm,
             along_x: self.along_x,
             pass_pattern: self.pass_pattern,
+            algorithm: self.algorithm,
+            contours: self.contours,
         }
     }
 }
@@ -367,6 +377,31 @@ mod tests {
         ops.items[i].kind = OperationKind::ParallelTest(Default::default());
         let saved = SavedOperation::capture(&ops.items[i]);
         assert_eq!(saved.restore().unwrap().area, OperationArea::Stock);
+    }
+
+    #[test]
+    fn contour_parameters_roundtrip_and_legacy_defaults() {
+        use crate::strategies::roughing::params::{DirectEntryPolicy, ProgressiveEntry};
+        let mut ops = crate::project::operations::Operations::default();
+        let i = ops.add_new().unwrap();
+        let mut p = RoughingParameters::default();
+        ops.items[i].kind = OperationKind::Roughing(p);
+        let legacy = serde_json::to_value(SavedOperation::capture(&ops.items[i])).unwrap();
+        assert!(legacy["roughing"]["parameters"].get("algorithm").is_none());
+        let old: SavedOperation = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old.restore().unwrap().kind, OperationKind::Roughing(p));
+        p.algorithm = RoughingAlgorithm::Contours;
+        p.contours.direct = DirectEntryPolicy::OnlyIfNecessary;
+        p.contours.direct_feed_percent = Some(25.0);
+        p.contours.progressive = ProgressiveEntry::Ramp;
+        p.contours.ramp_travel_mm = Some(4.0);
+        p.contours.ramp_pitch_mm = Some(0.5);
+        ops.items[i].kind = OperationKind::Roughing(p);
+        let saved = SavedOperation::capture(&ops.items[i]);
+        saved.validate(10.0).unwrap();
+        let wire = serde_json::to_value(saved).unwrap();
+        let decoded: SavedOperation = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.restore().unwrap().kind, OperationKind::Roughing(p));
     }
 
     #[test]

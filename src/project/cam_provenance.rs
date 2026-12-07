@@ -31,6 +31,7 @@ pub struct CamProvenance {
     stock_size: [f64; 3],
     tool: ToolSignature,
     calculation: StrategyCalculationInputs,
+    contour_feed_mm_min: Option<f64>,
     area: super::operations::OperationArea,
     area_in_model: super::operations::AreaBounds,
     clearance_mm: f64,
@@ -101,6 +102,7 @@ impl CamProvenance {
             stock_size: stock.size,
             tool,
             calculation,
+            contour_feed_mm_min: calculation.contour_feed(operation.conditions),
             area: operation.area,
             area_in_model,
             clearance_mm: project.clearance_mm,
@@ -146,6 +148,7 @@ impl CamProvenance {
             || stock.size != self.stock_size
             || self.clearance_mm != project.clearance_mm
             || self.calculation != calculation
+            || self.contour_feed_mm_min != calculation.contour_feed(op.conditions)
             || self.area != op.area
             || op.area.model_bounds(project).ok() != Some(self.area_in_model)
             || !signature_current(library, op.tool_id.as_deref(), &self.tool)
@@ -255,6 +258,34 @@ mod tests {
         let signature = resolve_cutter(&library, Some(&id), 1.0).unwrap().signature;
         let provenance = CamProvenance::capture(&project, index, &path, signature, None).unwrap();
         (project, library, path, provenance)
+    }
+
+    #[test]
+    fn contour_calculation_tracks_feed_and_entry_parameters() {
+        use crate::strategies::roughing::params::{
+            DirectEntryPolicy, RoughingAlgorithm, RoughingParameters,
+        };
+        let (mut project, library, path, original) = sample_fixture();
+        let mut p = RoughingParameters {
+            algorithm: RoughingAlgorithm::Contours,
+            ..Default::default()
+        };
+        p.contours.direct = DirectEntryPolicy::Yes;
+        p.contours.direct_feed_percent = Some(25.0);
+        project.operations.items[0].kind = OperationKind::Roughing(p);
+        project.operations.items[0].area = crate::project::operations::OperationArea::Stock;
+        let stamp =
+            CamProvenance::capture(&project, 0, &path, original.tool_signature().clone(), None)
+                .unwrap();
+        assert!(stamp.is_current(&project, 0, &library, None));
+        let previous = project.operations.items[0].conditions.feed_mm_min;
+        project.operations.items[0].conditions.feed_mm_min = Some(789.0);
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        project.operations.items[0].conditions.feed_mm_min = previous;
+        p.contours.direct_feed_percent = Some(50.0);
+        project.operations.items[0].kind = OperationKind::Roughing(p);
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

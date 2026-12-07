@@ -24,6 +24,14 @@ pub(crate) struct CamResult {
     pub(crate) details: StrategyResultDetails,
 }
 
+impl CamResult {
+    pub(crate) fn is_nc_eligible(&self) -> bool {
+        self.validation.is_structurally_valid()
+            && self.validation.cutting_moves != 0
+            && !matches!(&self.details, StrategyResultDetails::Roughing(r) if r.contour_preview.is_some())
+    }
+}
+
 /// La identidad transitoria y la procedencia no pueden separarse del resultado.
 struct StoredCamResult {
     id: u64,
@@ -118,7 +126,7 @@ impl CamResults {
     /// entradas se sigue comprobando mediante la sincronizacion CAM existente.
     pub(crate) fn nc_result(&self, index: usize) -> Option<(&PlannedToolpath, CuttingConditions)> {
         let outcome = self.get(&index)?;
-        if !outcome.validation.is_structurally_valid() || outcome.validation.cutting_moves == 0 {
+        if !outcome.is_nc_eligible() {
             return None;
         }
         Some((&outcome.linked, outcome.conditions))

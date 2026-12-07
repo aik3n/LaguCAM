@@ -1,7 +1,7 @@
 //! Adaptacion de desbaste a la ejecucion CAM comun, sin editor propio.
 use super::{
     geometry::{self, RoughingWorkPlan},
-    params::RoughingParameters,
+    params::{RoughingAlgorithm, RoughingParameters},
     result::RoughingResultDetails,
 };
 use crate::strategies::StrategyResultDetails;
@@ -90,7 +90,11 @@ pub(crate) fn start(
     let repaint = ctx.clone();
     let job = CamJob::start(
         "lagucam-roughing",
-        PHASES,
+        if params.algorithm == RoughingAlgorithm::Contours {
+            super::contour_job::PHASES
+        } else {
+            PHASES
+        },
         usize::MAX,
         1,
         provenance,
@@ -98,13 +102,31 @@ pub(crate) fn start(
         move |stamp, cache, cancel, _, phases| {
             // Validar el plan de recursos antes de reservar geometria. Con
             // memoria sin limite, el recuento Z puede ser grande: fuera de UI.
-            let work = RoughingWorkPlan::new(p, total_budget, cancel)?;
-            let budget = work.geometry_budget(total_budget)?;
-            phases.advance(1);
-            let result = calculate(
-                &path, size, triangles, &work, conditions, step, affine, budget, stamp, cache,
-                cancel, phases,
-            )?;
+            let result = if params.algorithm == RoughingAlgorithm::Contours {
+                super::contour_job::calculate(
+                    &path,
+                    size,
+                    triangles,
+                    p,
+                    params,
+                    conditions,
+                    step,
+                    affine,
+                    total_budget,
+                    stamp,
+                    cache,
+                    cancel,
+                    phases,
+                )?
+            } else {
+                let work = RoughingWorkPlan::new(p, total_budget, cancel)?;
+                let budget = work.geometry_budget(total_budget)?;
+                phases.advance(1);
+                calculate(
+                    &path, size, triangles, &work, conditions, step, affine, budget, stamp, cache,
+                    cancel, phases,
+                )?
+            };
             let mut result = result;
             if cancel.load(Ordering::Relaxed) {
                 return Err("Calculo cancelado".into());
@@ -195,6 +217,7 @@ fn calculate(
             phase_seconds: [0.0; 5],
             queries: work.counts().0,
             row_levels: work.counts().1,
+            contour_preview: None,
         }),
     };
     *cache = Some(GeometryCache {

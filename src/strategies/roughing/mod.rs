@@ -6,6 +6,7 @@ mod benchmark;
 mod contact_field;
 #[allow(dead_code, reason = "D6: grafo aun no conectado a las trayectorias")]
 mod contour_graph;
+mod contour_job;
 #[allow(dead_code, reason = "D6: enlaces aun no conectados a las trayectorias")]
 mod contour_links;
 #[allow(
@@ -49,7 +50,7 @@ mod material;
 mod metrics;
 #[allow(
     dead_code,
-    reason = "D6: adaptador experimental pendiente de parametros y activacion"
+    reason = "D6: adaptador experimental; metodos de ensayo y diagnostico"
 )]
 mod operational;
 pub(crate) mod params;
