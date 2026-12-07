@@ -131,8 +131,8 @@ impl RowBounds<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::layers::LevelPlan;
     use super::*;
-    use crate::strategies::layers::LevelPlan;
 
     #[test]
     fn rows_share_longitudinal_coordinates_and_keep_independent_contacts() {

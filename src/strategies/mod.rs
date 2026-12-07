@@ -1,11 +1,8 @@
 //! Estrategias CAM incorporadas.
-pub(crate) mod layers;
 pub(crate) mod parallel;
-pub(crate) mod roughing_bvh;
-pub(crate) mod roughing_editor;
-pub(crate) mod roughing_job;
-pub(crate) mod roughing_params;
-pub(crate) mod roughing_spans;
+pub(crate) mod roughing;
+
+use roughing::result::RoughingResultDetails;
 
 use crate::project::operations::OperationKind;
 
@@ -42,7 +39,7 @@ impl MaterialRequirement {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum StrategyCalculationInputs {
     Parallel(parallel::params::ParallelCalculationInputs),
-    Roughing(roughing_params::RoughingParameters),
+    Roughing(roughing::params::RoughingParameters),
 }
 
 impl StrategyCalculationInputs {
@@ -74,10 +71,10 @@ mod material_requirement_tests {
 
     #[test]
     fn roughing_identity_changes_with_stepdown() {
-        let p = roughing_params::RoughingParameters::default();
+        let p = roughing::params::RoughingParameters::default();
         let a = StrategyCalculationInputs::from_kind(&OperationKind::Roughing(p)).unwrap();
         let b = StrategyCalculationInputs::from_kind(&OperationKind::Roughing(
-            roughing_params::RoughingParameters {
+            roughing::params::RoughingParameters {
                 stepdown: p.stepdown + 1.0,
                 ..p
             },
@@ -107,43 +104,9 @@ mod material_requirement_tests {
 
 /// Detalles tipados; el resultado comun no depende de campos del raster.
 /// Despacho estatico: al incorporar otra estrategia se amplian las variantes.
-#[derive(Clone, Debug)]
-pub(crate) struct RoughingResultDetails {
-    pub(crate) geometry_step_mm: Option<f64>,
-    pub(crate) skipped_interior: usize,
-    pub(crate) elapsed_seconds: f64,
-    pub(crate) phase_seconds: [f64; 5],
-    pub(crate) queries: usize,
-    pub(crate) row_levels: usize,
-}
-
-impl RoughingResultDetails {
-    pub(crate) fn full_text(&self) -> String {
-        format!(
-            "[CAM ROUGHING] engine={} geometry_step_mm={:?} skipped_interior={} total_s={:.6} queries={} row_levels={} resources_s={:.6} geometry_s={:.6} contacts_s={:.6} planning_s={:.6} validation_finalize_s={:.6}",
-            if self.geometry_step_mm.is_some() {
-                "Z-grid"
-            } else {
-                "BVH"
-            },
-            self.geometry_step_mm,
-            self.skipped_interior,
-            self.elapsed_seconds,
-            self.queries,
-            self.row_levels,
-            self.phase_seconds[0],
-            self.phase_seconds[1],
-            self.phase_seconds[2],
-            self.phase_seconds[3],
-            self.phase_seconds[4]
-        )
-    }
-}
-
 #[derive(Debug)]
 pub(crate) enum StrategyResultDetails {
     Parallel(parallel::result::ParallelResultDetails),
-    #[allow(dead_code, reason = "Pendiente de conectar el worker de desbaste")]
     Roughing(RoughingResultDetails),
 }
 

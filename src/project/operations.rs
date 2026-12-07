@@ -1,6 +1,6 @@
 //! Operaciones CAM: definiciones persistentes, independientes del visor y de OpenGL.
 pub use crate::strategies::parallel::params::ParallelTestParameters;
-use crate::strategies::roughing_params::RoughingParameters;
+use crate::strategies::roughing::params::RoughingParameters;
 use crate::tools::model::ToolId;
 use cam_libre_visor::cam_contract::CuttingConditions;
 #[cfg(test)]

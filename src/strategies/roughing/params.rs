@@ -1,5 +1,5 @@
 //! Parametros propios del desbaste por niveles; sin herramienta duplicada.
-use super::roughing_bvh::RoughingBvhParams;
+use super::geometry::RoughingBvhParams;
 use cam_libre_visor::toolpath::RasterPattern;
 use serde::{Deserialize, Serialize};
 

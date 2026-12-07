@@ -18,7 +18,7 @@ use crate::strategies::parallel::result::ParallelResultDetails;
 use crate::strategies::parallel::{
     CAM_PHASES, SamplingPlan, compute_cached, ensure_geometry_supported,
 };
-use crate::strategies::{RoughingResultDetails, StrategyResultDetails};
+use crate::strategies::{StrategyResultDetails, roughing::result::RoughingResultDetails};
 
 #[cfg(test)]
 use crate::stl::Bounds;
@@ -125,7 +125,7 @@ impl TestParallelPanel {
             OperationKind::ParallelTest(params) => *params,
             OperationKind::Placeholder => return Err("Selecciona primero una estrategia".into()),
             OperationKind::Roughing(params) => {
-                return crate::strategies::roughing_job::start(
+                return crate::strategies::roughing::job::start(
                     cam,
                     index,
                     project,

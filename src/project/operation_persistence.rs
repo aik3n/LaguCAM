@@ -4,7 +4,7 @@ use super::operations::{
     AreaXY, AreaZ, Operation, OperationArea, OperationKind, OperationStatus, nc_tool_number_valid,
 };
 use crate::strategies::parallel::params::SavedParallelParameters;
-use crate::strategies::roughing_params::RoughingParameters;
+use crate::strategies::roughing::params::RoughingParameters;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

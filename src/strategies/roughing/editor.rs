@@ -1,7 +1,7 @@
 //! Editor de parametros de desbaste por niveles Z. No posee el borrador ni el trabajo CAM.
 use crate::{
     operation_editor::{operation_editor_grid, operation_editor_label},
-    strategies::roughing_params::RoughingParameters,
+    strategies::roughing::params::RoughingParameters,
     work_units::WorkUnits,
 };
 use cam_libre_visor::toolpath::RasterPattern;

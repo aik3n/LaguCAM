@@ -1,9 +1,10 @@
 //! Adaptacion de desbaste a la ejecucion CAM comun, sin editor propio.
 use super::{
-    RoughingResultDetails, StrategyResultDetails,
-    roughing_bvh::{self, RoughingWorkPlan},
-    roughing_params::RoughingParameters,
+    geometry::{self, RoughingWorkPlan},
+    params::RoughingParameters,
+    result::RoughingResultDetails,
 };
+use crate::strategies::StrategyResultDetails;
 use crate::{
     cam_execution::CamJob,
     cam_geometry_cache::{CachedSource, GeometryCache},
@@ -171,7 +172,7 @@ fn calculate(
             .ok_or("Presupuesto de kernel insuficiente")?;
         phases.advance(2);
         let plan =
-            roughing_bvh::compute_zgrid(source.grid(), work, kernel_budget, cancel, Some(phases))?;
+            geometry::compute_zgrid(source.grid(), work, kernel_budget, cancel, Some(phases))?;
         source.check_source()?;
         (plan, CachedSource::Grid(source))
     } else {
@@ -202,7 +203,7 @@ fn calculate(
             return Err("El STL no coincide con el modelo abierto".into());
         }
         phases.advance(2);
-        let plan = roughing_bvh::compute_bvh(&mut solver, work, cancel, Some(phases))?;
+        let plan = geometry::compute_bvh(&mut solver, work, cancel, Some(phases))?;
         solver.release_read_cache();
         (plan, CachedSource::Bvh(solver, report))
     };

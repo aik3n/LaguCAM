@@ -2,9 +2,7 @@
 //! Sin UI, cache de proyecto, postprocesado ni simulacion.
 use super::{
     layers::LevelPlan,
-    roughing_spans::{
-        LateralPlan, MOVES_PER_ROW_LEVEL, build_flat_row, movement_capacity, plan_lateral,
-    },
+    spans::{LateralPlan, MOVES_PER_ROW_LEVEL, build_flat_row, movement_capacity, plan_lateral},
 };
 use cam_libre_visor::cam_geometry::contact_solver::{ContactQuery, ContactSolver, CutterGeometry};
 use cam_libre_visor::cam_geometry::zgrid::{Grid, PhaseBank};
@@ -116,7 +114,7 @@ impl RoughingWorkPlan {
             .checked_mul(std::mem::size_of::<Option<f64>>())
             .ok_or("Memoria de contactos fuera de rango")?;
         let row_bytes = row_count
-            .checked_mul(std::mem::size_of::<super::roughing_spans::RowBounds<'_>>())
+            .checked_mul(std::mem::size_of::<super::spans::RowBounds<'_>>())
             .ok_or("Memoria de filas fuera de rango")?;
         // Una clasificacion a la vez: spans puede crecer geometricamente hasta
         // ceil(nx/2). Contar simultaneamente buffer antiguo y nuevo, y 2 tramos accesibles.

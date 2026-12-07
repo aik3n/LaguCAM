@@ -9,8 +9,7 @@ use crate::{
     },
     strategies::{
         parallel::{editor as parallel_editor, params::ParallelTestParameters as Parameters},
-        roughing_editor,
-        roughing_params::RoughingParameters,
+        roughing::{self, params::RoughingParameters},
     },
     tools::model::{ToolGeometry, ToolLibrary},
     work_units::WorkUnits,
@@ -433,7 +432,7 @@ impl OperationEditor {
                                     OperationKind::ParallelTest(p) => parallel_editor::show_strategy_fields(
                                         ui, p, units, running, cam.geometry_step_mm(),
                                     ),
-                                    OperationKind::Roughing(p) => roughing_editor::show_strategy_fields(
+                                    OperationKind::Roughing(p) => roughing::editor::show_strategy_fields(
                                         ui, p, units, running, cam.geometry_step_mm(),
                                     ),
                                     OperationKind::Placeholder => {
@@ -481,7 +480,7 @@ impl OperationEditor {
                                     OperationKind::ParallelTest(p) => parallel_editor::show_motion_fields(
                                         ui, p, units, running, project.clearance_mm,
                                     ),
-                                    OperationKind::Roughing(p) => roughing_editor::show_motion_fields(
+                                    OperationKind::Roughing(p) => roughing::editor::show_motion_fields(
                                         ui, p, units, running, project.clearance_mm,
                                     ),
                                     OperationKind::Placeholder => {
