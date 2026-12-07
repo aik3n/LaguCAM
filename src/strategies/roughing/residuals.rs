@@ -174,14 +174,19 @@ impl ExteriorResidualPlan {
                     }
                     // El barrido debe aumentar V, no solo atravesar un lugar
                     // que parece pendiente. El modelo previo rechaza P.
-                    result.projected.apply_verified_segment(
-                        [a[0], a[1], result.z],
-                        [b[0], b[1], result.z],
-                        radius,
-                        max_strip,
-                        limit,
-                        cancelled,
-                    )?;
+                    result
+                        .projected
+                        .apply_verified_segment(
+                            [a[0], a[1], result.z],
+                            [b[0], b[1], result.z],
+                            radius,
+                            max_strip,
+                            limit,
+                            cancelled,
+                        )
+                        .map_err(|error| {
+                            format!("phase=exterior_residual_projection component={id}: {error}")
+                        })?;
                     let area = area2(result.projected.removed());
                     if area < previous_area {
                         return Err("Area eliminada decreciente".into());

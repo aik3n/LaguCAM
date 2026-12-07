@@ -204,13 +204,23 @@ impl MaterialLayer {
         }
         // Control adicional: no ocultar una invasion recortando contra P.
         // No sustituye la verificacion previa del disco nominal completo.
-        if !self.protected.paths().is_empty()
-            && !clipped
-                .boolean(&self.protected, BooleanOp::Intersection, limit, cancelled)?
-                .paths()
-                .is_empty()
-        {
-            return Err("Barrido intersecta material protegido".into());
+        if !self.protected.paths().is_empty() {
+            let overlap =
+                clipped.boolean(&self.protected, BooleanOp::Intersection, limit, cancelled)?;
+            if !overlap.paths().is_empty() {
+                return Err(format!(
+                    "Barrido intersecta material protegido: layer_z_mm={:.9} from_xyz={:?} to_xyz={:?} clipped_from_xy={:?} clipped_to_xy={:?} sweep_radius_mm={:.9} strip_mm={:.9} overlap_mm2={:.9} swept_in_stock_mm2={:.9}",
+                    self.z,
+                    from,
+                    to,
+                    a,
+                    b,
+                    radius,
+                    max_strip,
+                    overlap.area_mm2(),
+                    clipped.area_mm2()
+                ));
+            }
         }
         let removed = self
             .removed
@@ -493,18 +503,23 @@ mod tests {
         let island = rect(frame, [4.0, 4.0, 6.0, 6.0]);
         let mut layer = MaterialLayer::initial(4.0, STOCK, &island, LIMIT, &cancel).unwrap();
         let initial = layer.pending().clone();
-        assert!(
-            layer
-                .apply_verified_segment(
-                    [0.0, 5.0, 4.0],
-                    [10.0, 5.0, 4.0],
-                    1.0,
-                    0.02,
-                    LIMIT,
-                    &cancel
-                )
-                .is_err()
-        );
+        let error = layer
+            .apply_verified_segment([0.0, 5.0, 4.0], [10.0, 5.0, 4.0], 1.0, 0.02, LIMIT, &cancel)
+            .unwrap_err();
+        assert!(error.contains("Barrido intersecta material protegido"));
+        assert!(error.contains("layer_z_mm=4.000000000"));
+        assert!(error.contains("from_xyz=[0.0, 5.0, 4.0]"));
+        assert!(error.contains("to_xyz=[10.0, 5.0, 4.0]"));
+        let overlap: f64 = error
+            .split_once("overlap_mm2=")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(overlap > 3.8 && overlap <= 4.0);
         assert_eq!(layer.pending(), &initial);
         assert!(layer.removed().paths().is_empty());
         assert!(

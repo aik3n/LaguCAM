@@ -164,14 +164,22 @@ impl Work<'_> {
             return Err("Limite de movimientos de vaciado excedido".into());
         }
         self.plan.moves.try_reserve(1).map_err(|e| e.to_string())?;
-        self.plan.projected.apply_verified_segment(
-            from,
-            to,
-            self.spec.radius,
-            self.spec.max_strip,
-            self.limits.vertices,
-            self.cancelled,
-        )?;
+        self.plan
+            .projected
+            .apply_verified_segment(
+                from,
+                to,
+                self.spec.radius,
+                self.spec.max_strip,
+                self.limits.vertices,
+                self.cancelled,
+            )
+            .map_err(|error| {
+                format!(
+                    "phase=interior_projection component={} entry={:?} move={:?}: {error}",
+                    self.plan.component, self.plan.entry, kind
+                )
+            })?;
         self.plan.moves.push(PocketMove {
             from,
             to,
@@ -617,14 +625,21 @@ impl PocketPlan {
                     // pasada sin ganancia de material (ni su enlace).
                     let before = area2(work.plan.projected.removed());
                     let mut trial = work.plan.projected.clone();
-                    trial.apply_verified_segment(
-                        at(a, z),
-                        at(b, z),
-                        spec.radius,
-                        spec.max_strip,
-                        limit,
-                        cancelled,
-                    )?;
+                    trial
+                        .apply_verified_segment(
+                            at(a, z),
+                            at(b, z),
+                            spec.radius,
+                            spec.max_strip,
+                            limit,
+                            cancelled,
+                        )
+                        .map_err(|error| {
+                            format!(
+                                "phase=interior_residual_trial component={}: {error}",
+                                region.component
+                            )
+                        })?;
                     let after = area2(trial.removed());
                     if after < before {
                         return Err("Area eliminada decreciente".into());

@@ -24,11 +24,24 @@ pub(crate) struct CamResult {
     pub(crate) details: StrategyResultDetails,
 }
 
+/// Finalidad explicita del consumidor NC. Simular no concede permiso de exportar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NcPurpose {
+    Export,
+    Simulation,
+}
+
 impl CamResult {
+    pub(crate) fn is_simulation_eligible(&self) -> bool {
+        self.validation.is_structurally_valid() && self.validation.cutting_moves != 0
+    }
+
+    pub(crate) fn is_experimental(&self) -> bool {
+        matches!(&self.details, StrategyResultDetails::Roughing(r) if r.contour_preview.is_some())
+    }
+
     pub(crate) fn is_nc_eligible(&self) -> bool {
-        self.validation.is_structurally_valid()
-            && self.validation.cutting_moves != 0
-            && !matches!(&self.details, StrategyResultDetails::Roughing(r) if r.contour_preview.is_some())
+        self.is_simulation_eligible() && !self.is_experimental()
     }
 }
 
@@ -122,14 +135,30 @@ impl CamResults {
             .collect();
     }
 
-    /// Solo trayectorias con corte y validez estructural. La vigencia de sus
-    /// entradas se sigue comprobando mediante la sincronizacion CAM existente.
-    pub(crate) fn nc_result(&self, index: usize) -> Option<(&PlannedToolpath, CuttingConditions)> {
+    /// Seleccion por finalidad, conservando la validez estructural y el corte.
+    /// La vigencia de entradas se comprueba mediante la sincronizacion CAM.
+    pub(crate) fn result_for(
+        &self,
+        index: usize,
+        purpose: NcPurpose,
+    ) -> Option<(&PlannedToolpath, CuttingConditions)> {
         let outcome = self.get(&index)?;
-        if !outcome.is_nc_eligible() {
-            return None;
-        }
-        Some((&outcome.linked, outcome.conditions))
+        let eligible = match purpose {
+            NcPurpose::Export => outcome.is_nc_eligible(),
+            NcPurpose::Simulation => outcome.is_simulation_eligible(),
+        };
+        eligible.then_some((&outcome.linked, outcome.conditions))
+    }
+
+    pub(crate) fn nc_result(&self, index: usize) -> Option<(&PlannedToolpath, CuttingConditions)> {
+        self.result_for(index, NcPurpose::Export)
+    }
+
+    pub(crate) fn simulation_result(
+        &self,
+        index: usize,
+    ) -> Option<(&PlannedToolpath, CuttingConditions)> {
+        self.result_for(index, NcPurpose::Simulation)
     }
 
     pub(crate) fn nc_result_id(&self, index: usize) -> Option<u64> {
@@ -138,9 +167,29 @@ impl CamResults {
         (id != 0).then_some(id)
     }
 
-    pub(crate) fn nc_tool_signature(&self, index: usize) -> Option<ToolSignature> {
-        self.nc_result(index)?;
+    /// Identidad del resultado para simulacion y revision de trabajos.
+    /// No equivale a permiso de exportacion.
+    pub(crate) fn simulation_result_id(&self, index: usize) -> Option<u64> {
+        self.simulation_result(index)?;
+        let id = self.entries.get(&index)?.id;
+        (id != 0).then_some(id)
+    }
+
+    pub(crate) fn tool_signature_for(
+        &self,
+        index: usize,
+        purpose: NcPurpose,
+    ) -> Option<ToolSignature> {
+        self.result_for(index, purpose)?;
         Some(self.provenance(&index)?.tool_signature().clone())
+    }
+
+    pub(crate) fn nc_tool_signature(&self, index: usize) -> Option<ToolSignature> {
+        self.tool_signature_for(index, NcPurpose::Export)
+    }
+
+    pub(crate) fn simulation_tool_signature(&self, index: usize) -> Option<ToolSignature> {
+        self.tool_signature_for(index, NcPurpose::Simulation)
     }
 }
 

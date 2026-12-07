@@ -220,7 +220,136 @@ impl FieldPlan {
     }
 }
 
+// Mismos intervalos enteros que outer_rect de la proteccion, incluso
+// redondeo hacia fuera. Los cuatro limites se mantienen monotones.
+pub(super) fn outer_interval(
+    frame: super::polygons::PolygonFrame,
+    axis: usize,
+    lo: f64,
+    hi: f64,
+) -> Result<[i64; 2], String> {
+    Ok([
+        frame.encode_axis(axis, lo.next_down())? - 4,
+        frame.encode_axis(axis, hi.next_up())? + 4,
+    ])
+}
+
+fn quantized_intervals(
+    frame: super::polygons::PolygonFrame,
+    axis: usize,
+    edges: &[f64],
+    cancelled: &AtomicBool,
+) -> Result<Vec<[i64; 2]>, String> {
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(edges.len() - 1)
+        .map_err(|e| e.to_string())?;
+    for w in edges.windows(2) {
+        check_cancelled(cancelled)?;
+        result.push(outer_interval(frame, axis, w[0], w[1])?);
+    }
+    Ok(result)
+}
+
+fn interval_gap(a: [i64; 2], b: [i64; 2]) -> i64 {
+    (a[0] - b[1]).max(b[0] - a[1]).max(0)
+}
+
 impl ContactField {
+    /// Complementa el campo STL con la envolvente P de la sonda. No reduce
+    /// ninguna cota, ni modifica P, ni certifica colisiones de maquina.
+    /// Una celda de centros se eleva hasta la maxima cota de sonda de las
+    /// celdas cuya caja cuantizada puede tocar el disco nominal. La misma
+    /// cuantizacion exterior se usa al construir P. Independiente de Z.
+    /// Solo usar sobre campos locales, descartar ambos si falla/cancela.
+    pub(super) fn enforce_probe_coherence(
+        &mut self,
+        probe: &Self,
+        frame: super::polygons::PolygonFrame,
+        radius: f64,
+        max_checks: usize,
+        scratch_bytes: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<(usize, usize), String> {
+        use super::polygons::{MAX_COORD, SCALE};
+        check_cancelled(cancelled)?;
+        let scaled = (radius * SCALE).next_up().ceil();
+        if !scaled.is_finite() || scaled <= 0.0 || scaled > (MAX_COORD / 4) as f64 {
+            return Err("Radio de coherencia fuera de rango".into());
+        }
+        // Cuatro unidades adicionales conservadoras; el barrido se construye
+        // dentro del disco cuantizado, nunca con el radio ampliado de consulta.
+        let r = scaled as i64 + 4;
+        let r2 = i128::from(r) * i128::from(r);
+        let count = [
+            self.x.len() - 1,
+            self.y.len() - 1,
+            probe.x.len() - 1,
+            probe.y.len() - 1,
+        ]
+        .into_iter()
+        .try_fold(0usize, |a, b| a.checked_add(b))
+        .ok_or("Ejes de coherencia fuera de rango")?;
+        if count
+            .checked_mul(std::mem::size_of::<[i64; 2]>())
+            .is_none_or(|b| b > scratch_bytes)
+        {
+            return Err("Presupuesto de ejes de coherencia excedido".into());
+        }
+        let tx = quantized_intervals(frame, 0, &self.x, cancelled)?;
+        let ty = quantized_intervals(frame, 1, &self.y, cancelled)?;
+        let px = quantized_intervals(frame, 0, &probe.x, cancelled)?;
+        let py = quantized_intervals(frame, 1, &probe.y, cancelled)?;
+        let capacity = [tx.capacity(), ty.capacity(), px.capacity(), py.capacity()]
+            .into_iter()
+            .try_fold(0usize, |a, b| a.checked_add(b))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<[i64; 2]>()))
+            .ok_or("Memoria de ejes de coherencia fuera de rango")?;
+        if capacity > scratch_bytes {
+            return Err("Presupuesto de ejes de coherencia excedido".into());
+        }
+        let mut left = max_checks;
+        let mut raised = 0usize;
+        for (iy, &y) in ty.iter().enumerate() {
+            check_cancelled(cancelled)?;
+            let y0 = py.partition_point(|p| p[1] < y[0] - r);
+            let y1 = py.partition_point(|p| p[0] <= y[1] + r);
+            for (ix, &x) in tx.iter().enumerate() {
+                check_cancelled(cancelled)?;
+                left = left
+                    .checked_sub(1)
+                    .ok_or("Limite de comprobaciones de coherencia excedido")?;
+                let x0 = px.partition_point(|p| p[1] < x[0] - r);
+                let x1 = px.partition_point(|p| p[0] <= x[1] + r);
+                let slot = &mut self.heights[iy * tx.len() + ix];
+                let original = *slot;
+                for (j, &p_y) in py.iter().enumerate().take(y1).skip(y0) {
+                    check_cancelled(cancelled)?;
+                    let dy = i128::from(interval_gap(y, p_y));
+                    for (i, &p_x) in px.iter().enumerate().take(x1).skip(x0) {
+                        check_cancelled(cancelled)?;
+                        left = left
+                            .checked_sub(1)
+                            .ok_or("Limite de comprobaciones de coherencia excedido")?;
+                        let dx = i128::from(interval_gap(x, p_x));
+                        if dx * dx + dy * dy <= r2 {
+                            if let Some(h) = probe.heights[j * px.len() + i] {
+                                if slot.is_none_or(|current| h > current) {
+                                    *slot = Some(h);
+                                }
+                            }
+                        }
+                    }
+                }
+                if *slot != original {
+                    raised += 1;
+                }
+            }
+        }
+        check_cancelled(cancelled)?;
+        Ok((raised, max_checks - left))
+    }
+
     pub(super) fn dimensions(&self) -> [usize; 2] {
         [self.x.len() - 1, self.y.len() - 1]
     }
@@ -265,6 +394,106 @@ mod tests {
             diameter: 2.0,
             allowance: 0.25,
         }
+    }
+
+    #[test]
+    fn d6_probe_coherence_raises_only_nearby_centres_and_preserves_original() {
+        use super::super::material::MaterialLayer;
+        use super::super::polygons::PolygonFrame;
+        use super::super::polygons::PolygonSet;
+        let cancel = AtomicBool::new(false);
+        let frame = PolygonFrame::new([0.0; 2]).unwrap();
+        let make_tool = || {
+            let mut field = ContactField {
+                x: vec![-1.5, -0.5, 0.5, 1.5, 2.5, 3.5],
+                y: vec![-1.5, -0.5, 0.5, 1.5, 2.5, 3.5],
+                heights: vec![None; 25],
+            };
+            field.heights[0] = Some(8.0);
+            field
+        };
+        let mut probe = ContactField {
+            x: vec![0.0, 1.0, 2.0, 3.0],
+            y: vec![0.0, 1.0, 2.0, 3.0],
+            heights: vec![None; 9],
+        };
+        probe.heights[4] = Some(4.0);
+        let mut tool = make_tool();
+        let (raised, checks) = tool
+            .enforce_probe_coherence(&probe, frame, 0.6, 10_000, 4096, &cancel)
+            .unwrap();
+        assert!(raised > 0 && checks > 25);
+        assert_eq!(tool.height(0, 0), Some(Some(8.0)));
+        assert_eq!(tool.height(1, 1), Some(None)); // diagonal: sqrt(0.5^2 + 0.5^2) > R
+        assert_eq!(tool.height(1, 2), Some(Some(4.0)));
+        assert_eq!(tool.height(2, 2), Some(Some(4.0)));
+        assert_eq!(tool.is_admissible(2, 2, 3.0), Some(false));
+        assert_eq!(tool.is_admissible(2, 2, 4.0), Some(true));
+        assert_eq!(
+            tool.enforce_probe_coherence(&probe, frame, 0.6, 10_000, 4096, &cancel)
+                .unwrap()
+                .0,
+            0
+        );
+        // La proteccion usa los mismos rectangulos expandidos que la sonda.
+        let p = PolygonSet::from_integer_rectangles(
+            frame,
+            &[[9996, 9996, 20004, 20004]],
+            10_000,
+            &cancel,
+        )
+        .unwrap();
+        let mut layer =
+            MaterialLayer::initial(3.0, [0.0, 0.0, 3.0, 3.0], &p, 10_000, &cancel).unwrap();
+        // En el campo anterior la celda es admisible pese al conflicto.
+        assert_eq!(make_tool().is_admissible(1, 2, 3.0), Some(true));
+        assert!(
+            layer
+                .apply_verified_segment(
+                    [0.5, 1.0, 3.0],
+                    [0.5, 1.4, 3.0],
+                    0.6,
+                    0.02,
+                    10_000,
+                    &cancel
+                )
+                .is_err()
+        );
+        // Verificar discos en centros, y segmentos completos dentro de cada
+        // celda admitida: el filtro no permite solape con P.
+        for y in 0..5 {
+            for x in 0..5 {
+                if tool.is_admissible(x, y, 3.0) == Some(true) {
+                    let [x0, y0, x1, y1] = tool.cell_bounds(x, y).unwrap();
+                    layer
+                        .apply_verified_segment(
+                            [x0, y0, 3.0],
+                            [x1, y1, 3.0],
+                            0.6,
+                            0.02,
+                            10_000,
+                            &cancel,
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        assert!(layer.removed().area_mm2() > 0.0);
+        assert!(
+            make_tool()
+                .enforce_probe_coherence(&probe, frame, 0.6, 0, 4096, &cancel)
+                .is_err()
+        );
+        assert!(
+            make_tool()
+                .enforce_probe_coherence(&probe, frame, 0.6, 10_000, 0, &cancel)
+                .is_err()
+        );
+        assert!(
+            make_tool()
+                .enforce_probe_coherence(&probe, frame, 0.6, 10_000, 4096, &AtomicBool::new(true))
+                .is_err()
+        );
     }
 
     #[test]

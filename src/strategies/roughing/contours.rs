@@ -1,7 +1,7 @@
 //! Familias de contornos candidatos de un nivel horizontal D6.
 //! No genera movimientos NC, enlaces, entradas ni declara cobertura.
 use super::{
-    polygons::{MAX_VERTICES, PolygonFrame, PolygonSet, SCALE},
+    polygons::{BooleanOp, MAX_VERTICES, PolygonFrame, PolygonSet, SCALE},
     topology::Topology,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,6 +186,21 @@ impl ContourFamily {
         limits: ContourLimits,
         cancelled: &AtomicBool,
     ) -> Result<Self, String> {
+        Self::generate_in_domain(topology, component, stepover, None, limits, cancelled)
+    }
+
+    /// Limita solo la generacion de candidatos; la topologia y la validacion
+    /// de todos los segmentos siguen usando el dominio de acceso original.
+    /// El rectangulo opcional es una decision de estrategia, no de geometria
+    /// ni un limite fisico de movimiento.
+    pub(super) fn generate_in_domain(
+        topology: &Topology<'_, '_>,
+        component: usize,
+        stepover: f64,
+        domain: Option<[f64; 4]>,
+        limits: ContourLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, String> {
         check_cancelled(cancelled)?;
         let units = (stepover * SCALE).floor();
         if !units.is_finite() || units < 1.0 || units > (super::polygons::MAX_COORD / 4) as f64 {
@@ -195,6 +210,12 @@ impl ContourFamily {
         let vertex_limit = limits.vertices.min(MAX_VERTICES);
         let level_limit = limits.levels.min(MAX_LEVELS);
         let base = PolygonSet::from_component(topology, component, vertex_limit, cancelled)?;
+        let base = if let Some(bounds) = domain {
+            let window = PolygonSet::from_rectangle(base.frame(), bounds)?;
+            base.boolean(&window, BooleanOp::Intersection, vertex_limit, cancelled)?
+        } else {
+            base
+        };
         let mut result = Self {
             component,
             z: topology.rows().z(),

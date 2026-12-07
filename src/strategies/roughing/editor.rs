@@ -134,7 +134,7 @@ fn optional_mm(ui: &mut egui::Ui, units: WorkUnits, label: &str, value: &mut Opt
 }
 
 fn show_contour_fields(ui: &mut egui::Ui, p: &mut RoughingParameters, units: WorkUnits) {
-    ui.small("Contornos experimental: solo previsualizacion CAM. NC y simulacion bloqueados hasta validacion.");
+    ui.small("Contornos experimental: simulacion orientativa habilitada; exportacion NC bloqueada hasta validacion.");
     ui.small("Sentido referido a husillo horario (M3), visto desde +Z. Los enlaces y residuos no garantizan concordancia.");
     ui.small("0 = sin configurar. Introduce los valores de entrada aplicables.");
     let c = &mut p.contours;

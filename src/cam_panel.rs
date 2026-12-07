@@ -131,7 +131,7 @@ impl CamPanel {
             };
             let message = if let Some(r) = &details.contour_preview {
                 format!(
-                    "Contornos (experimental, solo vista CAM): {} cortes, {} grupos aceptados, {} rechazados, {} contornos sin resolver, {} interiores omitidos. NC no habilitado. {}{}",
+                    "Contornos (experimental): {} cortes, {} grupos aceptados, {} rechazados, {} contornos sin resolver, {} interiores omitidos. Simulacion orientativa habilitada; exportacion NC bloqueada. {}{}",
                     outcome.validation.cutting_moves,
                     r.accepted_batches,
                     r.rejected_batches,
@@ -1193,6 +1193,58 @@ mod validation_integration_tests {
             OperationStatus::NotCalculated
         );
         assert!(cam.calculation_message().contains("descartado"));
+    }
+
+    #[test]
+    fn experimental_result_can_simulate_but_cannot_export() {
+        use crate::cam_results::NcPurpose;
+        use crate::strategies::roughing::result::{ContourPreviewReport, RoughingResultDetails};
+        let (_project, _library, _tool_id, index, stl_path, provenance) =
+            super::library_sync_tests::fixture();
+        let experimental = |with_cuts| {
+            let mut result = test_outcome(with_cuts);
+            result.details = StrategyResultDetails::Roughing(RoughingResultDetails {
+                geometry_step_mm: None,
+                skipped_interior: 0,
+                elapsed_seconds: 0.0,
+                phase_seconds: [0.0; 5],
+                queries: 0,
+                row_levels: 0,
+                contour_preview: Some(ContourPreviewReport::default()),
+            });
+            result
+        };
+        let mut results = CamResults::default();
+        results.publish(index, experimental(true), provenance.clone());
+        assert!(results.simulation_result(index).is_some());
+        assert!(results.result_for(index, NcPurpose::Simulation).is_some());
+        assert!(results.simulation_tool_signature(index).is_some());
+        let id = results.simulation_result_id(index).unwrap();
+        assert!(results.nc_result(index).is_none());
+        assert!(results.result_for(index, NcPurpose::Export).is_none());
+        assert!(results.nc_result_id(index).is_none());
+        assert!(results.nc_tool_signature(index).is_none());
+        let snapshot = results.snapshot([index]);
+        assert_eq!(snapshot.simulation_result_id(index), Some(id));
+        assert!(snapshot.nc_result(index).is_none());
+        results.publish(index, experimental(true), provenance.clone());
+        assert_ne!(results.simulation_result_id(index), Some(id));
+        results.publish(index, experimental(false), provenance.clone());
+        assert!(results.simulation_result(index).is_none());
+        assert!(results.nc_result(index).is_none());
+        let mut invalid = experimental(true);
+        invalid.linked.moves[0].to[0] += 1.0;
+        invalid.validation = validate_planned_toolpath(&invalid.linked);
+        results.publish(index, invalid, provenance.clone());
+        assert!(results.simulation_result(index).is_none());
+        assert!(results.nc_result(index).is_none());
+        results.publish(index, test_outcome(true), provenance);
+        assert!(results.nc_result(index).is_some());
+        assert_eq!(
+            results.simulation_result_id(index),
+            results.nc_result_id(index)
+        );
+        fs::remove_file(stl_path).unwrap();
     }
 
     #[test]

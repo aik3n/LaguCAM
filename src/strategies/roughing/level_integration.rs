@@ -4,16 +4,17 @@
 use super::{
     contact_field::ContactField,
     contour_graph::ContourGraph,
-    contour_links::{LinkedContours, SegmentKind},
-    contours::{ContourFamily, segment_admissible},
+    contour_links::{LinkedContours, Segment, SegmentKind},
+    contours::{ContourFamily, ContourKind, segment_admissible},
     entry::{DirectPolicy, SkipReason},
+    exterior_access::choose_lead,
     interior_access::{AccessLimits, AccessSpec, InteriorAccess, InteriorRegion},
     interior_pocket::{
         EntryKind, MoveKind, PocketLimits, PocketMove, PocketOutcome, PocketPlan, PocketSpec,
         ProgressiveSpec,
     },
     layers::LevelPlan,
-    material::MaterialLayer,
+    material::{MaterialLayer, area2},
     polygons::{MAX_COORD, MAX_VERTICES, PolygonSet, SCALE},
     regions::AdmissibleRows,
     residuals::{ExteriorResidualPlan, ResidualLimits},
@@ -102,6 +103,218 @@ fn at(p: [f64; 2], z: f64) -> [f64; 3] {
     [p[0], p[1], z]
 }
 
+// El bruto dirige la primera pasada, no el margen del campo de contacto.
+// La media pasada es un criterio provisional de penetracion radial en el
+// borde recto, no una garantia de engagement (esquinas/islas/enlaces).
+fn exterior_contour_domain(
+    exterior: ExteriorSpec,
+    radius: f64,
+    stepover: f64,
+) -> Result<[f64; 4], String> {
+    if !radius.is_finite() || radius <= 0.0 || !stepover.is_finite() || stepover <= 0.0 {
+        return Err("Parametros del dominio de contornos invalidos".into());
+    }
+    let pad = (radius - stepover * 0.5).max(0.0);
+    let bounds = [
+        exterior.min[0] - pad,
+        exterior.min[1] - pad,
+        exterior.max[0] + pad,
+        exterior.max[1] + pad,
+    ];
+    if !bounds.iter().all(|v| v.is_finite()) || bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
+        return Err("Dominio de contornos invalido".into());
+    }
+    Ok(bounds)
+}
+
+// El coordinador aporta el historial aceptado, el modulo de acceso propone
+// la entrada y el revisor externo tiene la ultima palabra. Los contornos
+// permanecen independientes del bruto y del historial de material.
+fn exterior_batch(
+    component: usize,
+    z: f64,
+    segments: &[Segment],
+    seam: usize,
+    lead: Option<[f64; 2]>,
+    spec: PocketSpec,
+    limits: IntegrationLimits,
+    cancelled: &AtomicBool,
+) -> Result<Batch, String> {
+    check(cancelled)?;
+    let first = segments.get(seam).ok_or("Cadena exterior vacia")?.from;
+    if seam != 0 && segments.first().unwrap().from != segments.last().unwrap().to {
+        return Err("No se puede rotar una cadena abierta".into());
+    }
+    let start = lead.unwrap_or(first);
+    let count = segments
+        .len()
+        .checked_add(usize::from(start != first))
+        .ok_or("Cadena exterior fuera de rango")?;
+    if count > limits.pocket.segments.min(MAX_VERTICES) {
+        return Err("Limite de cadena exterior excedido".into());
+    }
+    let mut moves = Vec::new();
+    moves.try_reserve_exact(count).map_err(|e| e.to_string())?;
+    if start != first {
+        moves.push(PocketMove {
+            from: at(start, z),
+            to: at(first, z),
+            feed_mm_min: spec.direct.cutting_feed_mm_min,
+            kind: MoveKind::Entry,
+        });
+    }
+    for s in segments.iter().cycle().skip(seam).take(segments.len()) {
+        check(cancelled)?;
+        let kind = match s.kind {
+            SegmentKind::Contour(_) => MoveKind::Contour,
+            SegmentKind::Link { .. } => MoveKind::Link,
+        };
+        moves.push(PocketMove {
+            from: at(s.from, z),
+            to: at(s.to, z),
+            feed_mm_min: spec.direct.cutting_feed_mm_min,
+            kind,
+        });
+    }
+    Ok(Batch {
+        component,
+        kind: BatchKind::ExteriorContour,
+        start: at(start, z),
+        moves,
+    })
+}
+
+// true significa aceptado O sin incremento de V. false indica rechazo por
+// el revisor. Solo en este ultimo caso interesa probar otra entrada.
+fn attempt_exterior(
+    topology: &Topology<'_, '_>,
+    component: usize,
+    segments: &[Segment],
+    seam: usize,
+    level: &mut IntegratedLevel,
+    previous: &[IntegratedLevel],
+    exterior: ExteriorSpec,
+    spec: PocketSpec,
+    limits: IntegrationLimits,
+    budget: &mut Budget,
+    candidates: &mut usize,
+    checks: &mut usize,
+    review: &mut impl FnMut(&[IntegratedLevel], &IntegratedLevel, &Batch) -> Result<bool, String>,
+    cancelled: &AtomicBool,
+) -> Result<bool, String> {
+    let first = segments.get(seam).ok_or("Cadena exterior vacia")?.from;
+    let z = level.material.z();
+    let lead = choose_lead(
+        topology,
+        component,
+        first,
+        exterior,
+        spec.stepover,
+        spec.max_link_mm,
+        level
+            .batches
+            .iter()
+            .flat_map(|b| &b.moves)
+            .filter(|m| m.from[2] == z && m.to[2] == z)
+            .map(|m| ([m.from[0], m.from[1]], [m.to[0], m.to[1]])),
+        candidates,
+        checks,
+        cancelled,
+    )?;
+    let batch = exterior_batch(component, z, segments, seam, lead, spec, limits, cancelled)?;
+    let before = level.issues.len();
+    let accepted = accept_batch(
+        batch, level, previous, spec, limits, budget, review, cancelled,
+    )?;
+    Ok(accepted || level.issues.len() == before)
+}
+
+// Mantener la cadena enlazada cuando sea posible. Si el acceso falla,
+// conservar sus lazos cerrados, sin invertir el sentido ni usar enlaces
+// rechazados. El material solo se cambia en accept_batch.
+fn plan_exterior_chain(
+    topology: &Topology<'_, '_>,
+    component: usize,
+    segments: &[Segment],
+    level: &mut IntegratedLevel,
+    previous: &[IntegratedLevel],
+    exterior: ExteriorSpec,
+    spec: PocketSpec,
+    limits: IntegrationLimits,
+    budget: &mut Budget,
+    candidates: &mut usize,
+    checks: &mut usize,
+    review: &mut impl FnMut(&[IntegratedLevel], &IntegratedLevel, &Batch) -> Result<bool, String>,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    if attempt_exterior(
+        topology, component, segments, 0, level, previous, exterior, spec, limits, budget,
+        candidates, checks, review, cancelled,
+    )? {
+        return Ok(());
+    }
+    let mut unresolved = 0usize;
+    // Cada nodo de una cadena ocupa un bloque contiguo de segmentos de
+    // contorno, separado de los demas por un enlace. No construir lazos nuevos.
+    for loop_segments in segments.chunk_by(|a, b| a.kind == b.kind) {
+        check(cancelled)?;
+        if !matches!(loop_segments[0].kind, SegmentKind::Contour(_)) {
+            continue;
+        }
+        if loop_segments.first().unwrap().from != loop_segments.last().unwrap().to {
+            return Err("Contorno exterior no cerrado".into());
+        }
+        if level.material.pending().paths().is_empty() {
+            break;
+        }
+        let mut done = false;
+        // Si la cadena ya era un unico lazo, el primer intento fue identico.
+        let first_seam = usize::from(loop_segments.len() == segments.len());
+        for seam in first_seam..loop_segments.len() {
+            check(cancelled)?;
+            // Una sola cuota compartida de alternativas por capa. No se
+            // trunca un contorno aceptado; si se agota, se informa pendiente.
+            let Some(left) = candidates.checked_sub(1) else {
+                break;
+            };
+            *candidates = left;
+            if attempt_exterior(
+                topology,
+                component,
+                loop_segments,
+                seam,
+                level,
+                previous,
+                exterior,
+                spec,
+                limits,
+                budget,
+                candidates,
+                checks,
+                review,
+                cancelled,
+            )? {
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            unresolved += 1;
+        }
+    }
+    if unresolved != 0 {
+        issue(
+            level,
+            Issue::UnresolvedExterior {
+                component,
+                nodes: unresolved,
+            },
+            budget,
+        )?;
+    }
+    Ok(())
+}
+
 struct Budget {
     batches: usize,
     moves: usize,
@@ -120,7 +333,7 @@ fn accept_batch(
     spec: PocketSpec,
     limits: IntegrationLimits,
     budget: &mut Budget,
-    review: &mut impl FnMut(&[IntegratedLevel], &MaterialLayer, &Batch) -> Result<bool, String>,
+    review: &mut impl FnMut(&[IntegratedLevel], &IntegratedLevel, &Batch) -> Result<bool, String>,
     cancelled: &AtomicBool,
 ) -> Result<bool, String> {
     check(cancelled)?;
@@ -140,7 +353,7 @@ fn accept_batch(
         }
         point = m.to;
     }
-    if !review(previous, &level.material, &batch)? {
+    if !review(previous, level, &batch)? {
         issue(
             level,
             Issue::RejectedBatch {
@@ -153,27 +366,49 @@ fn accept_batch(
     }
     check(cancelled)?;
     debit(
-        &mut budget.moves,
-        batch.moves.len(),
-        "movimientos de integracion",
-    )?;
-    debit(
         &mut budget.replay,
         batch.moves.len(),
         "actualizaciones de material",
     )?;
     // Solo contabilizar movimientos del grupo aceptado, no copiar una
     // proyeccion condicional que pueda contener cortes no aceptados.
+    // Para los contornos exteriores, no publicar una cadena que no aporta
+    // material. Usar una copia local: omitirla no modifica V ni M.
+    let mut trial = (batch.kind == BatchKind::ExteriorContour).then(|| level.material.clone());
+    let material = trial.as_mut().unwrap_or(&mut level.material);
     for m in &batch.moves {
-        level.material.apply_verified_segment(
-            m.from,
-            m.to,
-            spec.radius,
-            spec.max_strip,
-            limits.pocket.vertices,
-            cancelled,
-        )?;
+        material
+            .apply_verified_segment(
+                m.from,
+                m.to,
+                spec.radius,
+                spec.max_strip,
+                limits.pocket.vertices,
+                cancelled,
+            )
+            .map_err(|error| {
+                format!(
+                    "phase=accepted_batch component={} batch={:?} move={:?}: {error}",
+                    batch.component, batch.kind, m.kind
+                )
+            })?;
     }
+    if let Some(trial) = trial {
+        let before = area2(level.material.removed());
+        let after = area2(trial.removed());
+        if after < before {
+            return Err("Area eliminada decreciente".into());
+        }
+        if after == before {
+            return Ok(false);
+        }
+        level.material = trial;
+    }
+    debit(
+        &mut budget.moves,
+        batch.moves.len(),
+        "movimientos de integracion",
+    )?;
     level.batches.try_reserve(1).map_err(|e| e.to_string())?;
     level.batches.push(batch);
     Ok(true)
@@ -229,7 +464,36 @@ impl IntegratedLevels {
     /// Los estados superiores son proyecciones de los grupos aprobados, no
     /// acreditacion de despeje volumetrico ni material fisicamente ejecutado.
     /// No contiene aproximaciones/retiradas ni es exportable como NC.
+    #[cfg(test)]
     pub(super) fn plan(
+        field: &ContactField,
+        levels: LevelPlan,
+        initial: &[MaterialLayer],
+        exterior: ExteriorSpec,
+        spec: PocketSpec,
+        limits: IntegrationLimits,
+        free_entry: impl FnMut(
+            &[IntegratedLevel],
+            &MaterialLayer,
+            &InteriorRegion,
+        ) -> Result<Option<[f64; 2]>, String>,
+        mut review: impl FnMut(&[IntegratedLevel], &MaterialLayer, &Batch) -> Result<bool, String>,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, String> {
+        Self::plan_with_current(
+            field,
+            levels,
+            initial,
+            exterior,
+            spec,
+            limits,
+            free_entry,
+            |previous, current, batch| review(previous, &current.material, batch),
+            cancelled,
+        )
+    }
+
+    pub(super) fn plan_with_current(
         field: &ContactField,
         levels: LevelPlan,
         initial: &[MaterialLayer],
@@ -241,7 +505,7 @@ impl IntegratedLevels {
             &MaterialLayer,
             &InteriorRegion,
         ) -> Result<Option<[f64; 2]>, String>,
-        mut review: impl FnMut(&[IntegratedLevel], &MaterialLayer, &Batch) -> Result<bool, String>,
+        mut review: impl FnMut(&[IntegratedLevel], &IntegratedLevel, &Batch) -> Result<bool, String>,
         cancelled: &AtomicBool,
     ) -> Result<Self, String> {
         check(cancelled)?;
@@ -318,6 +582,7 @@ impl IntegratedLevels {
             exterior.max[0],
             exterior.max[1],
         ];
+        let contour_domain = exterior_contour_domain(exterior, spec.radius, spec.stepover)?;
         let mut start = levels.top_z();
         // Preflight de TODAS las secciones antes de invocar al revisor.
         let mut initial_vertices = limits.retained_vertices;
@@ -361,17 +626,23 @@ impl IntegratedLevels {
                 batches: Vec::new(),
                 issues: Vec::new(),
             };
-            // Fase 1: lazos y cadenas exteriores. Cada cadena necesita su
-            // propia resolucion de accesos. No se enlazan entre componentes.
+            // Fase 1: contornos exteriores desde el bruto, no desde el
+            // margen de acceso. La topologia original sigue siendo el juez.
+            let mut exterior_checks = limits.pocket.row_checks;
+            let mut exterior_candidates = limits.pocket.links.candidates;
             for (id, component) in topology.components().iter().enumerate() {
                 check(cancelled)?;
+                if level.material.pending().paths().is_empty() {
+                    break;
+                }
                 if component.kind != RegionKind::Exterior {
                     continue;
                 }
-                let family = ContourFamily::generate(
+                let family = ContourFamily::generate_in_domain(
                     &topology,
                     id,
                     spec.stepover,
+                    Some(contour_domain),
                     limits.pocket.contours,
                     cancelled,
                 )?;
@@ -395,41 +666,36 @@ impl IntegratedLevels {
                         &mut budget,
                     )?;
                 }
-                for chain in linked.chains {
+                let mut chains = linked.chains;
+                if chains
+                    .iter()
+                    .any(|c| c.nodes.first().is_none_or(|&n| n >= graph.nodes.len()))
+                {
+                    return Err("Raiz de cadena exterior invalida".into());
+                }
+                // Prioridad al borde exterior; las ramas se conservan.
+                chains.sort_unstable_by_key(|chain| {
+                    let id = chain.nodes[0];
+                    let root = &graph.nodes[id];
+                    (root.kind != ContourKind::Outer, root.level, id)
+                });
+                for chain in chains {
                     check(cancelled)?;
-                    let first = chain.segments.first().ok_or("Cadena exterior vacia")?.from;
-                    let mut moves = Vec::new();
-                    if chain.segments.len() > limits.pocket.segments.min(MAX_VERTICES) {
-                        return Err("Limite de cadena exterior excedido".into());
+                    if level.material.pending().paths().is_empty() {
+                        break;
                     }
-                    moves
-                        .try_reserve_exact(chain.segments.len())
-                        .map_err(|e| e.to_string())?;
-                    for s in chain.segments {
-                        check(cancelled)?;
-                        let kind = match s.kind {
-                            SegmentKind::Contour(_) => MoveKind::Contour,
-                            SegmentKind::Link { .. } => MoveKind::Link,
-                        };
-                        moves.push(PocketMove {
-                            from: at(s.from, z),
-                            to: at(s.to, z),
-                            feed_mm_min: spec.direct.cutting_feed_mm_min,
-                            kind,
-                        });
-                    }
-                    accept_batch(
-                        Batch {
-                            component: id,
-                            kind: BatchKind::ExteriorContour,
-                            start: at(first, z),
-                            moves,
-                        },
+                    plan_exterior_chain(
+                        &topology,
+                        id,
+                        &chain.segments,
                         &mut level,
                         &result.levels,
+                        exterior,
                         spec,
                         limits,
                         &mut budget,
+                        &mut exterior_candidates,
+                        &mut exterior_checks,
                         &mut review,
                         cancelled,
                     )?;
@@ -563,7 +829,7 @@ impl IntegratedLevels {
                             spec.max_strip,
                             limits.pocket.vertices,
                             cancelled,
-                        )?;
+                        ).map_err(|error| format!("phase=upper_layer_replay source_z_mm={:.9} component={} batch={:?} move={:?}: {error}", z, batch.component, batch.kind, m.kind))?;
                     }
                 }
             }
@@ -573,5 +839,344 @@ impl IntegratedLevels {
         }
         check(cancelled)?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod stock_domain_tests {
+    use super::super::{
+        contact_field::{FieldPlan, FieldSpec},
+        fixtures::Fixture,
+        operational::{test_limits, test_spec},
+        polygons::PolygonFrame,
+    };
+    use super::*;
+    use cam_libre_visor::cam_geometry::{
+        contact_solver::ContactSolver, service::ContactEngineLimits,
+    };
+
+    #[test]
+    fn d6_exterior_contours_depend_on_stock_not_access_margin() {
+        let cancel = AtomicBool::new(false);
+        let file = Fixture::Flat.write_stl().unwrap();
+        let (mut solver, _) = ContactSolver::open_stl(
+            file.path(),
+            ContactEngineLimits {
+                max_triangles: 10_000,
+                max_accounted_bytes: 64 * 1024 * 1024,
+                cache_bytes: 8 * 1024 * 1024,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let ext = ExteriorSpec {
+            min: [0.0; 2],
+            max: [24.0; 2],
+            clearance: 1.25,
+        };
+        let domain = exterior_contour_domain(ext, 1.0, 1.0).unwrap();
+        assert_eq!(domain, [-0.5, -0.5, 24.5, 24.5]);
+        for margin in [6.0, 12.0] {
+            let field = FieldPlan::new(
+                FieldSpec {
+                    min: [-margin; 2],
+                    max: [24.0 + margin; 2],
+                    max_step: 1.0,
+                    diameter: 2.0,
+                    allowance: 0.0,
+                },
+                1024 * 1024,
+                &cancel,
+            )
+            .unwrap()
+            .compute_bvh(&mut solver, &cancel)
+            .unwrap();
+            let rows = AdmissibleRows::extract(&field, 10.0, 1024 * 1024, &cancel).unwrap();
+            let topo = Topology::classify(&rows, ext, 1024 * 1024, &cancel).unwrap();
+            let id = topo
+                .components()
+                .iter()
+                .position(|c| c.kind == RegionKind::Exterior)
+                .unwrap();
+            let family = ContourFamily::generate_in_domain(
+                &topo,
+                id,
+                1.0,
+                Some(domain),
+                test_limits().integration.pocket.contours,
+                &cancel,
+            )
+            .unwrap();
+            assert!(!family.levels.is_empty());
+            let first = &family.levels[0].contours[0];
+            assert!(first.admissible);
+            let min = first
+                .points
+                .iter()
+                .map(|p| p[0])
+                .fold(f64::INFINITY, f64::min);
+            assert!((min + 0.499).abs() < 0.0002);
+            assert!(
+                family
+                    .levels
+                    .iter()
+                    .flat_map(|l| &l.contours)
+                    .flat_map(|c| &c.points)
+                    .all(|p| p.iter().all(|v| *v >= -0.501 && *v <= 24.501))
+            );
+            let mut checks = 100_000;
+            let p = super::super::exterior_access::exterior_lead(
+                &topo,
+                id,
+                first.points[0],
+                ext,
+                1.0,
+                &mut checks,
+                &cancel,
+            )
+            .unwrap()
+            .expect("entrada lateral corta");
+            assert!(p.iter().any(|v| *v <= -1.25 || *v >= 25.25));
+            assert!(
+                segment_admissible(&topo, id, p, first.points[0], &mut checks, &cancel).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn d6_exterior_retries_a_different_seam_after_rejection() {
+        let cancel = AtomicBool::new(false);
+        let file = Fixture::Flat.write_stl().unwrap();
+        let (mut solver, _) = ContactSolver::open_stl(
+            file.path(),
+            ContactEngineLimits {
+                max_triangles: 10_000,
+                max_accounted_bytes: 64 * 1024 * 1024,
+                cache_bytes: 8 * 1024 * 1024,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let spec = test_spec().pocket;
+        let limits = test_limits().integration;
+        let exterior = ExteriorSpec {
+            min: [3.0; 2],
+            max: [13.0; 2],
+            clearance: 0.75,
+        };
+        let field = FieldPlan::new(
+            FieldSpec {
+                min: [0.0; 2],
+                max: [16.0; 2],
+                max_step: 1.0,
+                diameter: 2.0 * spec.radius,
+                allowance: 0.0,
+            },
+            1024 * 1024,
+            &cancel,
+        )
+        .unwrap()
+        .compute_bvh(&mut solver, &cancel)
+        .unwrap();
+        let rows = AdmissibleRows::extract(&field, 10.0, limits.rows_bytes, &cancel).unwrap();
+        let topology = Topology::classify(&rows, exterior, limits.topology_bytes, &cancel).unwrap();
+        let component = topology
+            .components()
+            .iter()
+            .position(|c| c.kind == RegionKind::Exterior)
+            .unwrap();
+        let frame = PolygonFrame::new([3.0; 2]).unwrap();
+        let mut level = IntegratedLevel {
+            material: MaterialLayer::initial(
+                10.0,
+                [3.0, 3.0, 13.0, 13.0],
+                &PolygonSet::empty(frame),
+                limits.pocket.vertices,
+                &cancel,
+            )
+            .unwrap(),
+            batches: Vec::new(),
+            issues: Vec::new(),
+        };
+        let points = [[4.0, 4.0], [8.0, 4.0], [8.0, 8.0], [4.0, 8.0]];
+        let segments: Vec<_> = (0..4)
+            .map(|i| Segment {
+                from: points[i],
+                to: points[(i + 1) % 4],
+                kind: SegmentKind::Contour(0),
+            })
+            .collect();
+        let mut budget = Budget {
+            batches: 100,
+            moves: 100,
+            issues: 100,
+            replay: 100,
+        };
+        let mut candidates = 100;
+        let mut checks = 100_000;
+        // Revisor sintetico: fuerza rechazo de la primera costura, no simula
+        // una maquina real. Comprueba el reintento sin alterar sentido o V.
+        let mut review = |_: &[IntegratedLevel], current: &IntegratedLevel, b: &Batch| {
+            assert!(current.material.removed().paths().is_empty());
+            Ok(b.moves
+                .iter()
+                .find(|m| m.kind == MoveKind::Contour)
+                .unwrap()
+                .from
+                == [8.0, 4.0, 10.0])
+        };
+        plan_exterior_chain(
+            &topology,
+            component,
+            &segments,
+            &mut level,
+            &[],
+            exterior,
+            spec,
+            limits,
+            &mut budget,
+            &mut candidates,
+            &mut checks,
+            &mut review,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(level.batches.len(), 1);
+        assert!(level.material.removed().area_mm2() > 0.0);
+        assert!(
+            level
+                .issues
+                .iter()
+                .any(|i| matches!(i, Issue::RejectedBatch { .. }))
+        );
+        assert!(
+            !level
+                .issues
+                .iter()
+                .any(|i| matches!(i, Issue::UnresolvedExterior { .. }))
+        );
+        assert_eq!(level.batches[0].moves.last().unwrap().to, [8.0, 4.0, 10.0]);
+    }
+
+    #[test]
+    fn d6_exterior_rotation_preserves_winding_and_continuity() {
+        let cancel = AtomicBool::new(false);
+        let points = [[3.0, 3.0], [8.0, 3.0], [8.0, 8.0], [3.0, 8.0]];
+        let segments: Vec<_> = (0..4)
+            .map(|i| Segment {
+                from: points[i],
+                to: points[(i + 1) % 4],
+                kind: SegmentKind::Contour(0),
+            })
+            .collect();
+        let batch = exterior_batch(
+            0,
+            3.0,
+            &segments,
+            2,
+            Some([9.0, 8.0]),
+            test_spec().pocket,
+            test_limits().integration,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(batch.start, [9.0, 8.0, 3.0]);
+        assert_eq!(batch.moves[0].kind, MoveKind::Entry);
+        assert_eq!(batch.moves[1].from, [8.0, 8.0, 3.0]);
+        assert_eq!(batch.moves.last().unwrap().to, [8.0, 8.0, 3.0]);
+        for (i, m) in batch.moves[1..].iter().enumerate() {
+            let s = &segments[(2 + i) % 4];
+            assert_eq!(m.from, at(s.from, 3.0));
+            assert_eq!(m.to, at(s.to, 3.0));
+        }
+        assert!(
+            batch
+                .moves
+                .windows(2)
+                .all(|pair| pair[0].to == pair[1].from)
+        );
+    }
+
+    #[test]
+    fn d6_exterior_chain_without_material_gain_is_not_published() {
+        let cancel = AtomicBool::new(false);
+        let spec = test_spec().pocket;
+        let limits = test_limits().integration;
+        let frame = PolygonFrame::new([3.0; 2]).unwrap();
+        let mut level = IntegratedLevel {
+            material: MaterialLayer::initial(
+                3.0,
+                [3.0, 3.0, 13.0, 13.0],
+                &PolygonSet::empty(frame),
+                limits.pocket.vertices,
+                &cancel,
+            )
+            .unwrap(),
+            batches: Vec::new(),
+            issues: Vec::new(),
+        };
+        let mut budget = Budget {
+            batches: 10,
+            moves: 10,
+            issues: 10,
+            replay: 10,
+        };
+        let make = |from, to| Batch {
+            component: 0,
+            kind: BatchKind::ExteriorContour,
+            start: from,
+            moves: vec![PocketMove {
+                from,
+                to,
+                feed_mm_min: 1000.0,
+                kind: MoveKind::Contour,
+            }],
+        };
+        let mut review = |_: &[IntegratedLevel], _: &IntegratedLevel, _: &Batch| Ok(true);
+        let initial = level.material.clone();
+        assert!(
+            !accept_batch(
+                make([0.0, 0.0, 3.0], [0.0, 1.0, 3.0]),
+                &mut level,
+                &[],
+                spec,
+                limits,
+                &mut budget,
+                &mut review,
+                &cancel
+            )
+            .unwrap()
+        );
+        assert_eq!(level.material, initial);
+        assert!(level.batches.is_empty());
+        assert!(
+            accept_batch(
+                make([3.25, 4.0, 3.0], [8.0, 4.0, 3.0]),
+                &mut level,
+                &[],
+                spec,
+                limits,
+                &mut budget,
+                &mut review,
+                &cancel
+            )
+            .unwrap()
+        );
+        let after = level.material.clone();
+        assert!(
+            !accept_batch(
+                make([3.25, 4.0, 3.0], [8.0, 4.0, 3.0]),
+                &mut level,
+                &[],
+                spec,
+                limits,
+                &mut budget,
+                &mut review,
+                &cancel
+            )
+            .unwrap()
+        );
+        assert_eq!(level.material, after);
+        assert_eq!(level.batches.len(), 1);
     }
 }

@@ -2,7 +2,7 @@
 //! La geometria neutral conserva F especifico; seleccion experimental en contour_job.
 //! Modelo nominal de fresa plana y bruto rectangular, con acceso desde arriba.
 use super::{
-    contact_field::{ContactField, FieldPlan, FieldSpec},
+    contact_field::{ContactField, FieldPlan, FieldSpec, outer_interval},
     interior_pocket::PocketSpec,
     layers::LevelPlan,
     level_integration::{Batch, IntegratedLevels, IntegrationLimits},
@@ -79,12 +79,9 @@ fn stock_xy(spec: OperationalSpec) -> [f64; 4] {
 
 // Expandir hacia fuera antes de formar rectangulos en el marco entero.
 fn outer_rect(frame: PolygonFrame, b: [f64; 4]) -> Result<[i64; 4], String> {
-    Ok([
-        frame.encode_axis(0, b[0].next_down())? - 4,
-        frame.encode_axis(1, b[1].next_down())? - 4,
-        frame.encode_axis(0, b[2].next_up())? + 4,
-        frame.encode_axis(1, b[3].next_up())? + 4,
-    ])
+    let x = outer_interval(frame, 0, b[0], b[2])?;
+    let y = outer_interval(frame, 1, b[1], b[3])?;
+    Ok([x[0], y[0], x[1], y[1]])
 }
 
 fn heights(spec: OperationalSpec, levels: LevelPlan) -> Result<(f64, f64, f64), String> {
@@ -272,15 +269,84 @@ fn clear_in_section(
         .is_empty())
 }
 
+// Testigo exacto del espacio barrido por la MISMA fresa plana en la
+// misma operacion. No comparar el disco nominal con una rasterizacion
+// interior de su propio barrido. Sin tolerancias que ensanchen el testigo.
+fn contains_trace(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    if !a
+        .iter()
+        .chain(&b)
+        .chain(&c)
+        .chain(&d)
+        .all(|v| v.is_finite())
+    {
+        return false;
+    }
+    let contains = |p: [f64; 2]| {
+        p == c
+            || p == d
+            || (c[0] == d[0] && p[0] == c[0] && c[1].min(d[1]) <= p[1] && p[1] <= c[1].max(d[1]))
+            || (c[1] == d[1] && p[1] == c[1] && c[0].min(d[0]) <= p[0] && p[0] <= c[0].max(d[0]))
+    };
+    // La convexidad de un segmento garantiza tambien todos los puntos
+    // intermedios. Para diagonales solo se admiten sus extremos exactos.
+    contains(a) && contains(b)
+}
+
+fn clear_in_upper(
+    upper: &super::level_integration::IntegratedLevel,
+    a: [f64; 3],
+    b: [f64; 3],
+    spec: OperationalSpec,
+    limits: OperationalLimits,
+    left: &Cell<usize>,
+    cancelled: &AtomicBool,
+) -> Result<bool, String> {
+    check(cancelled)?;
+    let z = upper.material.z();
+    let xy = |p: [f64; 3]| [p[0], p[1]];
+    // Solo grupos realmente aceptados de la cota anterior, nunca propuestas
+    // ni segmentos de entrada que aun no hayan llegado a dicha cota.
+    for batch in &upper.batches {
+        for m in &batch.moves {
+            check(cancelled)?;
+            debit(left, "comprobaciones de acceso")?;
+            if m.from[2] == z && m.to[2] == z && contains_trace(xy(a), xy(b), xy(m.from), xy(m.to))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    // Si no hay testigo exacto, conservar el criterio conservador anterior.
+    // No deducir espacio libre de la mera ausencia de P.
+    clear_in_section(&upper.material, a, b, spec, limits, left, cancelled)
+}
+
 // Invariante NOMINAL de esta planificacion: cada cota solo corta dentro de
 // una columna que quedo libre hasta la cota superior anterior. Por induccion,
 // V de la cota anterior proviene de cortes aceptados que respetaron el mismo
 // criterio desde la cima. No usar secciones importadas ni estados sinteticos
 // de otros trabajos como prueba de volumen. No modela longitud de filo,
 // mango, portaherramientas, engagement, amarre ni restricciones de montaje.
+#[cfg(test)]
 fn review_batch(
     previous: &[super::level_integration::IntegratedLevel],
     current: &MaterialLayer,
+    batch: &Batch,
+    spec: OperationalSpec,
+    limits: OperationalLimits,
+    left: &Cell<usize>,
+    cancelled: &AtomicBool,
+) -> Result<bool, String> {
+    review_batch_with_current(
+        previous, current, None, batch, spec, limits, left, cancelled,
+    )
+}
+
+fn review_batch_with_current(
+    previous: &[super::level_integration::IntegratedLevel],
+    current: &MaterialLayer,
+    accepted: Option<&super::level_integration::IntegratedLevel>,
     batch: &Batch,
     spec: OperationalSpec,
     limits: OperationalLimits,
@@ -298,8 +364,11 @@ fn review_batch(
     // Entrada al inicio sin cortar de forma inadvertida. Exterior a z solo
     // si ya esta despejado, incluida la parte fuera del bruto. Las entradas
     // de corte interiores empiezan a la cota anterior (o cima del bruto).
-    if batch.start[2] == z
-        && !clear_in_section(
+    if batch.start[2] == z {
+        // Primero la prueba conservadora original (tambien reconoce exterior
+        // al bruto). Si falla, una traza ya aceptada en esta misma cota puede
+        // acreditar el punto exacto; nunca una propuesta ni una cota ajena.
+        let clear = clear_in_section(
             current,
             batch.start,
             batch.start,
@@ -307,13 +376,32 @@ fn review_batch(
             limits,
             left,
             cancelled,
-        )?
-    {
-        return Ok(false);
+        )?;
+        if !clear {
+            if batch.kind != super::level_integration::BatchKind::ExteriorContour {
+                return Ok(false);
+            }
+            let Some(history) = accepted else {
+                return Ok(false);
+            };
+            if history.material.z() != z
+                || !clear_in_upper(
+                    history,
+                    batch.start,
+                    batch.start,
+                    spec,
+                    limits,
+                    left,
+                    cancelled,
+                )?
+            {
+                return Ok(false);
+            }
+        }
     }
     if let Some(upper) = previous.last() {
-        if !clear_in_section(
-            &upper.material,
+        if !clear_in_upper(
+            upper,
             batch.start,
             batch.start,
             spec,
@@ -331,7 +419,7 @@ fn review_batch(
             return Err("Grupo operativo discontinuo o fuera de su capa".into());
         }
         if let Some(upper) = previous.last() {
-            if !clear_in_section(&upper.material, m.from, m.to, spec, limits, left, cancelled)? {
+            if !clear_in_upper(upper, m.from, m.to, spec, limits, left, cancelled)? {
                 return Ok(false);
             }
         }
@@ -479,6 +567,31 @@ fn neutral(
     })
 }
 
+// El campo de centros conserva la consulta original y se restringe con P.
+// Reservar espacio de ejes aparte dentro del presupuesto de ambos campos.
+fn cohere(
+    field: &mut ContactField,
+    probe: &ContactField,
+    spec: OperationalSpec,
+    limits: OperationalLimits,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let frame = PolygonFrame::new([spec.stock_min[0], spec.stock_min[1]])?;
+    let (raised, checks) = field.enforce_probe_coherence(
+        probe,
+        frame,
+        spec.pocket.radius,
+        limits.integration.pocket.row_checks,
+        limits.field_bytes / 8,
+        cancelled,
+    )?;
+    crate::diagnostics::record(format!(
+        "[D6 COHERENCE] raised_cells={raised} checks={checks} nominal_radius_mm={}",
+        spec.pocket.radius
+    ));
+    Ok(())
+}
+
 impl OperationalPreview {
     // Las dos consultas se construyen del mismo solver/geometria, allowance y
     // resolucion, con radios distintos. No son un presupuesto total de RSS.
@@ -491,14 +604,12 @@ impl OperationalPreview {
     ) -> Result<Self, String> {
         heights(spec, levels)?;
         let (tool, probe) = field_specs(spec);
-        let first = FieldPlan::new(tool, limits.field_bytes / 2, cancelled)?
+        let field_bytes = limits.field_bytes - limits.field_bytes / 8;
+        let mut first =
+            FieldPlan::new(tool, field_bytes / 2, cancelled)?.compute_bvh(solver, cancelled)?;
+        let second = FieldPlan::new(probe, field_bytes - field_bytes / 2, cancelled)?
             .compute_bvh(solver, cancelled)?;
-        let second = FieldPlan::new(
-            probe,
-            limits.field_bytes - limits.field_bytes / 2,
-            cancelled,
-        )?
-        .compute_bvh(solver, cancelled)?;
+        cohere(&mut first, &second, spec, limits, cancelled)?;
         Self::plan(&first, &second, levels, spec, limits, cancelled)
     }
     pub(super) fn compute_zgrid(
@@ -511,17 +622,15 @@ impl OperationalPreview {
     ) -> Result<Self, String> {
         heights(spec, levels)?;
         let (tool, probe) = field_specs(spec);
-        let first = FieldPlan::new(tool, limits.field_bytes / 2, cancelled)?.compute_zgrid(
+        let field_bytes = limits.field_bytes - limits.field_bytes / 8;
+        let mut first = FieldPlan::new(tool, field_bytes / 2, cancelled)?.compute_zgrid(
             grid,
             kernel_budget,
             cancelled,
         )?;
-        let second = FieldPlan::new(
-            probe,
-            limits.field_bytes - limits.field_bytes / 2,
-            cancelled,
-        )?
-        .compute_zgrid(grid, kernel_budget, cancelled)?;
+        let second = FieldPlan::new(probe, field_bytes - field_bytes / 2, cancelled)?
+            .compute_zgrid(grid, kernel_budget, cancelled)?;
+        cohere(&mut first, &second, spec, limits, cancelled)?;
         Self::plan(&first, &second, levels, spec, limits, cancelled)
     }
     /// Para pruebas de campos sinteticos, el llamante garantiza identidad
@@ -544,7 +653,7 @@ impl OperationalPreview {
             max: [spec.stock_max[0], spec.stock_max[1]],
             clearance: spec.pocket.radius + spec.exterior_gap_mm,
         };
-        let integrated = IntegratedLevels::plan(
+        let integrated = IntegratedLevels::plan_with_current(
             field,
             levels,
             &initial,
@@ -556,15 +665,7 @@ impl OperationalPreview {
                     let p = [c.xy[0], c.xy[1], current.z()];
                     if clear_in_section(current, p, p, spec, limits, &left, cancelled)? {
                         if let Some(upper) = previous.last() {
-                            if !clear_in_section(
-                                &upper.material,
-                                p,
-                                p,
-                                spec,
-                                limits,
-                                &left,
-                                cancelled,
-                            )? {
+                            if !clear_in_upper(upper, p, p, spec, limits, &left, cancelled)? {
                                 continue;
                             }
                         }
@@ -574,10 +675,64 @@ impl OperationalPreview {
                 Ok(None)
             },
             |previous, current, batch| {
-                review_batch(previous, current, batch, spec, limits, &left, cancelled)
+                review_batch_with_current(
+                    previous,
+                    &current.material,
+                    Some(current),
+                    batch,
+                    spec,
+                    limits,
+                    &left,
+                    cancelled,
+                )
             },
             cancelled,
         )?;
+        // Diagnostico por cota: completitud de calculo != completitud de corte.
+        for layer in &integrated.levels {
+            check(cancelled)?;
+            use super::level_integration::{BatchKind, Issue};
+            let contours = layer
+                .batches
+                .iter()
+                .filter(|b| b.kind == BatchKind::ExteriorContour)
+                .count();
+            let residuals = layer
+                .batches
+                .iter()
+                .filter(|b| b.kind == BatchKind::ExteriorResidual)
+                .count();
+            let interiors = layer
+                .batches
+                .iter()
+                .filter(|b| matches!(b.kind, BatchKind::Interior(_)))
+                .count();
+            let rejected = layer
+                .issues
+                .iter()
+                .filter(|i| matches!(i, Issue::RejectedBatch { .. }))
+                .count();
+            let skipped = layer
+                .issues
+                .iter()
+                .filter(|i| matches!(i, Issue::SkippedInterior { .. }))
+                .count();
+            let unresolved: usize = layer
+                .issues
+                .iter()
+                .map(|i| match i {
+                    Issue::UnresolvedExterior { nodes, .. }
+                    | Issue::UnresolvedInterior { nodes, .. } => *nodes,
+                    _ => 0,
+                })
+                .sum();
+            crate::diagnostics::record(format!(
+                "[D6 LAYER] z={:.6} contours={contours} residuals={residuals} interiors={interiors} rejected={rejected} skipped={skipped} unresolved={unresolved} removed_mm2={:.3} pending_mm2={:.3}",
+                layer.material.z(),
+                layer.material.removed().area_mm2(),
+                layer.material.pending().area_mm2()
+            ));
+        }
         neutral(integrated, spec, levels, limits, cancelled)
     }
 }
@@ -684,6 +839,282 @@ mod tests {
         level_integration::{BatchKind, IntegratedLevel},
     };
     use super::*;
+
+    #[test]
+    fn d6_same_layer_accepted_trace_allows_contour_start() {
+        let cancel = AtomicBool::new(false);
+        let spec = test_spec();
+        let limits = test_limits();
+        let frame = PolygonFrame::new([3.0; 2]).unwrap();
+        let mut current = IntegratedLevel {
+            material: MaterialLayer::initial(
+                3.0,
+                stock_xy(spec),
+                &PolygonSet::empty(frame),
+                100_000,
+                &cancel,
+            )
+            .unwrap(),
+            batches: Vec::new(),
+            issues: Vec::new(),
+        };
+        let m = PocketMove {
+            from: [2.0, 7.0, 3.0],
+            to: [12.0, 7.0, 3.0],
+            feed_mm_min: 1000.0,
+            kind: MoveKind::Contour,
+        };
+        current
+            .material
+            .apply_verified_segment(
+                m.from,
+                m.to,
+                spec.pocket.radius,
+                spec.pocket.max_strip,
+                100_000,
+                &cancel,
+            )
+            .unwrap();
+        let make = |y| Batch {
+            component: 0,
+            kind: BatchKind::ExteriorContour,
+            start: [7.0, y, 3.0],
+            moves: vec![PocketMove {
+                from: [7.0, y, 3.0],
+                to: [7.0, 8.0, 3.0],
+                feed_mm_min: 1000.0,
+                kind: MoveKind::Contour,
+            }],
+        };
+        assert!(
+            !review_batch_with_current(
+                &[],
+                &current.material,
+                Some(&current),
+                &make(7.0),
+                spec,
+                limits,
+                &Cell::new(1000),
+                &cancel
+            )
+            .unwrap()
+        );
+        current.batches.push(Batch {
+            component: 0,
+            kind: BatchKind::ExteriorContour,
+            start: m.from,
+            moves: vec![m],
+        });
+        assert!(
+            review_batch_with_current(
+                &[],
+                &current.material,
+                Some(&current),
+                &make(7.0),
+                spec,
+                limits,
+                &Cell::new(1000),
+                &cancel
+            )
+            .unwrap()
+        );
+        assert!(
+            !review_batch_with_current(
+                &[],
+                &current.material,
+                Some(&current),
+                &make(7.1),
+                spec,
+                limits,
+                &Cell::new(1000),
+                &cancel
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn d6_upper_exact_trace_allows_repeated_cut_not_shifted_cut() {
+        let cancel = AtomicBool::new(false);
+        let spec = test_spec();
+        let limits = test_limits();
+        let frame = PolygonFrame::new([3.0; 2]).unwrap();
+        let layer = |z| {
+            MaterialLayer::initial(
+                z,
+                stock_xy(spec),
+                &PolygonSet::empty(frame),
+                100_000,
+                &cancel,
+            )
+            .unwrap()
+        };
+        let make = |z, y, x1| Batch {
+            component: 0,
+            kind: BatchKind::ExteriorResidual,
+            start: [2.0, y, z],
+            moves: vec![PocketMove {
+                from: [2.0, y, z],
+                to: [x1, y, z],
+                feed_mm_min: 1000.0,
+                kind: MoveKind::Residual,
+            }],
+        };
+        let upper_batch = make(3.0, 7.0, 14.0);
+        let mut upper = IntegratedLevel {
+            material: layer(3.0),
+            batches: Vec::new(),
+            issues: Vec::new(),
+        };
+        let m = &upper_batch.moves[0];
+        upper
+            .material
+            .apply_verified_segment(
+                m.from,
+                m.to,
+                spec.pocket.radius,
+                spec.pocket.max_strip,
+                100_000,
+                &cancel,
+            )
+            .unwrap();
+        let lower = layer(1.0);
+        let repeated = make(1.0, 7.0, 12.0);
+        // El raster interior no contiene la caja del propio barrido.
+        assert!(
+            !clear_in_section(
+                &upper.material,
+                repeated.moves[0].from,
+                repeated.moves[0].to,
+                spec,
+                limits,
+                &Cell::new(1000),
+                &cancel
+            )
+            .unwrap()
+        );
+        // Sin historial de un grupo aceptado no se puede usar el testigo.
+        assert!(
+            !review_batch(
+                std::slice::from_ref(&upper),
+                &lower,
+                &repeated,
+                spec,
+                limits,
+                &Cell::new(1000),
+                &cancel
+            )
+            .unwrap()
+        );
+        upper.batches.push(upper_batch);
+        assert!(
+            review_batch(
+                std::slice::from_ref(&upper),
+                &lower,
+                &repeated,
+                spec,
+                limits,
+                &Cell::new(1000),
+                &cancel
+            )
+            .unwrap()
+        );
+        assert!(
+            !review_batch(
+                std::slice::from_ref(&upper),
+                &lower,
+                &make(1.0, 7.1, 12.0),
+                spec,
+                limits,
+                &Cell::new(1000),
+                &cancel
+            )
+            .unwrap()
+        );
+        assert!(contains_trace(
+            [4.0, 7.0],
+            [3.0, 7.0],
+            [2.0, 7.0],
+            [14.0, 7.0]
+        ));
+        assert!(contains_trace(
+            [3.0, 4.0],
+            [2.0, 3.0],
+            [2.0, 3.0],
+            [3.0, 4.0]
+        ));
+        assert!(!contains_trace(
+            [3.0, 7.000001],
+            [4.0, 7.0],
+            [2.0, 7.0],
+            [14.0, 7.0]
+        ));
+        assert!(
+            clear_in_upper(
+                &upper,
+                [2.0, 7.0, 1.0],
+                [12.0, 7.0, 1.0],
+                spec,
+                limits,
+                &Cell::new(0),
+                &cancel
+            )
+            .is_err()
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            clear_in_upper(
+                &upper,
+                [2.0, 7.0, 1.0],
+                [12.0, 7.0, 1.0],
+                spec,
+                limits,
+                &Cell::new(1000),
+                &cancel
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn d6_flat_two_levels_bvh_must_both_remove_material() {
+        use super::super::fixtures::{Fixture, STOCK_MAX, STOCK_MIN};
+        use cam_libre_visor::cam_geometry::service::ContactEngineLimits;
+        let cancel = AtomicBool::new(false);
+        let file = Fixture::Flat.write_stl().unwrap();
+        let mut spec = test_spec();
+        spec.stock_min = STOCK_MIN;
+        spec.stock_max = STOCK_MAX;
+        spec.model_top = 8.0;
+        let levels = LevelPlan::new(12.0, 9.0, 1.5, 2, &cancel).unwrap();
+        let limits = test_limits();
+        let (mut solver, _) = ContactSolver::open_stl(
+            file.path(),
+            ContactEngineLimits {
+                max_triangles: 10_000,
+                max_accounted_bytes: 64 * 1024 * 1024,
+                cache_bytes: 8 * 1024 * 1024,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let preview =
+            OperationalPreview::compute_bvh(&mut solver, levels, spec, limits, &cancel).unwrap();
+        assert!(preview.validation.is_structurally_valid());
+        assert_eq!(preview.integrated.levels.len(), 2);
+        for layer in &preview.integrated.levels {
+            assert!(
+                !layer.batches.is_empty(),
+                "Sin grupos en Z {}",
+                layer.material.z()
+            );
+            assert!(
+                layer.material.removed().area_mm2() > 0.0,
+                "Sin retirada en Z {}",
+                layer.material.z()
+            );
+        }
+    }
 
     #[test]
     fn d6_operational_requires_clear_upper_layer_and_preserves_feed() {

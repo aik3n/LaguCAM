@@ -1039,7 +1039,7 @@ impl App {
             .get(index)
             .ok_or("La operacion solicitada ya no existe")?;
         if op.status != project::operations::OperationStatus::Ready
-            || self.cam.results().nc_result(index).is_none()
+            || self.cam.results().simulation_result(index).is_none()
         {
             return Err("La operacion no dispone de una trayectoria CAM valida".into());
         }
@@ -1052,6 +1052,9 @@ impl App {
                 Err("La generacion conjunta no corresponde a una operacion individual".into())
             }
             OperationCommand::GenerateNc(_) => {
+                if self.cam.results().nc_result(index).is_none() {
+                    return Err("Trayectoria experimental: exportacion NC deshabilitada; se permite calcular material".into());
+                }
                 self.nc_export_ui.open_for_operation(index);
                 Ok(())
             }
@@ -1181,13 +1184,13 @@ impl App {
                 .any(|(i, op)| {
                     op.active
                         && (op.status != project::operations::OperationStatus::Ready
-                            || self.cam.results().nc_result(i).is_none())
+                            || self.cam.results().simulation_result(i).is_none())
                 })
         {
             self.start_individual_accumulated_calculation(index, ctx);
             return;
         }
-        if self.cam.results().nc_result(index).is_some()
+        if self.cam.results().simulation_result(index).is_some()
             && self
                 .project
                 .operations
@@ -1323,7 +1326,7 @@ impl App {
                 .items
                 .get(index)
                 .is_some_and(|op| op.status == project::operations::OperationStatus::Ready)
-                && self.cam.results().nc_result(index).is_some()
+                && self.cam.results().simulation_result(index).is_some()
             {
                 batch.calculated += 1;
             } else {
@@ -1351,7 +1354,7 @@ impl App {
                 continue;
             }
             if operation.status == project::operations::OperationStatus::Ready
-                && self.cam.results().nc_result(index).is_some()
+                && self.cam.results().simulation_result(index).is_some()
             {
                 batch.reused += 1;
                 continue;

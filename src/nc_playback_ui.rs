@@ -512,12 +512,12 @@ impl IndependentSimulationStamp {
         Ok(Self {
             index,
             result_id: results
-                .nc_result_id(index)
+                .simulation_result_id(index)
                 .ok_or("Identidad CAM no disponible")?,
             active: op.active,
             tool_number: op.tool_number,
             signature: results
-                .nc_tool_signature(index)
+                .simulation_tool_signature(index)
                 .ok_or("Fresa CAM no disponible")?,
             profile: post
                 .profiles_for_export()

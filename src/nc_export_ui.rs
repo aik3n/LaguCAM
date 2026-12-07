@@ -6,7 +6,7 @@
 
 use crate::tools::cam_adapter::ToolSignature;
 use crate::{
-    cam_results::CamResults,
+    cam_results::{CamResults, NcPurpose},
     post_ui::PostUi,
     project::{Project, cam_coordinates::WorkFrame, operations::OperationStatus},
 };
@@ -434,7 +434,8 @@ impl NcExportUi {
         if !profile.start_commands.trim().is_empty() {
             return Err("Simulacion automatica no disponible con Start personalizado; puede mover la herramienta antes de CAM".into());
         }
-        let preview = Self::generate_current(project, results, profile, index)?;
+        let preview =
+            Self::generate_current(project, results, profile, index, NcPurpose::Simulation)?;
         let generated = preview.generated;
         Ok((
             generated.text,
@@ -463,6 +464,7 @@ impl NcExportUi {
         results: &CamResults,
         profile: &PostProcessorProfile,
         index: usize,
+        purpose: NcPurpose,
     ) -> Result<NcPreview, String> {
         let operation = project
             .operations
@@ -474,11 +476,15 @@ impl NcExportUi {
                 "La operacion no dispone de una trayectoria CAM lista; vuelve a calcularla".into(),
             );
         }
+        if purpose == NcPurpose::Export && results.get(&index).is_some_and(|r| r.is_experimental())
+        {
+            return Err("Trayectoria experimental: exportacion NC deshabilitada".into());
+        }
         let (linked, conditions) = results
-            .nc_result(index)
+            .result_for(index, purpose)
             .ok_or("El resultado CAM ha sido invalidado o no contiene cortes")?;
         let tool_signature = results
-            .nc_tool_signature(index)
+            .tool_signature_for(index, purpose)
             .ok_or("La operacion ya no conserva procedencia de herramienta CAM")?;
         if operation.tool_id.as_deref() != Some(tool_signature.tool_id.as_str()) {
             return Err(
@@ -577,7 +583,8 @@ impl NcExportUi {
             &["Generando NC individual", "Verificando NC"]
         };
         let job = Job::start(revision, labels, move |work| {
-            let mut preview = Self::generate_current(&project, &results, &profile, index)?;
+            let mut preview =
+                Self::generate_current(&project, &results, &profile, index, NcPurpose::Export)?;
             if !save {
                 work.advance(1)?;
                 preview.verification = Some(verify_generated_nc(&preview, &project, &library));

@@ -228,6 +228,29 @@ pub(super) fn calculate(
     }
     phases.advance(1);
     let cached = take_matching_source(cache, stamp);
+    let diagnostic = format!(
+        "[D6 INPUT] engine={} grid_step_mm={step:?} stock_min={:?} stock_max={:?} bottom_z_mm={} diameter_mm={} allowance_mm={} field_step_mm={} probe_diameter_mm={} stepover_mm={} stepdown_mm={} entry_policy={:?} progressive={:?}",
+        if step.is_some() { "Z-grid" } else { "BVH" },
+        spec.stock_min,
+        spec.stock_max,
+        p.bottom_z,
+        p.diameter,
+        spec.allowance_mm,
+        spec.field_step_mm,
+        spec.probe_diameter_mm,
+        spec.pocket.stepover,
+        p.stepdown,
+        spec.pocket.policy,
+        spec.pocket.progressive
+    );
+    crate::diagnostics::record(&diagnostic);
+    let record_error = |error: String| {
+        crate::diagnostics::record(format!(
+            "[D6 ERROR] engine={} {error}",
+            if step.is_some() { "Z-grid" } else { "BVH" }
+        ));
+        error
+    };
     let (preview, source) = if let Some(step) = step {
         let available = budget
             .checked_sub(16 * MIB)
@@ -247,7 +270,8 @@ pub(super) fn calculate(
             spec,
             limits,
             cancel,
-        )?;
+        )
+        .map_err(&record_error)?;
         source.check_source()?;
         (preview, CachedSource::Grid(source))
     } else {
@@ -262,7 +286,8 @@ pub(super) fn calculate(
             return Err("El STL no coincide con el modelo abierto".into());
         }
         phases.advance(2);
-        let preview = OperationalPreview::compute_bvh(&mut solver, levels, spec, limits, cancel)?;
+        let preview = OperationalPreview::compute_bvh(&mut solver, levels, spec, limits, cancel)
+            .map_err(&record_error)?;
         solver.release_read_cache();
         (preview, CachedSource::Bvh(solver, report))
     };

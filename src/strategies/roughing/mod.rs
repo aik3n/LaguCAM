@@ -20,6 +20,7 @@ pub(crate) mod editor;
     reason = "D6: entradas aun no conectadas a las trayectorias"
 )]
 mod entry;
+mod exterior_access;
 #[cfg(test)]
 mod fixtures;
 mod geometry;

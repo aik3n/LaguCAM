@@ -98,8 +98,8 @@ impl Revision {
                 status: op.status.clone(),
                 tool_id: op.tool_id.clone(),
                 tool_number: op.tool_number,
-                result_id: results.nc_result_id(index),
-                signature: results.nc_tool_signature(index),
+                result_id: results.simulation_result_id(index),
+                signature: results.simulation_tool_signature(index),
                 tool: op
                     .tool_id
                     .as_deref()

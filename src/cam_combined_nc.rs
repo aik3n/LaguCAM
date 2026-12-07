@@ -1,7 +1,7 @@
 //! NC conjunto de operaciones activas. La simulacion usa procedencia CAM;
 //! las solicitudes T/M6 pertenecen exclusivamente al postprocesador.
 use crate::{
-    cam_results::CamResults,
+    cam_results::{CamResults, NcPurpose},
     post_ui::PostUi,
     project::{Project, cam_coordinates::WorkFrame, operations::OperationStatus},
     tools::{
@@ -60,7 +60,7 @@ impl BatchSimulationStamp {
                 return Err(format!("'{}': trayectoria CAM pendiente", operation.name));
             }
             let signature = results
-                .nc_tool_signature(index)
+                .simulation_tool_signature(index)
                 .ok_or_else(|| format!("'{}': resultado CAM no vigente", operation.name))?;
             if !signature_current(library, operation.tool_id.as_deref(), &signature) {
                 return Err(format!(
@@ -71,7 +71,7 @@ impl BatchSimulationStamp {
             operations.push(BatchOperationStamp {
                 index,
                 kind: operation.kind.clone(),
-                toolpath_id: results.nc_result_id(index),
+                toolpath_id: results.simulation_result_id(index),
                 signature,
                 tool_number: operation.tool_number,
             });
@@ -232,6 +232,7 @@ impl NcBatchExportUi {
         results: &CamResults,
         profile: &PostProcessorProfile,
         limit: Option<usize>,
+        purpose: NcPurpose,
     ) -> Result<(GeneratedBatchNc, Vec<(usize, ToolSignature, Option<u32>)>), String> {
         let _span = crate::diagnostics::Span::event("Worker generar NC conjunto");
         let model = project.model.as_ref().ok_or("No hay modelo STL")?;
@@ -267,8 +268,16 @@ impl NcBatchExportUi {
             }
             // La identidad UUID/geometria se comprueba contra SU resultado CAM.
             // No se comparan las fresas de operaciones distintas: T es explicito.
+            if purpose == NcPurpose::Export
+                && results.get(&index).is_some_and(|r| r.is_experimental())
+            {
+                return Err(format!(
+                    "'{}': trayectoria experimental; exportacion NC deshabilitada",
+                    operation.name
+                ));
+            }
             let current = results
-                .nc_tool_signature(index)
+                .tool_signature_for(index, purpose)
                 .ok_or_else(|| format!("'{}': procedencia CAM no vigente", operation.name))?;
             if operation.tool_id.as_deref() != Some(current.tool_id.as_str()) {
                 return Err(format!(
@@ -277,7 +286,7 @@ impl NcBatchExportUi {
                 ));
             }
             identities.push((index, current, operation.tool_number));
-            let (linked, cutting) = results.nc_result(index).ok_or_else(|| {
+            let (linked, cutting) = results.result_for(index, purpose).ok_or_else(|| {
                 format!("'{}': trayectoria CAM invalida o sin corte", operation.name)
             })?;
             let first = linked.moves.first().ok_or("Trayectoria sin inicio")?;
@@ -387,7 +396,8 @@ impl NcBatchExportUi {
             );
             tools.push(tool.clone());
         }
-        let (batch, _) = Self::build_batch(project, results, profile, limit)?;
+        let (batch, _) =
+            Self::build_batch(project, results, profile, limit, NcPurpose::Simulation)?;
         Ok(BatchSimulationInput {
             batch,
             cutters,
@@ -401,7 +411,8 @@ impl NcBatchExportUi {
         results: &CamResults,
         profile: &PostProcessorProfile,
     ) -> Result<CombinedPreview, String> {
-        let (batch, identities) = Self::build_batch(project, results, profile, None)?;
+        let (batch, identities) =
+            Self::build_batch(project, results, profile, None, NcPurpose::Export)?;
         let generated = batch.into_nc();
         // Los eventos T y M6 solo representan solicitudes del programa;
         // interpretar el texto no equivale a simular el cambio fisico.
