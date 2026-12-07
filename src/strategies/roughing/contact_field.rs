@@ -394,6 +394,188 @@ mod tests {
     }
 
     #[test]
+    fn d6_ramp_zigzag_preserves_slope_and_exact_target() {
+        use super::super::{
+            contours::segment_admissible,
+            interior_access::RampRoom,
+            ramp_entry::{RampEntry, RampSpec},
+            regions::AdmissibleRows,
+            topology::{ExteriorSpec, Topology},
+        };
+        let cancel = AtomicBool::new(false);
+        let field = FieldPlan::new(
+            FieldSpec {
+                min: [0.0; 2],
+                max: [16.0; 2],
+                max_step: 1.0,
+                diameter: 1.0,
+                allowance: 0.0,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap()
+        .sample(&cancel, |q| {
+            let (x, y) = (q.x_model, q.y_model);
+            let admitted = (x < 1.0 && y < 1.0)
+                || ((5.0..11.0).contains(&x)
+                    && (5.0..9.0).contains(&y)
+                    && !((7.0..8.0).contains(&x) && (7.0..8.0).contains(&y)))
+                || ((12.0..13.0).contains(&x) && (12.0..13.0).contains(&y));
+            Ok((!admitted).then_some(4.0))
+        })
+        .unwrap();
+        let rows = AdmissibleRows::extract(&field, 3.0, 16384, &cancel).unwrap();
+        let topo = Topology::classify(
+            &rows,
+            ExteriorSpec {
+                min: [3.0; 2],
+                max: [13.0; 2],
+                clearance: 0.5,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(topo.components().len(), 3);
+        let spec = RampSpec {
+            start_z: 6.0,
+            max_stepdown_mm: 3.0,
+            travel_mm: 4.0,
+            pitch_mm: 1.0,
+            cutting_feed_mm_min: 1200.0,
+        };
+        let xy = [5.5, 5.5];
+        let full = RampRoom {
+            end: [9.5, 5.5],
+            travel_mm: 4.0,
+        };
+        let short = RampRoom {
+            end: [7.0, 5.5],
+            travel_mm: 1.5,
+        };
+        let partial = RampRoom {
+            end: [8.0, 5.5],
+            travel_mm: 2.5,
+        };
+        let mut checks = 100_000;
+        for (room, count) in [(full, 3), (short, 8), (partial, 5)] {
+            let plan = RampEntry::plan(&topo, 1, xy, Some(room), spec, count, &mut checks, &cancel)
+                .unwrap()
+                .unwrap();
+            assert_eq!(plan.segments.len(), count);
+            assert_eq!(plan.travel_mm, room.travel_mm);
+            assert_eq!(plan.slope, 0.25);
+            assert_eq!(plan.feed_mm_min, 1200.0);
+            assert_eq!(plan.segments[0].from, [5.5, 5.5, 6.0]);
+            assert_eq!(plan.segments.last().unwrap().to[2], 3.0);
+            assert!(plan.segments.windows(2).all(|p| p[0].to == p[1].from));
+            for (i, s) in plan.segments.iter().enumerate() {
+                let a = [s.from[0], s.from[1]];
+                let b = [s.to[0], s.to[1]];
+                let d = (b[0] - a[0]).hypot(b[1] - a[1]);
+                assert!(d > 0.0 && d <= room.travel_mm);
+                assert!(((s.from[2] - s.to[2]) / d - 0.25).abs() < 1e-10);
+                assert_eq!(b[0] > a[0], i % 2 == 0);
+                assert!(segment_admissible(&topo, 1, a, b, &mut checks, &cancel).unwrap());
+            }
+            assert_eq!(
+                plan,
+                RampEntry::plan(&topo, 1, xy, Some(room), spec, count, &mut checks, &cancel)
+                    .unwrap()
+                    .unwrap()
+            );
+        }
+        // Paso final parcial: 4*0.625 + 0.5 = 3 mm; ultimo recorrido 2 mm.
+        let p = RampEntry::plan(&topo, 1, xy, Some(partial), spec, 5, &mut checks, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.segments.last().unwrap().to, [7.5, 5.5, 3.0]);
+        let blocked = RampRoom {
+            end: [9.5, 7.5],
+            travel_mm: 4.0,
+        };
+        assert!(
+            RampEntry::plan(
+                &topo,
+                1,
+                [5.5, 7.5],
+                Some(blocked),
+                spec,
+                100,
+                &mut checks,
+                &cancel
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            RampEntry::plan(&topo, 1, xy, None, spec, 100, &mut checks, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            RampEntry::plan(&topo, 2, xy, Some(full), spec, 100, &mut checks, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        let tiny = RampRoom {
+            end: [12.75, 12.5],
+            travel_mm: 0.25,
+        };
+        let tiny_plan = RampEntry::plan(
+            &topo,
+            2,
+            [12.5, 12.5],
+            Some(tiny),
+            spec,
+            48,
+            &mut checks,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tiny_plan.segments.len(), 48);
+        assert_eq!(tiny_plan.segments.last().unwrap().to[2], 3.0);
+        for invalid in [
+            RampSpec {
+                pitch_mm: 0.0,
+                ..spec
+            },
+            RampSpec {
+                travel_mm: f64::NAN,
+                ..spec
+            },
+            RampSpec {
+                max_stepdown_mm: 2.0,
+                ..spec
+            },
+            RampSpec {
+                start_z: 3.0,
+                ..spec
+            },
+            RampSpec {
+                cutting_feed_mm_min: -1.0,
+                ..spec
+            },
+        ] {
+            assert!(
+                RampEntry::plan(&topo, 1, xy, Some(full), invalid, 100, &mut checks, &cancel)
+                    .is_err()
+            );
+        }
+        assert!(RampEntry::plan(&topo, 1, xy, Some(full), spec, 2, &mut checks, &cancel).is_err());
+        let mut no_checks = 0;
+        assert!(
+            RampEntry::plan(&topo, 1, xy, Some(full), spec, 100, &mut no_checks, &cancel).is_err()
+        );
+        let stopped = AtomicBool::new(true);
+        assert!(
+            RampEntry::plan(&topo, 1, xy, Some(full), spec, 100, &mut checks, &stopped).is_err()
+        );
+    }
+
+    #[test]
     fn d6_direct_entry_geometry_feed_stepdown_and_cancellation() {
         use super::super::{
             entry::{

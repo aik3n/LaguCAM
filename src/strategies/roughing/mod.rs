@@ -43,6 +43,8 @@ pub(crate) mod params;
 mod polygons;
 #[cfg(test)]
 mod protection;
+#[allow(dead_code, reason = "D6: rampas aun no conectadas a las trayectorias")]
+mod ramp_entry;
 #[allow(
     dead_code,
     reason = "D6: regiones aun no conectadas a las trayectorias"
