@@ -17,5 +17,10 @@ mod metrics;
 pub(crate) mod params;
 #[cfg(test)]
 mod protection;
+#[allow(
+    dead_code,
+    reason = "D6: regiones aun no conectadas a las trayectorias"
+)]
+mod regions;
 pub(crate) mod result;
 mod spans;

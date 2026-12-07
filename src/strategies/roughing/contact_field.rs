@@ -394,6 +394,110 @@ mod tests {
     }
 
     #[test]
+    fn d6_regions_preserve_every_mask_and_maximal_intervals() {
+        use super::super::regions::{AdmissibleRows, Run};
+
+        let cancel = AtomicBool::new(false);
+        let spec = FieldSpec {
+            min: [-1.0, 2.0],
+            max: [2.0, 5.0],
+            max_step: 1.0,
+            diameter: 2.0,
+            allowance: 0.0,
+        };
+        // Todas las 512 mascaras de 3x3, incluidas esquinas que se tocan,
+        // huecos, filas vacias y llenas. No se decide conectividad aqui.
+        for mask in 0u16..512 {
+            let mut i = 0;
+            let field = FieldPlan::new(spec, 4096, &cancel)
+                .unwrap()
+                .sample(&cancel, |_| {
+                    let height = if mask & (1 << i) != 0 {
+                        None
+                    } else {
+                        Some(4.0)
+                    };
+                    i += 1;
+                    Ok(height)
+                })
+                .unwrap();
+            let regions = AdmissibleRows::extract(&field, 3.0, 4096, &cancel).unwrap();
+            let repeated = AdmissibleRows::extract(&field, 3.0, 4096, &cancel).unwrap();
+            assert_eq!(regions.z(), 3.0);
+            assert_eq!(regions.dimensions(), [3, 3]);
+            assert_eq!(regions.row(3), None);
+            assert_eq!(regions.contains(3, 0), None);
+            assert_eq!(regions.contains(0, 3), None);
+            assert_eq!(regions.run_bounds(3, 0), None);
+            let mut count = 0;
+            let mut covered = 0;
+            for y in 0..3 {
+                let row = regions.row(y).unwrap();
+                assert_eq!(Some(row), repeated.row(y));
+                assert!(row.windows(2).all(|p| p[0].end < p[1].start));
+                assert_eq!(regions.run_bounds(y, row.len()), None);
+                count += row.len();
+                for (j, &Run { start, end }) in row.iter().enumerate() {
+                    assert!(start < end && end <= 3);
+                    covered += end - start;
+                    assert_eq!(
+                        regions.run_bounds(y, j),
+                        Some([
+                            spec.min[0] + start as f64,
+                            spec.min[1] + y as f64,
+                            spec.min[0] + end as f64,
+                            spec.min[1] + (y + 1) as f64,
+                        ])
+                    );
+                    if start > 0 {
+                        assert_eq!(regions.contains(start - 1, y), Some(false));
+                    }
+                    if end < 3 {
+                        assert_eq!(regions.contains(end, y), Some(false));
+                    }
+                }
+                for x in 0..3 {
+                    let expected = mask & (1 << (y * 3 + x)) != 0;
+                    assert_eq!(regions.contains(x, y), Some(expected));
+                    assert_eq!(regions.contains(x, y), field.is_admissible(x, y, 3.0));
+                }
+            }
+            assert_eq!(count, regions.run_count());
+            assert_eq!(covered, mask.count_ones() as usize);
+            // En igualdad de cota, las celdas con contacto tambien se admiten.
+            let upper = AdmissibleRows::extract(&field, 4.0, 4096, &cancel).unwrap();
+            assert_eq!(upper.run_count(), 3);
+            for y in 0..3 {
+                assert_eq!(upper.row(y), Some(&[Run { start: 0, end: 3 }][..]));
+            }
+        }
+    }
+
+    #[test]
+    fn d6_regions_budget_invalid_level_and_cancellation() {
+        use super::super::regions::{AdmissibleRows, Run};
+
+        let cancel = AtomicBool::new(false);
+        let field = FieldPlan::new(spec(), 4096, &cancel)
+            .unwrap()
+            .sample(&cancel, |_| Ok(Some(4.0)))
+            .unwrap();
+        let base = (field.dimensions()[1] + 1) * std::mem::size_of::<usize>();
+        let full = base + field.dimensions()[1] * std::mem::size_of::<Run>();
+        let empty = AdmissibleRows::extract(&field, 3.0, base, &cancel).unwrap();
+        assert_eq!(empty.run_count(), 0);
+        assert_eq!(empty.row(0), Some(&[][..]));
+        assert!(AdmissibleRows::extract(&field, 3.0, base - 1, &cancel).is_err());
+        assert!(AdmissibleRows::extract(&field, 4.0, full - 1, &cancel).is_err());
+        assert!(AdmissibleRows::extract(&field, 4.0, full, &cancel).is_ok());
+        for z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(AdmissibleRows::extract(&field, z, 4096, &cancel).is_err());
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert!(AdmissibleRows::extract(&field, 4.0, 4096, &cancel).is_err());
+    }
+
+    #[test]
     fn cancellation_does_not_publish_partial_field() {
         let cancel = AtomicBool::new(false);
         let plan = FieldPlan::new(spec(), 4096, &cancel).unwrap();

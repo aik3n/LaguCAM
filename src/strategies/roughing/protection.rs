@@ -316,11 +316,16 @@ fn d6_contact_field_protects_complete_cells_bvh_zgrid() {
                 let [nx, ny] = field.dimensions();
                 assert_eq!([nx, ny], [56, 56]);
                 for z in LEVELS {
+                    let admitted_rows =
+                        super::regions::AdmissibleRows::extract(field, z, 1024 * 1024, &cancel)
+                            .unwrap();
                     let regions = forbidden(fixture, z - allowance + EPS);
                     let mut admitted = 0;
                     for y in 0..ny {
                         for x in 0..nx {
-                            if field.is_admissible(x, y, z) != Some(true) {
+                            let admitted_cell = admitted_rows.contains(x, y);
+                            assert_eq!(admitted_cell, field.is_admissible(x, y, z));
+                            if admitted_cell != Some(true) {
                                 continue;
                             }
                             admitted += 1;
