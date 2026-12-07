@@ -4,6 +4,7 @@ pub enum Selection {
     Model,
     Stock,
     Workspace,
+    Obstacle(usize),
     Origin,
     Operations,
     Operation(usize),

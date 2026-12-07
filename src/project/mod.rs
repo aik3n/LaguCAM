@@ -4,6 +4,7 @@ pub mod display;
 pub mod model;
 #[allow(dead_code)] // Se conecta a visor/CAM en P1-M2.
 pub mod model_transform;
+pub mod obstacle;
 mod operation_persistence;
 pub mod operations;
 pub mod origin;
@@ -43,6 +44,7 @@ pub struct Project {
     pub stock: Option<Stock>,
     pub stock_display: StockDisplay,
     pub workspace: Workspace,
+    pub obstacles: Vec<obstacle::Obstacle>,
     pub model_color: [u8; 3],
     pub origin: WorkOrigin,
     /// Despeje comun sobre max(Z superior del STL, Z superior del bruto).
@@ -60,6 +62,7 @@ impl Default for Project {
             stock: None,
             stock_display: StockDisplay::default(),
             workspace: Workspace::default(),
+            obstacles: Vec::new(),
             model_color: [160, 180, 150],
             origin: WorkOrigin::default(),
             clearance_mm: DEFAULT_CLEARANCE_MM,
@@ -102,6 +105,7 @@ impl Project {
         // Abrir otro STL directamente inicia un nuevo montaje, como el bruto/origen.
         if self.model.is_some() {
             self.workspace = Workspace::default();
+            self.obstacles.clear();
         }
         self.model_session = NEXT_MODEL_SESSION.fetch_add(1, Ordering::Relaxed);
         let model = ModelReference::from_stl(name, info);

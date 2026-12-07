@@ -1711,6 +1711,11 @@ impl App {
         let stock_renderer = Arc::clone(&self.stock_renderer);
         let workspace_renderer = Arc::clone(&self.workspace_renderer);
         let workspace_geometry = workspace_render::WorkspaceGeometry::from_project(&self.project);
+        let mut obstacle_geometries =
+            workspace_render::ObstacleGeometry::from_project(&self.project);
+        let mount_mvp =
+            navigation::view_projection_mode(yaw, pitch, distance, aspect, pan, projection);
+        workspace_render::ObstacleGeometry::sort_for_view(&mut obstacle_geometries, mount_mvp);
         let cam_marker_renderer = Arc::clone(&self.cam_marker_renderer);
         let (input_status, input_surface) = self.nc_playback_ui.operation_input_preview(
             &self.project,
@@ -1831,6 +1836,7 @@ impl App {
                         projection,
                     },
                 );
+                workspace_renderer.paint_obstacles(painter.gl(), &obstacle_geometries, mount_mvp);
             })),
         });
         overlay::paint(

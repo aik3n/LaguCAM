@@ -6,6 +6,7 @@ use crate::{
         DEFAULT_CLEARANCE_MM, Project,
         display::{StockColor, StockDisplay, StockMode},
         model_transform::ModelTransform,
+        obstacle::{Obstacle, validate_all},
         operations::{Operations, ParallelTestParameters},
         origin::{OriginPoint, OriginReference, WorkOrigin},
         selection::Selection,
@@ -57,6 +58,8 @@ pub struct ProjectState {
     pub stock: Option<SavedStock>,
     #[serde(default, skip_serializing_if = "Workspace::is_default")]
     pub workspace: Workspace,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obstacles: Vec<Obstacle>,
     pub clearance_mm: f64,
     #[serde(default, skip_serializing_if = "ModelTransform::is_identity")]
     pub model_transform: ModelTransform,
@@ -125,6 +128,7 @@ impl ProjectState {
         Self {
             stock,
             workspace: project.workspace,
+            obstacles: project.obstacles.clone(),
             clearance_mm: project.clearance_mm,
             model_transform: project.model_transform,
             stock_display: SavedDisplay {
@@ -190,6 +194,7 @@ impl ProjectState {
         if let Some(stock) = &stock {
             stock.validate().map_err(str::to_owned)?;
         }
+        validate_all(&self.obstacles, stock.as_ref().map(|s| s.min))?;
         let origin = self.to_origin()?;
         origin.rotation_basis().map_err(str::to_owned)?;
         if !origin.offset.iter().all(|v| v.is_finite()) {
@@ -243,6 +248,7 @@ impl ProjectState {
         }
         project.model_transform = self.model_transform;
         project.workspace = self.workspace;
+        project.obstacles = self.obstacles.clone();
         project.clearance_mm = self.clearance_mm;
         if let Some(model) = &mut project.model {
             model.bounds = self.model_transform.transformed_bounds(&model.raw_bounds)?;
@@ -757,6 +763,41 @@ mod tests {
         invalid["state"]["workspace"]["margins"][0] = serde_json::json!(-1.0);
         fs::write(&file, serde_json::to_vec(&invalid).unwrap()).unwrap();
         assert!(read_project(&file).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn obstacles_roundtrip_and_legacy_default() {
+        let dir = workspace();
+        let file = dir.join("obstacles.lagucam");
+        let mut project = Project::default();
+        let legacy = ProjectDocument::from_project(&project, None, &file).unwrap();
+        write_project(&file, &legacy).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert!(value["state"].get("obstacles").is_none());
+        assert!(read_project(&file).unwrap().state.obstacles.is_empty());
+        let mut obstacle = Obstacle::new("Mordaza".into());
+        obstacle.offset = [-20.25, 30.5, 0.125];
+        obstacle.visible = false;
+        project.obstacles.push(obstacle);
+        let doc = ProjectDocument::from_project(&project, None, &file).unwrap();
+        write_project(&file, &doc).unwrap();
+        let loaded = read_project(&file)
+            .unwrap()
+            .state
+            .restore(String::new(), None)
+            .unwrap();
+        assert_eq!(loaded.obstacles, project.obstacles);
+        assert_ne!(ProjectState::capture(&project), legacy.state);
+        let mut invalid = doc.clone();
+        invalid
+            .state
+            .obstacles
+            .push(invalid.state.obstacles[0].clone());
+        assert!(invalid.validate().is_err());
+        let mut invalid = doc;
+        invalid.state.obstacles[0].size[2] = 0.0;
+        assert!(invalid.validate().is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

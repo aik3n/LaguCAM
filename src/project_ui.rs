@@ -14,6 +14,7 @@ enum TreeIcon {
     Model,
     Stock,
     Workspace,
+    Obstacle,
     Origin,
     Operations,
     Operation,
@@ -28,6 +29,8 @@ fn paint_tree_icon(ui: &egui::Ui, rect: egui::Rect, icon: TreeIcon, header: bool
     };
     let color = if selected {
         ui.visuals().selection.stroke.color
+    } else if matches!(icon, TreeIcon::Obstacle) {
+        egui::Color32::from_rgb(220, 65, 65)
     } else if matches!(icon, TreeIcon::Workspace) {
         egui::Color32::from_rgb(50, 130, 235)
     } else {
@@ -38,6 +41,7 @@ fn paint_tree_icon(ui: &egui::Ui, rect: egui::Rect, icon: TreeIcon, header: bool
         TreeIcon::Model => crate::icons::BOX,
         TreeIcon::Stock => crate::icons::STOCK,
         TreeIcon::Workspace => crate::icons::BOX,
+        TreeIcon::Obstacle => crate::icons::BOX,
         TreeIcon::Origin => crate::icons::ORIGIN,
         TreeIcon::Operations => crate::icons::LIST,
         TreeIcon::Operation => crate::icons::ROUTE,
@@ -238,16 +242,75 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
             {
                 project.selection = Selection::Stock;
             }
-            if icon_selectable_label(
-                ui,
-                project.selection == Selection::Workspace,
-                "Área de trabajo",
-                TreeIcon::Workspace,
-            )
-            .clicked()
-            {
-                project.selection = Selection::Workspace;
-            }
+            let workspace_id = ui.make_persistent_id("lagucam_workspace_group");
+            let workspace_state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(), workspace_id, true,
+            );
+            let workspace_header = workspace_state.show_header(ui, |ui| {
+                let response = icon_selectable_label(
+                    ui,
+                    project.selection == Selection::Workspace,
+                    "Área de trabajo",
+                    TreeIcon::Workspace,
+                );
+                if response.clicked() {
+                    project.selection = Selection::Workspace;
+                }
+                response.context_menu(|ui| {
+                    if ui.button("Crear obstáculo").clicked() {
+                        create_obstacle(project);
+                        ui.close();
+                    }
+                });
+            });
+            workspace_header.body(|ui| {
+                let mut duplicate = None;
+                let mut delete = None;
+                for (i, obstacle) in project.obstacles.iter_mut().enumerate() {
+                    ui.push_id(&obstacle.id, |ui| {
+                        ui.horizontal(|ui| {
+                            if crate::icons::visibility_button(ui, obstacle.visible).clicked() {
+                                obstacle.visible = !obstacle.visible;
+                            }
+                            let response = icon_selectable_label(
+                                ui,
+                                project.selection == Selection::Obstacle(i),
+                                &obstacle.name,
+                                TreeIcon::Obstacle,
+                            );
+                            if response.clicked() {
+                                project.selection = Selection::Obstacle(i);
+                            }
+                            response.context_menu(|ui| {
+                                if ui.button("Propiedades").clicked() {
+                                    project.selection = Selection::Obstacle(i);
+                                    ui.close();
+                                }
+                                if ui.button("Duplicar").clicked() {
+                                    duplicate = Some(i);
+                                    ui.close();
+                                }
+                                if ui.button("Eliminar").clicked() {
+                                    delete = Some(i);
+                                    ui.close();
+                                }
+                            });
+                        });
+                    });
+                }
+                if let Some(i) = delete {
+                    project.obstacles.remove(i);
+                    project.selection = match project.selection {
+                        Selection::Obstacle(j) if j == i => Selection::Workspace,
+                        Selection::Obstacle(j) if j > i => Selection::Obstacle(j - 1),
+                        other => other,
+                    };
+                } else if let Some(i) = duplicate {
+                    let copy = project.obstacles[i].duplicate();
+                    project.obstacles.push(copy);
+                    project.selection = Selection::Obstacle(project.obstacles.len() - 1);
+                }
+            });
             if icon_selectable_label(
                 ui,
                 project.selection == Selection::Origin,
@@ -723,6 +786,43 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
             }
             ui.small("Solo visualización; no limita ni verifica movimientos CAM.");
         }
+        Selection::Obstacle(index) => {
+            if let Some(obstacle) = project.obstacles.get_mut(index) {
+                ui.checkbox(&mut obstacle.visible, "Mostrar obstáculo");
+                let mut candidate = obstacle.clone();
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Nombre");
+                    changed |= ui.text_edit_singleline(&mut candidate.name).changed();
+                });
+                ui.label(format!(
+                    "Posición relativa al origen del bruto ({})",
+                    units.symbol()
+                ));
+                changed |= vector_length(ui, &mut candidate.offset, units);
+                ui.label(format!("Dimensiones ({})", units.symbol()));
+                changed |= vector_length(ui, &mut candidate.size, units);
+                if changed {
+                    let validation = candidate.validate().and_then(|()| {
+                        if let Some(stock) = &project.stock {
+                            candidate.bounds(stock.min)?;
+                        }
+                        Ok(())
+                    });
+                    match validation {
+                        Ok(()) => {
+                            *obstacle = candidate;
+                            error.clear();
+                        }
+                        Err(message) => *error = message.into(),
+                    }
+                }
+                if project.stock.is_none() {
+                    ui.small("Sin bruto: el obstáculo se representará al disponer de él.");
+                }
+                ui.small("Solo visualización; no verifica colisiones.");
+            }
+        }
         Selection::Origin => {
             if let (Some(stock), Some(model)) = (&project.stock, &project.model) {
                 let mut candidate = project.origin.clone();
@@ -900,6 +1000,21 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
         ui.colored_label(egui::Color32::RED, error.as_str());
     }
     open_model
+}
+
+fn create_obstacle(project: &mut Project) {
+    let mut number = 1;
+    let name = loop {
+        let name = format!("Obstáculo {number}");
+        if !project.obstacles.iter().any(|o| o.name == name) {
+            break name;
+        }
+        number += 1;
+    };
+    project
+        .obstacles
+        .push(crate::project::obstacle::Obstacle::new(name));
+    project.selection = Selection::Obstacle(project.obstacles.len() - 1);
 }
 
 fn vector_length(
