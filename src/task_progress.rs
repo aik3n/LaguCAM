@@ -14,6 +14,7 @@ struct PhaseState {
     started: Instant,
     completed: Vec<Duration>,
     stopped: Option<Instant>,
+    measured: Option<(usize, usize)>,
 }
 
 pub(crate) struct PhaseSnapshot {
@@ -21,6 +22,7 @@ pub(crate) struct PhaseSnapshot {
     completed: Vec<Duration>,
     active_elapsed: Duration,
     elapsed: Duration,
+    measured: Option<(usize, usize)>,
 }
 
 impl PhaseProgress {
@@ -33,6 +35,7 @@ impl PhaseProgress {
                 started: Instant::now(),
                 completed: Vec::with_capacity(labels.len()),
                 stopped: None,
+                measured: None,
             }),
         }
     }
@@ -48,6 +51,7 @@ impl PhaseProgress {
         let now = Instant::now();
         let duration = now.duration_since(state.started).saturating_sub(previous);
         state.completed.push(duration);
+        state.measured = None;
         crate::diagnostics::record(format!(
             "Fase completada: {} {:.3} s",
             self.labels[next - 1],
@@ -58,6 +62,32 @@ impl PhaseProgress {
         }
         if next == self.labels.len() {
             state.stopped = Some(now);
+        }
+    }
+
+    /// Medicion opcional de la fase activa, con total conocido en el worker.
+    pub(crate) fn begin_measurement(&self, phase: usize, total: usize) {
+        let mut state = self.state.lock().expect("Fases de trabajo");
+        if state.stopped.is_none()
+            && phase < self.labels.len()
+            && phase == state.completed.len()
+            && state.measured.is_none()
+            && total > 0
+        {
+            state.measured = Some((0, total));
+        }
+    }
+
+    /// Publicar exclusivamente unidades terminadas; ignorar fases antiguas.
+    pub(crate) fn measure_done(&self, phase: usize, done: usize) {
+        let mut state = self.state.lock().expect("Fases de trabajo");
+        if state.stopped.is_none()
+            && phase == state.completed.len()
+            && let Some((previous, total)) = state.measured
+            && done >= previous
+            && done <= total
+        {
+            state.measured = Some((done, total));
         }
     }
 
@@ -81,6 +111,7 @@ impl PhaseProgress {
             completed: state.completed.clone(),
             active_elapsed: elapsed.saturating_sub(completed),
             elapsed,
+            measured: state.measured,
         }
     }
 }
@@ -136,6 +167,10 @@ impl PhaseSnapshot {
     pub(crate) fn elapsed_seconds(&self) -> u64 {
         self.elapsed.as_secs()
     }
+    pub(crate) fn completed_seconds(&self, index: usize) -> Option<f64> {
+        self.completed.get(index).map(Duration::as_secs_f64)
+    }
+
     pub(crate) fn active_index(&self) -> Option<usize> {
         (self.completed.len() < self.labels.len()).then_some(self.completed.len())
     }
@@ -168,6 +203,10 @@ impl PhaseSnapshot {
 
     /// Only the active, measurable phase gets a progress bar. No second progress source.
     pub(crate) fn show(&self, ui: &mut egui::Ui, fraction: Option<f32>, cancelling: bool) {
+        let fraction = self
+            .measured
+            .map(|(done, total)| (done as f64 / total as f64) as f32)
+            .or(fraction);
         let green = egui::Color32::from_rgb(49, 183, 106);
         let gray = ui.visuals().weak_text_color();
         for (i, label) in self.labels.iter().enumerate() {
@@ -264,5 +303,32 @@ mod tests {
         assert_eq!(state.completed.len(), 1);
         assert_eq!(state.active_index(), Some(1));
         assert_eq!(progress.snapshot().elapsed, state.elapsed);
+    }
+    #[test]
+    fn measured_progress_is_phase_local_and_monotonic() {
+        let p = PhaseProgress::new(&["a", "b", "c"]);
+        p.begin_measurement(1, 100);
+        assert_eq!(p.snapshot().measured, None);
+        p.begin_measurement(0, 100);
+        p.measure_done(0, 40);
+        p.measure_done(0, 20);
+        p.measure_done(0, 101);
+        assert_eq!(p.snapshot().measured, Some((40, 100)));
+        p.measure_done(0, 100);
+        assert_eq!(p.snapshot().measured, Some((100, 100)));
+        p.advance(1);
+        assert_eq!(p.snapshot().measured, None);
+        assert!(p.snapshot().completed_seconds(0).is_some());
+        assert!(p.snapshot().completed_seconds(1).is_none());
+        p.begin_measurement(1, 0);
+        assert_eq!(p.snapshot().measured, None);
+        p.begin_measurement(1, 12);
+        p.measure_done(0, 12);
+        assert_eq!(p.snapshot().measured, Some((0, 12)));
+        p.measure_done(1, 5);
+        p.stop();
+        p.measure_done(1, 12);
+        assert_eq!(p.snapshot().measured, Some((5, 12)));
+        assert_eq!(p.snapshot().active_index(), Some(1));
     }
 }

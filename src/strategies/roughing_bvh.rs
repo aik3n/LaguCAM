@@ -184,6 +184,11 @@ impl RoughingWorkPlan {
         })
     }
 
+    /// Ambos productos fueron comprobados al construir el plan de recursos.
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.nx * (self.ny + 1), (self.ny + 1) * self.levels.len())
+    }
+
     pub(crate) fn geometry_budget(&self, total: usize) -> Result<usize, String> {
         let budget = total
             .checked_sub(self.workspace_bytes)
@@ -210,8 +215,9 @@ pub(crate) fn compute_bvh(
     solver: &mut ContactSolver,
     work: &RoughingWorkPlan,
     cancelled: &AtomicBool,
+    phases: Option<&crate::task_progress::PhaseProgress>,
 ) -> Result<LateralPlan, String> {
-    compute_with_query(work, cancelled, |q, _| {
+    compute_with_query(work, cancelled, phases, |q, _| {
         solver
             .solve(q, cancelled)
             .map(|h| h.tip_z_model)
@@ -227,10 +233,11 @@ pub(crate) fn compute_zgrid(
     work: &RoughingWorkPlan,
     kernel_budget: usize,
     cancelled: &AtomicBool,
+    phases: Option<&crate::task_progress::PhaseProgress>,
 ) -> Result<LateralPlan, String> {
     let mut bank = None;
     let p = &work.params;
-    compute_with_query(work, cancelled, |q, max_diameter| {
+    compute_with_query(work, cancelled, phases, |q, max_diameter| {
         check_cancelled(cancelled)?;
         let CutterGeometry::Flat { diameter_model } = q.cutter else {
             return Err("Envolvente no plana".into());
@@ -256,6 +263,7 @@ pub(crate) fn compute_zgrid(
 fn compute_with_query(
     work: &RoughingWorkPlan,
     cancelled: &AtomicBool,
+    phases: Option<&crate::task_progress::PhaseProgress>,
     mut query: impl FnMut(ContactQuery, f64) -> Result<Option<f64>, String>,
 ) -> Result<LateralPlan, String> {
     check_cancelled(cancelled)?;
@@ -308,6 +316,11 @@ fn compute_with_query(
     let mut rows = Vec::new();
     rows.try_reserve_exact(transverse.len())
         .map_err(|e| e.to_string())?;
+    let (query_total, _) = work.counts();
+    let mut query_done = 0usize;
+    if let Some(phases) = phases {
+        phases.begin_measurement(2, query_total);
+    }
     for t in transverse {
         check_cancelled(cancelled)?;
         rows.push(build_flat_row(
@@ -318,11 +331,21 @@ fn compute_with_query(
             p.allowance,
             |q| {
                 check_cancelled(cancelled)?;
-                query(q, max_diameter)
+                let bound = query(q, max_diameter)?;
+                query_done += 1;
+                if (query_done % 256 == 0 || query_done == query_total)
+                    && let Some(phases) = phases
+                {
+                    phases.measure_done(2, query_done);
+                }
+                Ok(bound)
             },
         )?);
     }
     check_cancelled(cancelled)?;
+    if let Some(phases) = phases {
+        phases.advance(3);
+    }
     let result = plan_lateral(
         &rows,
         p.stock_min,
@@ -333,6 +356,7 @@ fn compute_with_query(
         p.approach_mm,
         p.clearance_mm,
         p.zigzag,
+        phases,
         &|| check_cancelled(cancelled),
     )?;
     check_cancelled(cancelled)?;
@@ -402,11 +426,11 @@ mod tests {
         let (mut solver, _) = ContactSolver::open_stl(&file.0, limits, &cancel).unwrap();
         let p = params();
         let work = RoughingWorkPlan::new(p, isize::MAX as usize, &cancel).unwrap();
-        let result = compute_bvh(&mut solver, &work, &cancel).unwrap();
+        let result = compute_bvh(&mut solver, &work, &cancel, None).unwrap();
         let mut wrong = work;
         wrong.levels =
             LevelPlan::new(p.stock_max[2], p.bottom_z, p.stepdown * 2.0, 100, &cancel).unwrap();
-        assert!(compute_bvh(&mut solver, &wrong, &cancel).is_err());
+        assert!(compute_bvh(&mut solver, &wrong, &cancel, None).is_err());
         let cuts: Vec<_> = result
             .path
             .moves
@@ -421,7 +445,7 @@ mod tests {
             assert!(m.from[2] == -5. || m.from[2] == -10.);
         }
         cancel.store(true, Ordering::Relaxed);
-        assert!(compute_bvh(&mut solver, &work, &cancel).is_err());
+        assert!(compute_bvh(&mut solver, &work, &cancel, None).is_err());
     }
     #[test]
     fn real_zgrid_strip_blocks_crossing_and_stays_within_bvh_cuts() {
@@ -431,7 +455,7 @@ mod tests {
         let source = GridSource::open(&file.0, 0.25, 16 * 1024 * 1024, None, &cancel).unwrap();
         let p = params();
         let work = RoughingWorkPlan::new(p, isize::MAX as usize, &cancel).unwrap();
-        let result = compute_zgrid(source.grid(), &work, 32 * 1024 * 1024, &cancel).unwrap();
+        let result = compute_zgrid(source.grid(), &work, 32 * 1024 * 1024, &cancel, None).unwrap();
         let cuts: Vec<_> = result
             .path
             .moves
@@ -450,7 +474,7 @@ mod tests {
             cache_bytes: 50 * 1024,
         };
         let (mut solver, _) = ContactSolver::open_stl(&file.0, limits, &cancel).unwrap();
-        let reference = compute_bvh(&mut solver, &work, &cancel).unwrap();
+        let reference = compute_bvh(&mut solver, &work, &cancel, None).unwrap();
         for m in cuts {
             assert!(reference.path.moves.iter().any(|r| {
                 r.kind == K::Cutting
@@ -460,9 +484,38 @@ mod tests {
                     && r.from[0].max(r.to[0]) >= m.from[0].max(m.to[0])
             }));
         }
-        assert!(compute_zgrid(source.grid(), &work, 1, &cancel).is_err());
+        assert!(compute_zgrid(source.grid(), &work, 1, &cancel, None).is_err());
         cancel.store(true, Ordering::Relaxed);
-        assert!(compute_zgrid(source.grid(), &work, 32 * 1024 * 1024, &cancel).is_err());
+        assert!(compute_zgrid(source.grid(), &work, 32 * 1024 * 1024, &cancel, None).is_err());
+    }
+
+    #[test]
+    fn measured_work_matches_queries_and_preserves_path() {
+        let p = params();
+        let cancel = AtomicBool::new(false);
+        let work = RoughingWorkPlan::new(p, isize::MAX as usize, &cancel).unwrap();
+        let phases = crate::task_progress::PhaseProgress::new(&[
+            "recursos",
+            "geometria",
+            "contactos",
+            "pasadas",
+            "validacion",
+        ]);
+        phases.advance(1);
+        phases.advance(2);
+        let mut count = 0usize;
+        let measured = compute_with_query(&work, &cancel, Some(&phases), |_, _| {
+            count += 1;
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(count, work.counts().0);
+        assert_eq!(work.counts().1, 22);
+        assert_eq!(phases.snapshot().active_index(), Some(4));
+        assert!(phases.snapshot().completed_seconds(3).is_some());
+        let reference = compute_with_query(&work, &cancel, None, |_, _| Ok(None)).unwrap();
+        assert_eq!(measured.path, reference.path);
+        assert_eq!(measured.validation, reference.validation);
     }
 
     #[test]

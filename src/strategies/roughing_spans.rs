@@ -470,6 +470,7 @@ pub(crate) fn plan_lateral(
     approach_mm: f64,
     clearance_mm: f64,
     zigzag: bool,
+    phases: Option<&crate::task_progress::PhaseProgress>,
     check_cancelled: &impl Fn() -> Result<(), String>,
 ) -> Result<LateralPlan, String> {
     use cam_libre_visor::toolpath_links::{PlannedMove, PlannedMoveKind as K, PlannedToolpath};
@@ -518,6 +519,14 @@ pub(crate) fn plan_lateral(
     let margin = (r + gap).next_up();
     let left = (stock_min[axis] - margin).next_down();
     let right = (stock_max[axis] + margin).next_up();
+    let row_total = rows
+        .len()
+        .checked_mul(levels.len())
+        .ok_or("Filas por nivel fuera de rango")?;
+    let mut row_done = 0usize;
+    if let Some(phases) = phases {
+        phases.begin_measurement(3, row_total);
+    }
     for z in levels.iter() {
         check_cancelled()?;
         for (i, row) in rows.iter().enumerate() {
@@ -571,6 +580,12 @@ pub(crate) fn plan_lateral(
                     .checked_add(1)
                     .ok_or("Contador de pasadas fuera de rango")?;
             }
+            row_done += 1;
+            if (row_done % 64 == 0 || row_done == row_total)
+                && let Some(phases) = phases
+            {
+                phases.measure_done(3, row_done);
+            }
         }
     }
     check_cancelled()?;
@@ -589,6 +604,10 @@ pub(crate) fn plan_lateral(
         approach_z,
         clearance_z,
     };
+    check_cancelled()?;
+    if let Some(phases) = phases {
+        phases.advance(4);
+    }
     let report = cam_libre_visor::toolpath_validation::validate_planned_toolpath_cancelable(
         &path,
         check_cancelled,
@@ -619,7 +638,20 @@ mod lateral_plan_tests {
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
-        plan_lateral(rows, MIN, MAX, 0., levels, 1., 2., 5., zigzag, &|| Ok(())).unwrap()
+        plan_lateral(
+            rows,
+            MIN,
+            MAX,
+            0.,
+            levels,
+            1.,
+            2.,
+            5.,
+            zigzag,
+            None,
+            &|| Ok(()),
+        )
+        .unwrap()
     }
     #[test]
     fn full_rows_descend_outside_and_alternate() {
@@ -710,7 +742,12 @@ mod lateral_plan_tests {
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
-        assert!(plan_lateral(&[], MIN, MAX, 0., levels, 1., 2., 5., false, &|| Ok(())).is_err());
+        assert!(
+            plan_lateral(&[], MIN, MAX, 0., levels, 1., 2., 5., false, None, &|| Ok(
+                ()
+            ))
+            .is_err()
+        );
         let mismatched = super::super::layers::LevelPlan::new(
             1.,
             -5.,
@@ -721,9 +758,19 @@ mod lateral_plan_tests {
         .unwrap();
         let row = build_flat_row(&[-3., 13.], 5., true, 2., 0., |_| Ok(None)).unwrap();
         assert!(
-            plan_lateral(&[row], MIN, MAX, 0., mismatched, 1., 2., 5., false, &|| Ok(
-                ()
-            ))
+            plan_lateral(
+                &[row],
+                MIN,
+                MAX,
+                0.,
+                mismatched,
+                1.,
+                2.,
+                5.,
+                false,
+                None,
+                &|| Ok(())
+            )
             .is_err()
         );
     }
@@ -777,7 +824,7 @@ mod lateral_plan_tests {
         let cancel = AtomicBool::new(false);
         let levels = super::super::layers::LevelPlan::new(MAX[2], -10., 5., 100, &cancel).unwrap();
         let calls = Cell::new(0);
-        let baseline = plan_lateral(&rows, MIN, MAX, 0., levels, 1., 2., 5., true, &|| {
+        let baseline = plan_lateral(&rows, MIN, MAX, 0., levels, 1., 2., 5., true, None, &|| {
             calls.set(calls.get() + 1);
             Ok(())
         })
@@ -801,8 +848,8 @@ mod lateral_plan_tests {
                     Ok(())
                 }
             };
-            let error =
-                plan_lateral(&rows, MIN, MAX, 0., levels, 1., 2., 5., true, &check).unwrap_err();
+            let error = plan_lateral(&rows, MIN, MAX, 0., levels, 1., 2., 5., true, None, &check)
+                .unwrap_err();
             assert_eq!(error, "Calculo cancelado");
             assert_eq!(calls.get(), fail_at);
         }

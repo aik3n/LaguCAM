@@ -24,11 +24,16 @@ use cam_libre_visor::{
 use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
 };
 
 const MIB: usize = 1024 * 1024;
-const PHASES: &[&str] = &["Preparar geometria", "Calcular desbaste y validar"];
+const PHASES: &[&str] = &[
+    "Planificar recursos",
+    "Preparar geometria",
+    "Consultar contactos",
+    "Clasificar filas y generar movimientos",
+    "Validar y finalizar",
+];
 
 pub(crate) fn start(
     cam: &mut CamSession,
@@ -91,28 +96,28 @@ pub(crate) fn start(
         provenance,
         cam.take_geometry_cache(),
         move |stamp, cache, cancel, _, phases| {
-            let t = Instant::now();
             // Validar el plan de recursos antes de reservar geometria. Con
             // memoria sin limite, el recuento Z puede ser grande: fuera de UI.
             let work = RoughingWorkPlan::new(p, total_budget, cancel)?;
             let budget = work.geometry_budget(total_budget)?;
+            phases.advance(1);
             let result = calculate(
-                &path,
-                size,
-                triangles,
-                &work,
-                conditions,
-                step,
-                affine,
-                budget,
-                stamp,
-                cache,
-                cancel,
-                || phases.advance(1),
+                &path, size, triangles, &work, conditions, step, affine, budget, stamp, cache,
+                cancel, phases,
             )?;
             let mut result = result;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Calculo cancelado".into());
+            }
+            phases.advance(5);
             if let StrategyResultDetails::Roughing(ref mut details) = result.details {
-                details.elapsed_seconds = t.elapsed().as_secs_f64();
+                let snapshot = phases.snapshot();
+                details.phase_seconds = std::array::from_fn(|i| {
+                    snapshot
+                        .completed_seconds(i)
+                        .expect("Fase de desbaste completada")
+                });
+                details.elapsed_seconds = details.phase_seconds.iter().sum();
             }
             Ok(result)
         },
@@ -136,7 +141,7 @@ fn calculate(
     stamp: &CamProvenance,
     cache: &mut Option<GeometryCache>,
     cancel: &AtomicBool,
-    prepared: impl FnOnce(),
+    phases: &crate::task_progress::PhaseProgress,
 ) -> Result<CamResult, String> {
     if cancel.load(Ordering::Relaxed) || !stamp.source_samples_current() {
         return Err("Calculo cancelado o STL cambiado".into());
@@ -164,8 +169,9 @@ fn calculate(
         let kernel_budget = available
             .checked_sub(source.grid().bytes())
             .ok_or("Presupuesto de kernel insuficiente")?;
-        prepared();
-        let plan = roughing_bvh::compute_zgrid(source.grid(), work, kernel_budget, cancel)?;
+        phases.advance(2);
+        let plan =
+            roughing_bvh::compute_zgrid(source.grid(), work, kernel_budget, cancel, Some(phases))?;
         source.check_source()?;
         (plan, CachedSource::Grid(source))
     } else {
@@ -195,8 +201,8 @@ fn calculate(
         if report.triangles != triangles {
             return Err("El STL no coincide con el modelo abierto".into());
         }
-        prepared();
-        let plan = roughing_bvh::compute_bvh(&mut solver, work, cancel)?;
+        phases.advance(2);
+        let plan = roughing_bvh::compute_bvh(&mut solver, work, cancel, Some(phases))?;
         solver.release_read_cache();
         (plan, CachedSource::Bvh(solver, report))
     };
@@ -211,6 +217,9 @@ fn calculate(
             geometry_step_mm: step,
             skipped_interior: plan.skipped_interior,
             elapsed_seconds: 0.0,
+            phase_seconds: [0.0; 5],
+            queries: work.counts().0,
+            row_levels: work.counts().1,
         }),
     };
     *cache = Some(GeometryCache {
