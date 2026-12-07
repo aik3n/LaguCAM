@@ -12,6 +12,8 @@ mod geometry;
 mod integration;
 pub(crate) mod job;
 mod layers;
+#[allow(dead_code, reason = "D6: material aun no conectado a las trayectorias")]
+mod material;
 #[cfg(test)]
 mod metrics;
 pub(crate) mod params;

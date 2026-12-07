@@ -141,6 +141,24 @@ fn boolean_paths(
 }
 
 impl PolygonSet {
+    pub(super) fn empty(frame: PolygonFrame) -> Self {
+        Self {
+            frame,
+            paths: Vec::new(),
+        }
+    }
+
+    /// Rectangulo en coordenadas modelo, cuantizado en el marco compartido.
+    pub(super) fn from_rectangle(frame: PolygonFrame, bounds: [f64; 4]) -> Result<Self, String> {
+        if !bounds.iter().all(|v| v.is_finite()) || bounds[0] >= bounds[2] || bounds[1] >= bounds[3]
+        {
+            return Err("Limites de rectangulo invalidos".into());
+        }
+        Ok(Self {
+            frame,
+            paths: vec![frame.rectangle(bounds)?],
+        })
+    }
     /// Vectorizar una sola componente: no conectar por esquina componentes
     /// distintas. Union de rectangulos de intervalos, con bordes compartidos
     /// cuantizados de forma identica. La rejilla y etiquetas siguen siendo
