@@ -457,6 +457,45 @@ mod tests {
             );
             let family = ContourFamily::generate(&topo, 0, 1.00009, limits, &cancel).unwrap();
             assert_eq!(family.step_mm, 1.0);
+            use super::super::contour_graph::{ContourGraph, GraphLimits};
+            let graph_limits = GraphLimits {
+                nodes: 1000,
+                edges: 1000,
+                vertices: 100_000,
+                pair_checks: 100_000,
+            };
+            let graph = ContourGraph::build(&family, graph_limits, &cancel).unwrap();
+            assert_eq!(
+                graph,
+                ContourGraph::build(&family, graph_limits, &cancel).unwrap()
+            );
+            assert_eq!(
+                graph.nodes.len(),
+                family
+                    .levels
+                    .iter()
+                    .map(|l| l.contours.len())
+                    .sum::<usize>()
+            );
+            for node in &graph.nodes {
+                let c = &family.levels[node.level].contours[node.index];
+                assert_eq!(node.kind, c.kind);
+                assert_eq!(node.admissible, c.admissible);
+            }
+            if !hole {
+                assert_eq!(graph.nodes.len(), 5);
+                assert_eq!(graph.edges.len(), 4);
+                for (i, edge) in graph.edges.iter().enumerate() {
+                    assert_eq!((edge.from, edge.to), (i, i + 1));
+                }
+            } else {
+                assert!(
+                    graph
+                        .edges
+                        .iter()
+                        .any(|e| graph.nodes[e.from].kind == ContourKind::Hole)
+                );
+            }
             assert_eq!(family.z, 3.0);
             assert_eq!(
                 family,

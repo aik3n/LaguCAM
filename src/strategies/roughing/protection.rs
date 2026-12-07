@@ -388,6 +388,41 @@ fn d6_contact_field_protects_complete_cells_bvh_zgrid() {
                                 ContourFamily::generate(&topology, id, 3.0, limits, &cancel)
                                     .unwrap();
                             assert_eq!(family.z, z);
+                            use super::contour_graph::{ContourGraph, GraphLimits};
+                            let graph = ContourGraph::build(
+                                &family,
+                                GraphLimits {
+                                    nodes: 100_000,
+                                    edges: 100_000,
+                                    vertices: 100_000,
+                                    pair_checks: 1_000_000,
+                                },
+                                &cancel,
+                            )
+                            .unwrap();
+                            assert_eq!(graph.component, id);
+                            assert_eq!(graph.z, z);
+                            assert_eq!(
+                                graph.nodes.len(),
+                                family
+                                    .levels
+                                    .iter()
+                                    .map(|l| l.contours.len())
+                                    .sum::<usize>()
+                            );
+                            assert_eq!(
+                                graph.nodes.iter().map(|n| n.children).sum::<usize>(),
+                                graph.edges.len()
+                            );
+                            assert_eq!(
+                                graph.nodes.iter().map(|n| n.parents).sum::<usize>(),
+                                graph.edges.len()
+                            );
+                            for e in &graph.edges {
+                                let (a, b) = (&graph.nodes[e.from], &graph.nodes[e.to]);
+                                assert_eq!(a.level + 1, b.level);
+                                assert_eq!(a.kind, b.kind);
+                            }
                             for level in &family.levels {
                                 for c in &level.contours {
                                     if !c.admissible {

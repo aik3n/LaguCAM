@@ -1,7 +1,7 @@
 //! Familias de contornos candidatos de un nivel horizontal D6.
 //! No genera movimientos NC, enlaces, entradas ni declara cobertura.
 use super::{
-    polygons::{MAX_VERTICES, PolygonSet, SCALE},
+    polygons::{MAX_VERTICES, PolygonFrame, PolygonSet, SCALE},
     topology::Topology,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +40,7 @@ pub(super) struct ContourFamily {
     pub(super) component: usize,
     pub(super) z: f64,
     pub(super) step_mm: f64,
+    pub(super) frame: PolygonFrame,
     pub(super) levels: Vec<ContourLevel>,
 }
 
@@ -198,6 +199,7 @@ impl ContourFamily {
             component,
             z: topology.rows().z(),
             step_mm: units as f64 / SCALE,
+            frame: base.frame(),
             levels: Vec::new(),
         };
         let mut total_vertices = 0usize;

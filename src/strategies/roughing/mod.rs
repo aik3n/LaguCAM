@@ -4,6 +4,8 @@
 mod benchmark;
 #[allow(dead_code, reason = "D6: campo aun no conectado a las trayectorias")]
 mod contact_field;
+#[allow(dead_code, reason = "D6: grafo aun no conectado a las trayectorias")]
+mod contour_graph;
 #[allow(
     dead_code,
     reason = "D6: contornos aun no conectados a las trayectorias"

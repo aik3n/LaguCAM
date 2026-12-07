@@ -141,6 +141,36 @@ fn boolean_paths(
 }
 
 impl PolygonSet {
+    /// Interior encerrado por un lazo, sin interpretar agujeros. Solo para
+    /// correspondencias del grafo: normalizar orientacion a positiva y usar
+    /// el mismo marco de cuantizacion que la familia original.
+    pub(super) fn from_contour_loop(
+        frame: PolygonFrame,
+        points: &[[f64; 2]],
+        limit: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, String> {
+        check_cancelled(cancelled)?;
+        if points.len() < 3 || points.len() > limit.min(MAX_VERTICES) {
+            return Err("Limite o longitud de lazo invalida".into());
+        }
+        let mut path = Vec::new();
+        path.try_reserve_exact(points.len())
+            .map_err(|e| e.to_string())?;
+        for &[x, y] in points {
+            check_cancelled(cancelled)?;
+            path.push(Point64::new(
+                frame.encode_axis(0, x)?,
+                frame.encode_axis(1, y)?,
+            ));
+        }
+        if area2(&path) < 0 {
+            path.reverse();
+        }
+        let paths = vec![path];
+        validate(&paths, limit, cancelled)?;
+        Ok(Self { frame, paths })
+    }
     /// Union de rectangulos en coordenadas ENTERAS del marco. Reservado a
     /// barridos interiores; sus intersecciones ortogonales son enteras.
     pub(super) fn from_integer_rectangles(
