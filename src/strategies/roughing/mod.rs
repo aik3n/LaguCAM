@@ -38,6 +38,11 @@ mod protection;
     reason = "D6: regiones aun no conectadas a las trayectorias"
 )]
 mod regions;
+#[allow(
+    dead_code,
+    reason = "D6: residuos aun no conectados a las trayectorias"
+)]
+mod residuals;
 pub(crate) mod result;
 mod spans;
 #[allow(

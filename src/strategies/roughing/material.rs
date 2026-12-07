@@ -4,7 +4,7 @@
 use super::polygons::{BooleanOp, PolygonSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct MaterialLayer {
     z: f64,
     stock: PolygonSet,

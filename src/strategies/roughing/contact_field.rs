@@ -394,6 +394,289 @@ mod tests {
     }
 
     #[test]
+    fn d6_residual_exterior_complements_linked_contours_without_committing() {
+        use super::super::{
+            contour_graph::{ContourGraph, GraphLimits},
+            contour_links::{Direction, LinkLimits, LinkedContours},
+            contours::{ContourFamily, ContourLimits, segment_admissible},
+            material::MaterialLayer,
+            polygons::{PolygonFrame, PolygonSet},
+            regions::AdmissibleRows,
+            residuals::{ExteriorResidualPlan, ResidualLimits},
+            topology::{ExteriorSpec, RegionKind, Topology},
+        };
+        let cancel = AtomicBool::new(false);
+        let spec = FieldSpec {
+            min: [0.0; 2],
+            max: [12.0; 2],
+            max_step: 1.0,
+            diameter: 1.5,
+            allowance: 0.0,
+        };
+        let exterior = ExteriorSpec {
+            min: [3.0; 2],
+            max: [9.0; 2],
+            clearance: 0.75,
+        };
+        let stock = [3.0, 3.0, 9.0, 9.0];
+        let frame = PolygonFrame::new([0.0; 2]).unwrap();
+        let limits = ResidualLimits {
+            vertices: 100_000,
+            candidates: 1000,
+            strokes: 1000,
+            row_checks: 100_000,
+        };
+        let field = FieldPlan::new(spec, 16384, &cancel)
+            .unwrap()
+            .sample(&cancel, |_| Ok(None))
+            .unwrap();
+        let rows = AdmissibleRows::extract(&field, 3.0, 16384, &cancel).unwrap();
+        let topo = Topology::classify(&rows, exterior, 16384, &cancel).unwrap();
+        assert_eq!(topo.components().len(), 1);
+        assert_eq!(topo.components()[0].kind, RegionKind::Exterior);
+        let family = ContourFamily::generate(
+            &topo,
+            0,
+            3.0,
+            ContourLimits {
+                levels: 100,
+                vertices: 100_000,
+                row_checks: 100_000,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let graph = ContourGraph::build(
+            &family,
+            GraphLimits {
+                nodes: 1000,
+                edges: 1000,
+                vertices: 100_000,
+                pair_checks: 1000,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let linked = LinkedContours::build(
+            &topo,
+            &family,
+            &graph,
+            Direction::AsGenerated,
+            5.0,
+            LinkLimits {
+                segments: 1000,
+                candidates: 1000,
+                row_checks: 100_000,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let mut layer = MaterialLayer::initial(
+            3.0,
+            stock,
+            &PolygonSet::empty(frame),
+            limits.vertices,
+            &cancel,
+        )
+        .unwrap();
+        // Banco sintetico sin objetivo: asumir aceptadas todas las entradas
+        // SOLO para comparar la cobertura de las dos fases de corte.
+        for chain in &linked.chains {
+            for s in &chain.segments {
+                layer
+                    .apply_verified_segment(
+                        [s.from[0], s.from[1], 3.0],
+                        [s.to[0], s.to[1], 3.0],
+                        0.75,
+                        0.2,
+                        limits.vertices,
+                        &cancel,
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(layer.removed().area_mm2() > 0.0);
+        assert!(layer.pending().area_mm2() > 0.0);
+        let original = layer.clone();
+        let plan =
+            ExteriorResidualPlan::plan(&topo, &layer, 0.75, 1.0, 0.2, limits, &cancel).unwrap();
+        assert_eq!(layer, original);
+        assert!(!plan.strokes.is_empty());
+        assert_eq!(plan.projected.removed().area_mm2(), 36.0);
+        assert!(plan.projected.pending().paths().is_empty());
+        assert!(plan.outside_exterior_envelope.paths().is_empty());
+        assert!(plan.within_exterior_envelope.paths().is_empty());
+        assert_eq!(
+            plan,
+            ExteriorResidualPlan::plan(&topo, &layer, 0.75, 1.0, 0.2, limits, &cancel).unwrap()
+        );
+        let mut replay = original.clone();
+        let mut checks = 100_000;
+        for s in &plan.strokes {
+            assert_eq!(s.component, 0);
+            assert!(
+                segment_admissible(&topo, s.component, s.from, s.to, &mut checks, &cancel).unwrap()
+            );
+            let before = replay.removed().area_mm2();
+            replay
+                .apply_verified_segment(
+                    [s.from[0], s.from[1], 3.0],
+                    [s.to[0], s.to[1], 3.0],
+                    0.75,
+                    0.2,
+                    limits.vertices,
+                    &cancel,
+                )
+                .unwrap();
+            assert!(replay.removed().area_mm2() > before);
+        }
+        assert_eq!(
+            replay.removed().area_mm2(),
+            plan.projected.removed().area_mm2()
+        );
+        assert_eq!(
+            replay.pending().area_mm2(),
+            plan.projected.pending().area_mm2()
+        );
+        assert!(
+            ExteriorResidualPlan::plan(&topo, &plan.projected, 0.75, 1.0, 0.2, limits, &cancel)
+                .unwrap()
+                .strokes
+                .is_empty()
+        );
+        for short in [
+            ResidualLimits {
+                vertices: 0,
+                ..limits
+            },
+            ResidualLimits {
+                candidates: 0,
+                ..limits
+            },
+            ResidualLimits {
+                strokes: 0,
+                ..limits
+            },
+            ResidualLimits {
+                row_checks: 0,
+                ..limits
+            },
+        ] {
+            assert!(
+                ExteriorResidualPlan::plan(&topo, &layer, 0.75, 1.0, 0.2, short, &cancel).is_err()
+            );
+            assert_eq!(layer, original);
+        }
+        assert!(
+            ExteriorResidualPlan::plan(&topo, &layer, 0.75, f64::NAN, 0.2, limits, &cancel)
+                .is_err()
+        );
+        let stopped = AtomicBool::new(true);
+        assert!(
+            ExteriorResidualPlan::plan(&topo, &layer, 0.75, 1.0, 0.2, limits, &stopped).is_err()
+        );
+        // Una proteccion material contradictoria con el campo sintetico
+        // debe provocar error, no contabilizar una invasion.
+        let island = PolygonSet::from_rectangle(frame, [5.0, 5.0, 7.0, 7.0]).unwrap();
+        let protected =
+            MaterialLayer::initial(3.0, stock, &island, limits.vertices, &cancel).unwrap();
+        assert!(
+            ExteriorResidualPlan::plan(&topo, &protected, 0.75, 1.0, 0.2, limits, &cancel).is_err()
+        );
+        assert!(protected.removed().paths().is_empty());
+    }
+
+    #[test]
+    fn d6_residual_excludes_interior_and_keeps_unresolved_material() {
+        use super::super::{
+            material::MaterialLayer,
+            polygons::{PolygonFrame, PolygonSet},
+            regions::AdmissibleRows,
+            residuals::{ExteriorResidualPlan, ResidualLimits},
+            topology::{ExteriorSpec, RegionKind, Topology},
+        };
+        let cancel = AtomicBool::new(false);
+        let spec = FieldSpec {
+            min: [0.0; 2],
+            max: [12.0; 2],
+            max_step: 1.0,
+            diameter: 1.5,
+            allowance: 0.0,
+        };
+        let field = FieldPlan::new(spec, 16384, &cancel)
+            .unwrap()
+            .sample(&cancel, |q| {
+                let (x, y) = (q.x_model, q.y_model);
+                let outer = !(3.0..9.0).contains(&x) || !(3.0..9.0).contains(&y);
+                let inner = (5.0..7.0).contains(&x) && (5.0..7.0).contains(&y);
+                Ok((!outer && !inner).then_some(4.0))
+            })
+            .unwrap();
+        let rows = AdmissibleRows::extract(&field, 3.0, 16384, &cancel).unwrap();
+        let topo = Topology::classify(
+            &rows,
+            ExteriorSpec {
+                min: [3.0; 2],
+                max: [9.0; 2],
+                clearance: 0.75,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(topo.components().len(), 2);
+        assert_eq!(topo.cell_kind(5, 5), Some(Some(RegionKind::Interior)));
+        let frame = PolygonFrame::new([0.0; 2]).unwrap();
+        // No se pretende construir P desde esta mascara artificial de centros.
+        let layer = MaterialLayer::initial(
+            3.0,
+            [3.0, 3.0, 9.0, 9.0],
+            &PolygonSet::empty(frame),
+            100_000,
+            &cancel,
+        )
+        .unwrap();
+        let limits = ResidualLimits {
+            vertices: 100_000,
+            candidates: 1000,
+            strokes: 1000,
+            row_checks: 100_000,
+        };
+        let plan =
+            ExteriorResidualPlan::plan(&topo, &layer, 0.75, 1.0, 0.2, limits, &cancel).unwrap();
+        assert!(!plan.strokes.is_empty());
+        assert!(
+            plan.strokes
+                .iter()
+                .all(|s| topo.components()[s.component].kind == RegionKind::Exterior)
+        );
+        assert!(plan.projected.pending().contains_sample(6.0, 6.0));
+        assert!(!plan.projected.removed().contains_sample(6.0, 6.0));
+        assert!(plan.outside_exterior_envelope.contains_sample(6.0, 6.0));
+        assert!(!plan.within_exterior_envelope.contains_sample(6.0, 6.0));
+        assert!(
+            (plan.outside_exterior_envelope.area_mm2() + plan.within_exterior_envelope.area_mm2()
+                - plan.projected.pending().area_mm2())
+            .abs()
+                < 1e-8
+        );
+        assert!(plan.projected.pending().area_mm2() < layer.pending().area_mm2());
+        assert!(layer.removed().paths().is_empty());
+        let other_level = MaterialLayer::initial(
+            4.0,
+            [3.0, 3.0, 9.0, 9.0],
+            &PolygonSet::empty(frame),
+            100_000,
+            &cancel,
+        )
+        .unwrap();
+        assert!(
+            ExteriorResidualPlan::plan(&topo, &other_level, 0.75, 1.0, 0.2, limits, &cancel)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn d6_contours_square_hole_and_segment_protection() {
         use super::super::{
             contours::{ContourFamily, ContourKind, ContourLimits, segment_admissible},
