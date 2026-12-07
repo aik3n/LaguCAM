@@ -1249,6 +1249,122 @@ mod tests {
     }
 
     #[test]
+    fn d6_operational_preview_preserves_protection_and_penetration_feed() {
+        use super::super::{
+            interior_pocket::EntryKind,
+            layers::LevelPlan,
+            level_integration::BatchKind,
+            operational::{
+                OperationalLimits, OperationalPreview, protection_layers, test_limits, test_spec,
+            },
+        };
+        use cam_libre_visor::toolpath_links::PlannedMoveKind as K;
+        let cancel = AtomicBool::new(false);
+        let spec = test_spec();
+        let limits = test_limits();
+        let field = FieldPlan::new(
+            FieldSpec {
+                min: [0.0; 2],
+                max: [16.0; 2],
+                max_step: 1.0,
+                diameter: 1.0,
+                allowance: 0.0,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap()
+        .sample(&cancel, |q| {
+            let (x, y) = (q.x_model, q.y_model);
+            let admitted =
+                (x < 1.0 && y < 1.0) || ((5.0..9.0).contains(&x) && (5.0..9.0).contains(&y));
+            Ok((!admitted).then_some(6.0))
+        })
+        .unwrap();
+        // Campos sinteticos independientes. La proteccion material no se
+        // deduce del complemento de centros; una sola columna protegida,
+        // alejada de los cortes de la cavidad.
+        let probe = FieldPlan::new(
+            FieldSpec {
+                min: [3.0; 2],
+                max: [13.0; 2],
+                max_step: 1.0,
+                diameter: 0.1,
+                allowance: 0.0,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap()
+        .sample(&cancel, |q| {
+            Ok(
+                ((10.0..11.0).contains(&q.x_model) && (10.0..11.0).contains(&q.y_model))
+                    .then_some(4.0),
+            )
+        })
+        .unwrap();
+        let levels = LevelPlan::new(5.0, 3.0, 2.0, 1, &cancel).unwrap();
+        let sections =
+            protection_layers(&probe, levels, [3.0, 3.0, 13.0, 13.0], limits, &cancel).unwrap();
+        assert!(sections[0].protected().contains_sample(10.5, 10.5));
+        assert!(!sections[0].protected().contains_sample(7.5, 7.5));
+        let preview =
+            OperationalPreview::plan(&field, &probe, levels, spec, limits, &cancel).unwrap();
+        assert!(preview.validation.is_structurally_valid());
+        assert!(
+            preview.integrated.levels[0]
+                .batches
+                .iter()
+                .any(|b| b.kind == BatchKind::Interior(EntryKind::Direct))
+        );
+        assert!(preview.integrated.levels[0].material.removed().area_mm2() > 0.0);
+        assert_eq!(
+            preview.integrated.levels[0].material.protected(),
+            sections[0].protected()
+        );
+        assert!(preview.path.moves.windows(2).all(|m| m[0].to == m[1].from));
+        assert_eq!(preview.path.moves.len(), preview.feeds_mm_min.len());
+        assert!(
+            preview
+                .path
+                .moves
+                .iter()
+                .zip(&preview.feeds_mm_min)
+                .any(|(m, f)| m.kind == K::Cutting && *f == Some(250.0))
+        );
+        assert!(
+            preview
+                .path
+                .moves
+                .iter()
+                .zip(&preview.feeds_mm_min)
+                .all(|(m, f)| (m.kind == K::RapidTraverse) == f.is_none())
+        );
+        for short in [
+            OperationalLimits {
+                protection_cells: 0,
+                ..limits
+            },
+            OperationalLimits {
+                clearance_checks: 0,
+                ..limits
+            },
+            OperationalLimits {
+                neutral_moves: 0,
+                ..limits
+            },
+        ] {
+            assert!(
+                OperationalPreview::plan(&field, &probe, levels, spec, short, &cancel).is_err()
+            );
+        }
+        assert!(
+            OperationalPreview::plan(&field, &probe, levels, spec, limits, &AtomicBool::new(true))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn d6_integrated_levels_order_rejection_and_material_replay() {
         use super::super::{
             contour_graph::GraphLimits,

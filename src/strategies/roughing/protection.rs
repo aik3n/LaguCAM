@@ -280,6 +280,53 @@ fn protection_oracle_rejects_crossing_and_detects_remaining_material() {
 }
 
 #[test]
+fn d6_operational_protection_from_stl_both_engines() {
+    use super::{
+        contact_field::{FieldPlan, FieldSpec},
+        layers::LevelPlan,
+        operational::{protection_layers, test_limits},
+    };
+    let cancel = AtomicBool::new(false);
+    let file = Fixture::Flat.write_stl().unwrap();
+    let limits = ContactEngineLimits {
+        max_triangles: 10_000,
+        max_accounted_bytes: BUDGET,
+        cache_bytes: 8 * 1024 * 1024,
+    };
+    let (mut solver, _) = ContactSolver::open_stl(file.path(), limits, &cancel).unwrap();
+    let source = GridSource::open(file.path(), 0.125, 32 * 1024 * 1024, None, &cancel).unwrap();
+    let spec = FieldSpec {
+        min: [0.0; 2],
+        max: [24.0; 2],
+        max_step: 1.0,
+        diameter: 0.1,
+        allowance: 0.0,
+    };
+    let bvh = FieldPlan::new(spec, 1024 * 1024, &cancel)
+        .unwrap()
+        .compute_bvh(&mut solver, &cancel)
+        .unwrap();
+    let grid = FieldPlan::new(spec, 1024 * 1024, &cancel)
+        .unwrap()
+        .compute_zgrid(source.grid(), 32 * 1024 * 1024, &cancel)
+        .unwrap();
+    let levels = LevelPlan::new(12.0, 6.0, 3.0, 2, &cancel).unwrap();
+    for field in [&bvh, &grid] {
+        let layers = protection_layers(
+            field,
+            levels,
+            [0.0, 0.0, 24.0, 24.0],
+            test_limits(),
+            &cancel,
+        )
+        .unwrap();
+        assert!(layers[0].protected().paths().is_empty());
+        assert_eq!(layers[1].protected().area_mm2(), 576.0);
+        assert!(layers[1].pending().paths().is_empty());
+    }
+}
+
+#[test]
 fn d6_contact_field_protects_complete_cells_bvh_zgrid() {
     use super::contact_field::{ContactField, FieldPlan, FieldSpec};
 

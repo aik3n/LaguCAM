@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "cam-libre-visor"
-version = "0.1.227"
+version = "0.1.228"
 dependencies = [
  "bytemuck",
  "clipper2-rust",

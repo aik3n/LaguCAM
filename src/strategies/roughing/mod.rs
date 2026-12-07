@@ -47,6 +47,11 @@ mod level_integration;
 mod material;
 #[cfg(test)]
 mod metrics;
+#[allow(
+    dead_code,
+    reason = "D6: adaptador experimental pendiente de contrato de avance y activacion"
+)]
+mod operational;
 pub(crate) mod params;
 #[allow(
     dead_code,
