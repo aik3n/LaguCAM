@@ -19,6 +19,11 @@ mod fixtures;
 mod geometry;
 #[cfg(test)]
 mod integration;
+#[allow(
+    dead_code,
+    reason = "D6: accesibilidad interior aun no conectada a las trayectorias"
+)]
+mod interior_access;
 pub(crate) mod job;
 mod layers;
 #[allow(dead_code, reason = "D6: material aun no conectado a las trayectorias")]

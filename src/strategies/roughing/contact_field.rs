@@ -394,6 +394,281 @@ mod tests {
     }
 
     #[test]
+    fn d6_interior_access_distinguishes_room_and_section_clearance() {
+        use super::super::{
+            contours::segment_admissible,
+            interior_access::{AccessLimits, AccessSpec, InteriorAccess},
+            material::MaterialLayer,
+            polygons::{PolygonFrame, PolygonSet},
+            regions::AdmissibleRows,
+            topology::{ExteriorSpec, RegionKind, Topology},
+        };
+        let cancel = AtomicBool::new(false);
+        let field = FieldPlan::new(
+            FieldSpec {
+                min: [0.0; 2],
+                max: [16.0; 2],
+                max_step: 1.0,
+                diameter: 1.0,
+                allowance: 0.0,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap()
+        .sample(&cancel, |q| {
+            let (x, y) = (q.x_model, q.y_model);
+            let admitted = (x < 1.0 && y < 1.0)
+                || ((5.0..9.0).contains(&x) && (5.0..9.0).contains(&y))
+                || ((11.0..12.0).contains(&x) && (11.0..12.0).contains(&y));
+            Ok((!admitted).then_some(4.0))
+        })
+        .unwrap();
+        let rows = AdmissibleRows::extract(&field, 3.0, 16384, &cancel).unwrap();
+        let topo = Topology::classify(
+            &rows,
+            ExteriorSpec {
+                min: [3.0; 2],
+                max: [13.0; 2],
+                clearance: 0.5,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(topo.components().len(), 3);
+        assert_eq!(topo.components()[0].kind, RegionKind::Exterior);
+        assert_eq!(topo.components()[1].kind, RegionKind::Interior);
+        assert_eq!(topo.components()[2].kind, RegionKind::Interior);
+        let limits = AccessLimits {
+            candidates: 100,
+            row_checks: 100_000,
+            vertices: 100_000,
+        };
+        let spec = AccessSpec {
+            tool_radius: 0.5,
+            ramp_travel: 2.0,
+            helix_radius: 1.0,
+        };
+        let frame = PolygonFrame::new([0.0; 2]).unwrap();
+        let stock = [3.0, 3.0, 13.0, 13.0];
+        let mut layer = MaterialLayer::initial(
+            3.0,
+            stock,
+            &PolygonSet::empty(frame),
+            limits.vertices,
+            &cancel,
+        )
+        .unwrap();
+        let original = layer.clone();
+        let a = InteriorAccess::evaluate(&topo, &layer, spec, limits, &cancel).unwrap();
+        assert_eq!(layer, original);
+        assert_eq!(
+            a,
+            InteriorAccess::evaluate(&topo, &layer, spec, limits, &cancel).unwrap()
+        );
+        assert_eq!(a.z, 3.0);
+        assert_eq!(a.regions.len(), 2);
+        assert_eq!(a.regions[0].component, 1);
+        assert_eq!(a.regions[0].bounds, [5.0, 5.0, 9.0, 9.0]);
+        assert_eq!(a.regions[0].cells, 16);
+        assert_eq!(a.regions[0].candidates.len(), 16);
+        let large = a.regions[0]
+            .candidates
+            .iter()
+            .find(|c| c.xy == [6.5, 6.5])
+            .unwrap();
+        assert!(large.helix_room);
+        assert_eq!(large.ramp_room.unwrap().travel_mm, 2.0);
+        assert!(!large.clear_at_section);
+        let tiny = &a.regions[1];
+        assert_eq!(tiny.component, 2);
+        assert_eq!(tiny.bounds, [11.0, 11.0, 12.0, 12.0]);
+        assert_eq!(tiny.candidates.len(), 1);
+        assert!(!tiny.candidates[0].helix_room);
+        assert!(!tiny.candidates[0].clear_at_section);
+        let shorter = tiny.candidates[0].ramp_room.unwrap();
+        assert!(shorter.travel_mm > 0.49 && shorter.travel_mm <= 0.5);
+        for r in &a.regions {
+            for c in &r.candidates {
+                assert!(!c.clear_at_section);
+                let mut checks = 100;
+                assert!(
+                    segment_admissible(&topo, r.component, c.xy, c.xy, &mut checks, &cancel)
+                        .unwrap()
+                );
+                if let Some(ramp) = c.ramp_room {
+                    assert!(ramp.travel_mm > 0.0 && ramp.travel_mm <= spec.ramp_travel);
+                    assert!(
+                        segment_admissible(
+                            &topo,
+                            r.component,
+                            c.xy,
+                            ramp.end,
+                            &mut checks,
+                            &cancel
+                        )
+                        .unwrap()
+                    );
+                }
+            }
+        }
+        // Tres barridos aceptados crean una zona despejada en esta seccion.
+        // No se autoriza el descenso desde una cota superior por este dato.
+        for yy in [6.0, 6.5, 7.0] {
+            let mut checks = 100;
+            assert!(
+                segment_admissible(&topo, 1, [5.5, yy], [8.5, yy], &mut checks, &cancel).unwrap()
+            );
+            layer
+                .apply_verified_segment(
+                    [5.5, yy, 3.0],
+                    [8.5, yy, 3.0],
+                    0.5,
+                    0.05,
+                    limits.vertices,
+                    &cancel,
+                )
+                .unwrap();
+        }
+        let snapshot = layer.clone();
+        let cleared = InteriorAccess::evaluate(&topo, &layer, spec, limits, &cancel).unwrap();
+        assert_eq!(layer, snapshot);
+        assert!(
+            cleared.regions[0]
+                .candidates
+                .iter()
+                .find(|c| c.xy == [6.5, 6.5])
+                .unwrap()
+                .clear_at_section
+        );
+        assert!(!cleared.regions[1].candidates[0].clear_at_section);
+        for short in [
+            AccessLimits {
+                candidates: 16,
+                ..limits
+            },
+            AccessLimits {
+                row_checks: 0,
+                ..limits
+            },
+            AccessLimits {
+                vertices: 0,
+                ..limits
+            },
+        ] {
+            assert!(InteriorAccess::evaluate(&topo, &layer, spec, short, &cancel).is_err());
+            assert_eq!(layer, snapshot);
+        }
+        assert!(
+            InteriorAccess::evaluate(
+                &topo,
+                &layer,
+                AccessSpec {
+                    ramp_travel: f64::NAN,
+                    ..spec
+                },
+                limits,
+                &cancel
+            )
+            .is_err()
+        );
+        let other_z = MaterialLayer::initial(
+            4.0,
+            stock,
+            &PolygonSet::empty(frame),
+            limits.vertices,
+            &cancel,
+        )
+        .unwrap();
+        assert!(InteriorAccess::evaluate(&topo, &other_z, spec, limits, &cancel).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(InteriorAccess::evaluate(&topo, &layer, spec, limits, &cancel).is_err());
+    }
+
+    #[test]
+    fn d6_interior_access_helix_checks_area_not_only_axes() {
+        use super::super::{
+            interior_access::{AccessLimits, AccessSpec, InteriorAccess},
+            material::MaterialLayer,
+            polygons::{PolygonFrame, PolygonSet},
+            regions::AdmissibleRows,
+            topology::{ExteriorSpec, Topology},
+        };
+        let cancel = AtomicBool::new(false);
+        let field = FieldPlan::new(
+            FieldSpec {
+                min: [0.0; 2],
+                max: [12.0; 2],
+                max_step: 1.0,
+                diameter: 0.4,
+                allowance: 0.0,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap()
+        .sample(&cancel, |q| {
+            let (x, y) = (q.x_model, q.y_model);
+            let pocket = (4.0..9.0).contains(&x) && (4.0..9.0).contains(&y);
+            let hole = (7.0..8.0).contains(&x) && (7.0..8.0).contains(&y);
+            Ok((!(pocket && !hole)).then_some(4.0))
+        })
+        .unwrap();
+        let rows = AdmissibleRows::extract(&field, 3.0, 16384, &cancel).unwrap();
+        let topo = Topology::classify(
+            &rows,
+            ExteriorSpec {
+                min: [2.0; 2],
+                max: [10.0; 2],
+                clearance: 0.2,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap();
+        let frame = PolygonFrame::new([0.0; 2]).unwrap();
+        let layer = MaterialLayer::initial(
+            3.0,
+            [2.0, 2.0, 10.0, 10.0],
+            &PolygonSet::empty(frame),
+            100_000,
+            &cancel,
+        )
+        .unwrap();
+        let a = InteriorAccess::evaluate(
+            &topo,
+            &layer,
+            AccessSpec {
+                tool_radius: 0.2,
+                ramp_travel: 1.0,
+                helix_radius: 1.0,
+            },
+            AccessLimits {
+                candidates: 100,
+                row_checks: 100_000,
+                vertices: 100_000,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(a.regions.len(), 1);
+        let near_hole = a.regions[0]
+            .candidates
+            .iter()
+            .find(|c| c.xy == [6.5, 6.5])
+            .unwrap();
+        assert_eq!(near_hole.ramp_room.unwrap().travel_mm, 1.0);
+        assert!(!near_hole.helix_room);
+        let away = a.regions[0]
+            .candidates
+            .iter()
+            .find(|c| c.xy == [5.5, 5.5])
+            .unwrap();
+        assert!(away.helix_room);
+    }
+
+    #[test]
     fn d6_residual_exterior_complements_linked_contours_without_committing() {
         use super::super::{
             contour_graph::{ContourGraph, GraphLimits},
