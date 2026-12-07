@@ -39,6 +39,77 @@ fn check_state_limit(sets: [&PolygonSet; 4], limit: usize) -> Result<(), String>
     Ok(())
 }
 
+// El eliminado es ortogonal entero. Comparar area exacta para no perder
+// incrementos pequenos por conversion del area total a f64.
+pub(super) fn area2(set: &PolygonSet) -> i128 {
+    set.paths()
+        .iter()
+        .map(|p| {
+            p.iter()
+                .zip(p.iter().cycle().skip(1))
+                .map(|(a, b)| i128::from(a.x) * i128::from(b.y) - i128::from(a.y) * i128::from(b.x))
+                .sum::<i128>()
+        })
+        .sum()
+}
+
+// Proyeccion XY del subsegmento cuyo extremo inferior de fresa llega a z.
+// Si cruza z, calcular desde el extremo bajo un parametro redondeado hacia
+// dentro. Acotar el error de coordenadas con intervalos y reducir el radio
+// por esa cota, para no atribuir material eliminado fuera del barrido real.
+// Como antes, no modela la longitud axial util de la fresa.
+fn clipped_xy(
+    mut low: [f64; 3],
+    mut high: [f64; 3],
+    z: f64,
+    radius: f64,
+) -> Result<Option<([f64; 2], [f64; 2], f64)>, String> {
+    if low[2] > high[2] {
+        std::mem::swap(&mut low, &mut high);
+    }
+    let a = [low[0], low[1]];
+    let b = [high[0], high[1]];
+    if low[2] > z {
+        return Ok(None);
+    }
+    if high[2] <= z || a == b {
+        return Ok(Some((a, b, radius)));
+    }
+    if low[2] == z {
+        return Ok(Some((a, a, radius)));
+    }
+    let numerator = (z - low[2]).next_down().max(0.0);
+    let denominator = (high[2] - low[2]).next_up();
+    if !numerator.is_finite() || !denominator.is_finite() || denominator <= 0.0 {
+        return Err("Precision insuficiente para recortar barrido XYZ".into());
+    }
+    let t = (numerator / denominator).next_down().clamp(0.0, 1.0);
+    if t == 0.0 {
+        return Ok(Some((a, a, radius)));
+    }
+    let mut end = a;
+    let mut error = 0.0_f64;
+    for i in 0..2 {
+        if a[i] == b[i] {
+            continue;
+        }
+        let d = b[i] - a[i];
+        let lo = (a[i] + (d.next_down() * t).next_down()).next_down();
+        let hi = (a[i] + (d.next_up() * t).next_up()).next_up();
+        end[i] = a[i] + d * t;
+        if ![lo, hi, end[i]].iter().all(|v| v.is_finite()) || end[i] < lo || end[i] > hi {
+            return Err("Precision insuficiente para recortar barrido XYZ".into());
+        }
+        let e = (end[i] - lo).max(hi - end[i]).next_up();
+        error = (error + e).next_up();
+    }
+    let inner_radius = (radius - error).next_down();
+    if !inner_radius.is_finite() || inner_radius <= 0.0 {
+        return Err("Radio insuficiente tras recortar barrido XYZ".into());
+    }
+    Ok(Some((a, end, inner_radius)))
+}
+
 impl MaterialLayer {
     /// B: seccion XY rectangular del bruto a la cota z.
     /// P: region material que se debe conservar, suministrada por el llamante;
@@ -85,8 +156,9 @@ impl MaterialLayer {
     }
 
     /// Actualizar por un segmento previamente verificado contra el objetivo.
-    /// Solo horizontal o vertical; las rampas XYZ requieren recorte por nivel
-    /// en una etapa posterior. El radio es nominal, sin sobreespesor.
+    /// Recortar el segmento XYZ a la porcion cuya punta llega al nivel.
+    /// El radio es nominal, sin sobreespesor; se reduce solo para acotar
+    /// error numerico al interpolar el extremo recortado.
     /// V es una union interior ortogonal, recortada al bruto cuantizado.
     /// M sigue siendo aproximacion poligonal; no autoriza enlaces o rapidos.
     /// Si una operacion falla, no se modifica el estado publicado.
@@ -108,14 +180,9 @@ impl MaterialLayer {
         {
             return Err("Segmento o herramienta de barrido invalido".into());
         }
-        let a = [from[0], from[1]];
-        let b = [to[0], to[1]];
-        if a != b && from[2] != to[2] {
-            return Err("Barrido XYZ inclinado aun no soportado".into());
-        }
-        if from[2].min(to[2]) > self.z {
+        let Some((a, b, radius)) = clipped_xy(from, to, self.z, radius)? else {
             return Ok(());
-        }
+        };
         let swept = super::sweep::flat_segment(
             self.stock.frame(),
             a,
@@ -360,6 +427,66 @@ mod tests {
     }
 
     #[test]
+    fn d6_material_clips_xyz_at_each_level() {
+        let cancel = AtomicBool::new(false);
+        let frame = PolygonFrame::new([0.0; 2]).unwrap();
+        let empty = PolygonSet::empty(frame);
+        let from = [1.0, 5.0, 6.0];
+        let to = [9.0, 5.0, 2.0];
+        for z in [1.0, 2.0, 4.0, 6.0] {
+            let mut layer = MaterialLayer::initial(z, STOCK, &empty, LIMIT, &cancel).unwrap();
+            layer
+                .apply_verified_segment(from, to, 0.5, 0.02, LIMIT, &cancel)
+                .unwrap();
+            let mut reversed = MaterialLayer::initial(z, STOCK, &empty, LIMIT, &cancel).unwrap();
+            reversed
+                .apply_verified_segment(to, from, 0.5, 0.02, LIMIT, &cancel)
+                .unwrap();
+            assert!(
+                layer
+                    .removed()
+                    .boolean(reversed.removed(), BooleanOp::Xor, LIMIT, &cancel)
+                    .unwrap()
+                    .paths()
+                    .is_empty()
+            );
+            match z {
+                1.0 => assert!(layer.removed().paths().is_empty()),
+                2.0 => {
+                    assert!(layer.removed().contains_sample(9.0, 5.0));
+                    assert!(!layer.removed().contains_sample(8.0, 5.0));
+                    assert!(layer.removed().area_mm2() > 0.7 && layer.removed().area_mm2() < 0.8);
+                }
+                4.0 => {
+                    assert!(layer.removed().contains_sample(6.0, 5.0));
+                    assert!(!layer.removed().contains_sample(4.0, 5.0));
+                    assert!(layer.removed().area_mm2() > 4.6 && layer.removed().area_mm2() < 4.8);
+                }
+                6.0 => {
+                    assert!(layer.removed().contains_sample(2.0, 5.0));
+                    assert!(layer.removed().area_mm2() > 8.6 && layer.removed().area_mm2() < 8.8);
+                }
+                _ => unreachable!(),
+            }
+            assert!((layer.removed().area_mm2() + layer.pending().area_mm2() - 100.0).abs() < 1e-8);
+        }
+        // La proteccion fuera del subsegmento no se debe invadir ni siquiera
+        // si la proyeccion completa de la rampa pasa por ella a mayor Z.
+        let island = rect(frame, [1.0, 4.0, 3.0, 6.0]);
+        let mut layer = MaterialLayer::initial(4.0, STOCK, &island, LIMIT, &cancel).unwrap();
+        layer
+            .apply_verified_segment(from, to, 0.5, 0.02, LIMIT, &cancel)
+            .unwrap();
+        let before = layer.clone();
+        assert!(
+            layer
+                .apply_verified_segment([2.0, 5.0, 6.0], [2.0, 5.0, 4.0], 0.5, 0.02, LIMIT, &cancel)
+                .is_err()
+        );
+        assert_eq!(layer, before);
+    }
+
+    #[test]
     fn d6_material_sweep_protection_and_transactional_errors() {
         let cancel = AtomicBool::new(false);
         let frame = PolygonFrame::new([0.0; 2]).unwrap();
@@ -384,7 +511,7 @@ mod tests {
             layer
                 .apply_verified_segment(
                     [0.0, 1.0, 4.0],
-                    [10.0, 1.0, 3.0],
+                    [10.0, 1.0, f64::NAN],
                     1.0,
                     0.02,
                     LIMIT,

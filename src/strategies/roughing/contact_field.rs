@@ -394,6 +394,310 @@ mod tests {
     }
 
     #[test]
+    fn d6_pocket_integrates_entry_contours_residuals_and_material() {
+        use super::super::{
+            contour_graph::GraphLimits,
+            contour_links::{Direction, LinkLimits},
+            contours::{ContourLimits, segment_admissible},
+            entry::{DirectPolicy, DirectSpec, SkipReason},
+            helix_entry::HelixDirection,
+            interior_access::{AccessLimits, AccessSpec, InteriorAccess},
+            interior_pocket::{
+                EntryKind, MoveKind, PocketLimits, PocketOutcome, PocketPlan, PocketSpec,
+                ProgressiveSpec,
+            },
+            material::MaterialLayer,
+            polygons::{BooleanOp, PolygonFrame, PolygonSet},
+            regions::AdmissibleRows,
+            topology::{ExteriorSpec, Topology},
+        };
+        let cancel = AtomicBool::new(false);
+        let field = FieldPlan::new(
+            FieldSpec {
+                min: [0.0; 2],
+                max: [16.0; 2],
+                max_step: 1.0,
+                diameter: 1.0,
+                allowance: 0.0,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap()
+        .sample(&cancel, |q| {
+            let (x, y) = (q.x_model, q.y_model);
+            let admitted = (x < 1.0 && y < 1.0)
+                || ((5.0..9.0).contains(&x) && (5.0..9.0).contains(&y))
+                || ((11.0..12.0).contains(&x) && (11.0..12.0).contains(&y));
+            Ok((!admitted).then_some(4.0))
+        })
+        .unwrap();
+        let rows = AdmissibleRows::extract(&field, 3.0, 16384, &cancel).unwrap();
+        let topo = Topology::classify(
+            &rows,
+            ExteriorSpec {
+                min: [3.0; 2],
+                max: [13.0; 2],
+                clearance: 0.5,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap();
+        let layer = MaterialLayer::initial(
+            3.0,
+            [3.0, 3.0, 13.0, 13.0],
+            &PolygonSet::empty(PolygonFrame::new([0.0; 2]).unwrap()),
+            100_000,
+            &cancel,
+        )
+        .unwrap();
+        let original = layer.clone();
+        let access = InteriorAccess::evaluate(
+            &topo,
+            &layer,
+            AccessSpec {
+                tool_radius: 0.5,
+                ramp_travel: 2.0,
+                helix_radius: 1.0,
+            },
+            AccessLimits {
+                candidates: 100,
+                row_checks: 100_000,
+                vertices: 100_000,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let big = &access.regions[0];
+        let small = &access.regions[1];
+        let limits = PocketLimits {
+            contours: ContourLimits {
+                levels: 100,
+                vertices: 100_000,
+                row_checks: 100_000,
+            },
+            graph: GraphLimits {
+                nodes: 1000,
+                edges: 1000,
+                vertices: 100_000,
+                pair_checks: 100_000,
+            },
+            links: LinkLimits {
+                segments: 1000,
+                candidates: 100_000,
+                row_checks: 100_000,
+            },
+            segments: 1000,
+            candidates: 10_000,
+            row_checks: 100_000,
+            vertices: 100_000,
+        };
+        let spec = PocketSpec {
+            policy: DirectPolicy::Yes,
+            progressive: ProgressiveSpec::Helix {
+                radius_mm: 1.0,
+                pitch_mm: 1.0,
+                max_chord_error_mm: 0.001,
+                direction: HelixDirection::Counterclockwise,
+            },
+            direct: DirectSpec {
+                start_z: 3.5,
+                max_stepdown_mm: 1.0,
+                cutting_feed_mm_min: 1000.0,
+                feed_percent: 25.0,
+            },
+            radius: 0.5,
+            stepover: 0.8,
+            max_strip: 0.2,
+            max_link_mm: 10.0,
+            direction: Direction::AsGenerated,
+        };
+        for (region, config, expected) in [
+            (big, spec, EntryKind::Direct),
+            (
+                big,
+                PocketSpec {
+                    policy: DirectPolicy::No,
+                    ..spec
+                },
+                EntryKind::Helix,
+            ),
+            (
+                big,
+                PocketSpec {
+                    policy: DirectPolicy::No,
+                    progressive: ProgressiveSpec::Ramp {
+                        travel_mm: 2.0,
+                        pitch_mm: 0.25,
+                    },
+                    ..spec
+                },
+                EntryKind::Ramp,
+            ),
+            (
+                small,
+                PocketSpec {
+                    policy: DirectPolicy::OnlyIfNecessary,
+                    ..spec
+                },
+                EntryKind::Direct,
+            ),
+        ] {
+            let result =
+                PocketPlan::plan(&topo, region, &layer, config, None, limits, &cancel).unwrap();
+            let PocketOutcome::Planned(plan) = result else {
+                panic!("Region con entrada disponible omitida")
+            };
+            assert_eq!(plan.entry, expected);
+            assert_eq!(plan.component, region.component);
+            assert_eq!(plan.z, 3.0);
+            assert!(!plan.moves.is_empty());
+            assert!(plan.moves.iter().any(|m| m.kind == MoveKind::Contour));
+            assert!(plan.projected.removed().area_mm2() > 0.0);
+            assert!(plan.projected.pending().area_mm2() < layer.pending().area_mm2());
+            assert_eq!(layer, original);
+            let mut current = plan.start;
+            let mut replay = layer.clone();
+            let mut checks = 100_000;
+            for m in &plan.moves {
+                assert_eq!(m.from, current);
+                assert_ne!(m.from, m.to);
+                assert!(
+                    segment_admissible(
+                        &topo,
+                        region.component,
+                        [m.from[0], m.from[1]],
+                        [m.to[0], m.to[1]],
+                        &mut checks,
+                        &cancel
+                    )
+                    .unwrap()
+                );
+                if m.kind == MoveKind::Entry {
+                    assert!(m.to[2] < m.from[2]);
+                    assert_eq!(
+                        m.feed_mm_min,
+                        if expected == EntryKind::Direct {
+                            250.0
+                        } else {
+                            1000.0
+                        }
+                    );
+                } else {
+                    assert_eq!(m.from[2], 3.0);
+                    assert_eq!(m.to[2], 3.0);
+                    assert_eq!(m.feed_mm_min, 1000.0);
+                }
+                replay
+                    .apply_verified_segment(
+                        m.from,
+                        m.to,
+                        config.radius,
+                        config.max_strip,
+                        limits.vertices,
+                        &cancel,
+                    )
+                    .unwrap();
+                current = m.to;
+            }
+            assert_eq!(current[2], 3.0);
+            assert_eq!(replay, plan.projected);
+            let other = if region.component == big.component {
+                [11.5, 11.5]
+            } else {
+                [6.5, 6.5]
+            };
+            assert!(!plan.projected.removed().contains_sample(other[0], other[1]));
+            assert!(!plan.pending_near_region.contains_sample(other[0], other[1]));
+            assert!(
+                plan.pending_near_region
+                    .boolean(
+                        plan.projected.removed(),
+                        BooleanOp::Intersection,
+                        limits.vertices,
+                        &cancel
+                    )
+                    .unwrap()
+                    .paths()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            PocketPlan::plan(
+                &topo,
+                small,
+                &layer,
+                PocketSpec {
+                    policy: DirectPolicy::No,
+                    ..spec
+                },
+                None,
+                limits,
+                &cancel
+            )
+            .unwrap(),
+            PocketOutcome::Skipped(SkipReason::ProgressiveUnavailable)
+        );
+        let free = PocketPlan::plan(
+            &topo,
+            small,
+            &layer,
+            PocketSpec {
+                policy: DirectPolicy::No,
+                ..spec
+            },
+            Some([11.5, 11.5]),
+            limits,
+            &cancel,
+        )
+        .unwrap();
+        let PocketOutcome::Planned(free) = free else {
+            panic!("Acceso libre verificado omitido")
+        };
+        assert_eq!(free.entry, EntryKind::Free);
+        assert_eq!(free.start, [11.5, 11.5, 3.0]);
+        assert!(free.moves.iter().all(|m| m.kind != MoveKind::Entry));
+        let blocked = PocketPlan::plan(
+            &topo,
+            big,
+            &layer,
+            PocketSpec {
+                max_link_mm: 0.0,
+                ..spec
+            },
+            None,
+            limits,
+            &cancel,
+        )
+        .unwrap();
+        let PocketOutcome::Planned(blocked) = blocked else {
+            panic!("Entrada directa omitida")
+        };
+        assert!(!blocked.unresolved_nodes.is_empty());
+        assert!(!blocked.pending_near_region.paths().is_empty());
+        for bad in [
+            PocketLimits {
+                segments: 0,
+                ..limits
+            },
+            PocketLimits {
+                candidates: 0,
+                ..limits
+            },
+            PocketLimits {
+                row_checks: 0,
+                ..limits
+            },
+        ] {
+            assert!(PocketPlan::plan(&topo, big, &layer, spec, None, bad, &cancel).is_err());
+        }
+        let stopped = AtomicBool::new(true);
+        assert!(PocketPlan::plan(&topo, big, &layer, spec, None, limits, &stopped).is_err());
+        assert_eq!(layer, original);
+    }
+
+    #[test]
     fn d6_helix_partial_turn_geometry_and_candidate_search() {
         use super::super::{
             contours::segment_admissible,

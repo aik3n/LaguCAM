@@ -2,7 +2,7 @@
 //! El resultado es una proyeccion condicional, no un estado ejecutado ni NC.
 use super::{
     contours::segment_admissible,
-    material::MaterialLayer,
+    material::{MaterialLayer, area2},
     polygons::{BooleanOp, MAX_COORD, MAX_VERTICES, PolygonSet, SCALE},
     topology::{RegionKind, Topology},
 };
@@ -40,20 +40,6 @@ fn check(cancelled: &AtomicBool) -> Result<(), String> {
     } else {
         Ok(())
     }
-}
-
-// El eliminado es ortogonal entero. Comparar area exacta para no perder
-// incrementos pequenos por conversion del area total a f64.
-fn area2(set: &PolygonSet) -> i128 {
-    set.paths()
-        .iter()
-        .map(|p| {
-            p.iter()
-                .zip(p.iter().cycle().skip(1))
-                .map(|(a, b)| i128::from(a.x) * i128::from(b.y) - i128::from(a.y) * i128::from(b.x))
-                .sum::<i128>()
-        })
-        .sum()
 }
 
 impl ExteriorResidualPlan {

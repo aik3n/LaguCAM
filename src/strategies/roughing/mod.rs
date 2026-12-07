@@ -31,6 +31,11 @@ mod integration;
     reason = "D6: accesibilidad interior aun no conectada a las trayectorias"
 )]
 mod interior_access;
+#[allow(
+    dead_code,
+    reason = "D6: vaciado interior aun no conectado a las trayectorias"
+)]
+mod interior_pocket;
 pub(crate) mod job;
 mod layers;
 #[allow(dead_code, reason = "D6: material aun no conectado a las trayectorias")]
