@@ -66,7 +66,7 @@ fn check(cancelled: &AtomicBool) -> Result<(), String> {
 
 // Cotas hacia fuera del cuadrado. No se aplica otro radio de herramienta
 // cuando este cuadrado representa espacio de centros de fresa.
-fn square(xy: [f64; 2], radius: f64) -> [f64; 4] {
+pub(super) fn square(xy: [f64; 2], radius: f64) -> [f64; 4] {
     [
         (xy[0] - radius).next_down(),
         (xy[1] - radius).next_down(),
@@ -77,7 +77,7 @@ fn square(xy: [f64; 2], radius: f64) -> [f64; 4] {
 
 // Verificar un rectangulo cerrado completo, no solo esquinas o ejes.
 // La regla de bandas Y es la misma que en segment_admissible.
-fn rectangle_admissible(
+pub(super) fn rectangle_admissible(
     topology: &Topology<'_, '_>,
     component: usize,
     rect: [f64; 4],

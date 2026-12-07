@@ -394,6 +394,236 @@ mod tests {
     }
 
     #[test]
+    fn d6_helix_partial_turn_geometry_and_candidate_search() {
+        use super::super::{
+            contours::segment_admissible,
+            entry::{
+                DirectPolicy, EntryDecision, ProgressiveMode, ProgressiveStatus, select_entry,
+            },
+            helix_entry::{HelixDirection, HelixEntry, HelixSpec},
+            interior_access::{AccessLimits, AccessSpec, InteriorAccess},
+            material::MaterialLayer,
+            polygons::{PolygonFrame, PolygonSet},
+            regions::AdmissibleRows,
+            topology::{ExteriorSpec, Topology},
+        };
+        let cancel = AtomicBool::new(false);
+        let field = FieldPlan::new(
+            FieldSpec {
+                min: [0.0; 2],
+                max: [16.0; 2],
+                max_step: 1.0,
+                diameter: 1.0,
+                allowance: 0.0,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap()
+        .sample(&cancel, |q| {
+            let (x, y) = (q.x_model, q.y_model);
+            let admitted = (x < 1.0 && y < 1.0)
+                || ((5.0..9.0).contains(&x) && (5.0..9.0).contains(&y))
+                || ((11.0..12.0).contains(&x) && (11.0..12.0).contains(&y));
+            Ok((!admitted).then_some(4.0))
+        })
+        .unwrap();
+        let rows = AdmissibleRows::extract(&field, 3.0, 16384, &cancel).unwrap();
+        let topo = Topology::classify(
+            &rows,
+            ExteriorSpec {
+                min: [3.0; 2],
+                max: [13.0; 2],
+                clearance: 0.5,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(topo.components().len(), 3);
+        let material = MaterialLayer::initial(
+            3.0,
+            [3.0, 3.0, 13.0, 13.0],
+            &PolygonSet::empty(PolygonFrame::new([0.0; 2]).unwrap()),
+            100_000,
+            &cancel,
+        )
+        .unwrap();
+        let access = InteriorAccess::evaluate(
+            &topo,
+            &material,
+            AccessSpec {
+                tool_radius: 0.5,
+                ramp_travel: 2.0,
+                helix_radius: 1.0,
+            },
+            AccessLimits {
+                candidates: 100,
+                row_checks: 100_000,
+                vertices: 100_000,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let spec = HelixSpec {
+            start_z: 6.0,
+            max_stepdown_mm: 3.0,
+            radius_mm: 1.0,
+            pitch_mm: 1.2,
+            cutting_feed_mm_min: 1200.0,
+            max_chord_error_mm: 0.001,
+            direction: HelixDirection::Counterclockwise,
+        };
+        let mut checks = 100_000;
+        let center = [6.5, 6.5];
+        for direction in [HelixDirection::Clockwise, HelixDirection::Counterclockwise] {
+            let spec = HelixSpec { direction, ..spec };
+            let p = HelixEntry::plan(&topo, 1, center, spec, 1000, &mut checks, &cancel)
+                .unwrap()
+                .unwrap();
+            assert_eq!(p.component, 1);
+            assert_eq!(p.center, center);
+            assert_eq!(p.radius_mm, 1.0);
+            assert_eq!(p.turns, 2.5);
+            assert_eq!(p.feed_mm_min, 1200.0);
+            assert!((p.slope - 1.2 / std::f64::consts::TAU).abs() < 1e-12);
+            assert_eq!(p.segments[0].from, [7.5, 6.5, 6.0]);
+            assert_eq!(
+                p.segments[0].to[1] > center[1],
+                direction == HelixDirection::Counterclockwise
+            );
+            let end = p.segments.last().unwrap().to;
+            assert!((end[0] - 5.5).abs() < 1e-12 && (end[1] - 6.5).abs() < 1e-12);
+            assert_eq!(end[2], 3.0);
+            assert!(p.segments.windows(2).all(|s| s[0].to == s[1].from));
+            for s in &p.segments {
+                for q in [s.from, s.to] {
+                    assert!(((q[0] - center[0]).hypot(q[1] - center[1]) - 1.0).abs() < 1e-10);
+                }
+                let a = [s.from[0], s.from[1]];
+                let b = [s.to[0], s.to[1]];
+                let chord = (b[0] - a[0]).hypot(b[1] - a[1]);
+                let mid_radius =
+                    (a[0].midpoint(b[0]) - center[0]).hypot(a[1].midpoint(b[1]) - center[1]);
+                assert!(1.0 - mid_radius <= spec.max_chord_error_mm);
+                let drop = s.from[2] - s.to[2];
+                assert!(drop > 0.0 && chord > 0.0);
+                assert!((1.0 - 1e-8..=1.001).contains(&(drop / chord / p.slope)));
+                assert!(segment_admissible(&topo, 1, a, b, &mut checks, &cancel).unwrap());
+            }
+            assert_eq!(
+                p,
+                HelixEntry::plan(&topo, 1, center, spec, 1000, &mut checks, &cancel)
+                    .unwrap()
+                    .unwrap()
+            );
+        }
+        // Una revolucion completa y una fraccion muy inferior a una vuelta.
+        for (start_z, pitch) in [(4.0, 1.0), (3.125, 1.0)] {
+            let p = HelixEntry::plan(
+                &topo,
+                1,
+                center,
+                HelixSpec {
+                    start_z,
+                    pitch_mm: pitch,
+                    ..spec
+                },
+                1000,
+                &mut checks,
+                &cancel,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(p.segments.last().unwrap().to[2], 3.0);
+            assert_eq!(p.turns, (start_z - 3.0) / pitch);
+            if p.turns == 1.0 {
+                assert_eq!(p.segments.last().unwrap().to[..2], p.segments[0].from[..2]);
+            }
+        }
+        // El primer candidato no cabe; se debe encontrar otro sin cambiar radio.
+        let wide = &access.regions[0];
+        assert!(!wide.candidates[0].helix_room);
+        assert!(
+            HelixEntry::plan(
+                &topo,
+                1,
+                wide.candidates[0].xy,
+                spec,
+                1000,
+                &mut checks,
+                &cancel
+            )
+            .unwrap()
+            .is_none()
+        );
+        let p = HelixEntry::plan_region(&topo, wide, spec, 1000, 100, &mut checks, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_ne!(p.center, wide.candidates[0].xy);
+        assert_eq!(p.radius_mm, spec.radius_mm);
+        assert!(HelixEntry::plan_region(&topo, wide, spec, 1000, 1, &mut checks, &cancel).is_err());
+        let tiny = &access.regions[1];
+        assert!(
+            HelixEntry::plan_region(&topo, tiny, spec, 1000, 100, &mut checks, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            select_entry(
+                DirectPolicy::OnlyIfNecessary,
+                false,
+                true,
+                ProgressiveMode::Helix,
+                ProgressiveStatus::Unavailable
+            ),
+            EntryDecision::Direct
+        );
+        assert!(matches!(
+            select_entry(
+                DirectPolicy::No,
+                false,
+                true,
+                ProgressiveMode::Helix,
+                ProgressiveStatus::Unavailable
+            ),
+            EntryDecision::Skip(_)
+        ));
+        assert!(
+            HelixEntry::plan(&topo, 2, center, spec, 1000, &mut checks, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        for invalid in [
+            HelixSpec {
+                radius_mm: 0.0,
+                ..spec
+            },
+            HelixSpec {
+                pitch_mm: f64::NAN,
+                ..spec
+            },
+            HelixSpec {
+                max_chord_error_mm: 0.0,
+                ..spec
+            },
+            HelixSpec {
+                start_z: 7.0,
+                ..spec
+            },
+        ] {
+            assert!(
+                HelixEntry::plan(&topo, 1, center, invalid, 1000, &mut checks, &cancel).is_err()
+            );
+        }
+        assert!(HelixEntry::plan(&topo, 1, center, spec, 1, &mut checks, &cancel).is_err());
+        let mut exhausted = 0;
+        assert!(HelixEntry::plan(&topo, 1, center, spec, 1000, &mut exhausted, &cancel).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(HelixEntry::plan(&topo, 1, center, spec, 1000, &mut checks, &cancel).is_err());
+    }
+
+    #[test]
     fn d6_ramp_zigzag_preserves_slope_and_exact_target() {
         use super::super::{
             contours::segment_admissible,

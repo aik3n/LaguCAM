@@ -22,6 +22,8 @@ mod entry;
 #[cfg(test)]
 mod fixtures;
 mod geometry;
+#[allow(dead_code, reason = "D6: helices aun no conectadas a las trayectorias")]
+mod helix_entry;
 #[cfg(test)]
 mod integration;
 #[allow(
