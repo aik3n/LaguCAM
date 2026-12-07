@@ -3,6 +3,7 @@
 use super::{
     fixtures::{Fixture, STOCK_MAX, STOCK_MIN},
     geometry::{RoughingBvhParams, RoughingWorkPlan, compute_bvh, compute_zgrid},
+    metrics::PathMetrics,
     spans::LateralPlan,
 };
 use cam_libre_visor::{
@@ -177,6 +178,13 @@ fn assert_case(fixture: Fixture, along_x: bool, engine: &str, plan: &LateralPlan
             "{engine} {fixture:?} along_x={along_x} move={i}: {m:?}"
         );
     }
+    let metrics = PathMetrics::measure(&plan.path);
+    assert_eq!(metrics.segment_count(), plan.path.moves.len());
+    assert!(metrics.reverse_cut.distance_mm <= metrics.cutting.distance_mm);
+    eprintln!(
+        "[ROUGHING MOTION] engine={engine} fixture={fixture:?} along_x={along_x} {}",
+        metrics.full_text()
+    );
     let c = coverage(fixture, &plan.path);
     eprintln!(
         "[ROUGHING COVERAGE] engine={engine} fixture={fixture:?} along_x={along_x} eligible={} reached={} removed_mm3={:.3} residual_mm3={:.3} skipped_interior={}",
@@ -186,6 +194,7 @@ fn assert_case(fixture: Fixture, along_x: bool, engine: &str, plan: &LateralPlan
     // Referencias funcionales de zonas amplias, lejos de paredes y limites.
     let witness = match fixture {
         Fixture::Flat => {
+            assert_eq!(metrics.reverse_cut.count, 0);
             assert_eq!(c.reached, c.eligible);
             assert_eq!(c.removed_mm3, 24.0 * 24.0 * 3.0);
             Some(([12.0, 12.0], 9.0))
