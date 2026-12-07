@@ -498,6 +498,173 @@ mod tests {
     }
 
     #[test]
+    fn d6_topology_matches_four_neighbour_oracle_for_every_mask() {
+        use super::super::{
+            regions::AdmissibleRows,
+            topology::{ExteriorSpec, RegionKind, Topology},
+        };
+        use std::collections::VecDeque;
+
+        let cancel = AtomicBool::new(false);
+        let spec = FieldSpec {
+            min: [0.0; 2],
+            max: [3.0; 2],
+            max_step: 1.0,
+            diameter: 0.2,
+            allowance: 0.0,
+        };
+        // Todas las celdas del perimetro estan completamente fuera del bruto
+        // con holgura; solo la central no es semilla exterior.
+        let exterior = ExteriorSpec {
+            min: [1.25; 2],
+            max: [1.75; 2],
+            clearance: 0.1,
+        };
+        for mask in 0u16..512 {
+            let mut i = 0;
+            let field = FieldPlan::new(spec, 4096, &cancel)
+                .unwrap()
+                .sample(&cancel, |_| {
+                    let height = (mask & (1 << i) == 0).then_some(4.0);
+                    i += 1;
+                    Ok(height)
+                })
+                .unwrap();
+            let rows = AdmissibleRows::extract(&field, 3.0, 4096, &cancel).unwrap();
+            let topo = Topology::classify(&rows, exterior, 4096, &cancel).unwrap();
+            let again = Topology::classify(&rows, exterior, 4096, &cancel).unwrap();
+            assert_eq!(topo.components(), again.components());
+            let mut expected = [None; 9];
+            let mut sizes = Vec::new();
+            // Oraculo BFS por celda independiente de intervalos y union-find.
+            for i in 0..9 {
+                if mask & (1 << i) == 0 || expected[i].is_some() {
+                    continue;
+                }
+                let id = sizes.len();
+                let mut queue = VecDeque::from([i]);
+                expected[i] = Some(id);
+                let mut count = 0;
+                let mut outside = false;
+                while let Some(p) = queue.pop_front() {
+                    count += 1;
+                    outside |= p != 4;
+                    let x = p % 3;
+                    let y = p / 3;
+                    for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                        let (a, b) = (x as isize + dx, y as isize + dy);
+                        if !(0..3).contains(&a) || !(0..3).contains(&b) {
+                            continue;
+                        }
+                        let q = b as usize * 3 + a as usize;
+                        if mask & (1 << q) != 0 && expected[q].is_none() {
+                            expected[q] = Some(id);
+                            queue.push_back(q);
+                        }
+                    }
+                }
+                sizes.push((count, outside));
+            }
+            assert_eq!(topo.components().len(), sizes.len());
+            for (p, label) in expected.into_iter().enumerate() {
+                assert_eq!(topo.cell_label(p % 3, p / 3), Some(label), "mask={mask}");
+                assert_eq!(
+                    topo.cell_label(p % 3, p / 3),
+                    again.cell_label(p % 3, p / 3)
+                );
+            }
+            for (c, (count, outside)) in topo.components().iter().zip(sizes) {
+                assert_eq!(c.cells, count);
+                assert_eq!(
+                    c.kind,
+                    if outside {
+                        RegionKind::Exterior
+                    } else {
+                        RegionKind::Interior
+                    }
+                );
+            }
+            assert_eq!(
+                topo.components().iter().map(|c| c.runs).sum::<usize>(),
+                rows.run_count()
+            );
+            assert_eq!(topo.cell_label(3, 0), None);
+            assert_eq!(topo.cell_label(0, 3), None);
+            assert_eq!(topo.run_label(3, 0), None);
+            assert_eq!(topo.run_label(0, rows.row(0).unwrap().len()), None);
+        }
+    }
+
+    #[test]
+    fn d6_topology_winding_channel_and_isolated_corner() {
+        use super::super::{
+            regions::AdmissibleRows,
+            topology::{ExteriorSpec, RegionKind, Topology},
+        };
+
+        let cancel = AtomicBool::new(false);
+        let spec = FieldSpec {
+            min: [0.0; 2],
+            max: [7.0; 2],
+            max_step: 1.0,
+            diameter: 0.2,
+            allowance: 0.0,
+        };
+        let open = [
+            "0001000", "0001000", "0111000", "0100000", "0111000", "0000100", "0000000",
+        ];
+        let mut i = 0;
+        let field = FieldPlan::new(spec, 4096, &cancel)
+            .unwrap()
+            .sample(&cancel, |_| {
+                let height = (open[i / 7].as_bytes()[i % 7] == b'0').then_some(4.0);
+                i += 1;
+                Ok(height)
+            })
+            .unwrap();
+        let rows = AdmissibleRows::extract(&field, 3.0, 4096, &cancel).unwrap();
+        let outside = ExteriorSpec {
+            min: [1.25; 2],
+            max: [5.75; 2],
+            clearance: 0.1,
+        };
+        let topology = Topology::classify(&rows, outside, 4096, &cancel).unwrap();
+        assert_eq!(topology.components().len(), 2);
+        assert_eq!(topology.cell_kind(3, 4), Some(Some(RegionKind::Exterior)));
+        assert_eq!(topology.cell_kind(4, 5), Some(Some(RegionKind::Interior)));
+        assert_eq!(topology.cell_kind(4, 4), Some(None));
+        assert_eq!(topology.components()[0].cells, 9);
+        assert_eq!(topology.components()[1].cells, 1);
+        assert!(Topology::classify(&rows, outside, 0, &cancel).is_err());
+        assert!(
+            Topology::classify(
+                &rows,
+                ExteriorSpec {
+                    clearance: 0.0,
+                    ..outside
+                },
+                4096,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(
+            Topology::classify(
+                &rows,
+                ExteriorSpec {
+                    min: [0.0; 2],
+                    ..outside
+                },
+                4096,
+                &cancel
+            )
+            .is_err()
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(Topology::classify(&rows, outside, 4096, &cancel).is_err());
+    }
+
+    #[test]
     fn cancellation_does_not_publish_partial_field() {
         let cancel = AtomicBool::new(false);
         let plan = FieldPlan::new(spec(), 4096, &cancel).unwrap();

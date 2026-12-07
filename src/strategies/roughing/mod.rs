@@ -24,3 +24,8 @@ mod protection;
 mod regions;
 pub(crate) mod result;
 mod spans;
+#[allow(
+    dead_code,
+    reason = "D6: topologia aun no conectada a las trayectorias"
+)]
+mod topology;

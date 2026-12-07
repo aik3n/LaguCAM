@@ -319,12 +319,47 @@ fn d6_contact_field_protects_complete_cells_bvh_zgrid() {
                     let admitted_rows =
                         super::regions::AdmissibleRows::extract(field, z, 1024 * 1024, &cancel)
                             .unwrap();
+                    use super::topology::{ExteriorSpec, RegionKind, Topology};
+                    let topology = Topology::classify(
+                        &admitted_rows,
+                        ExteriorSpec {
+                            min: [STOCK_MIN[0], STOCK_MIN[1]],
+                            max: [STOCK_MAX[0], STOCK_MAX[1]],
+                            clearance: RADIUS + 0.25,
+                        },
+                        1024 * 1024,
+                        &cancel,
+                    )
+                    .unwrap();
+                    assert_eq!(topology.cell_kind(0, 0), Some(Some(RegionKind::Exterior)));
+                    if z == 9.0 {
+                        match fixture {
+                            Fixture::Pocket => assert_eq!(
+                                topology.cell_kind(28, 28),
+                                Some(Some(RegionKind::Interior))
+                            ),
+                            Fixture::Channel if allowance == 0.0 => assert_eq!(
+                                topology.cell_kind(24, 28),
+                                Some(Some(RegionKind::Exterior))
+                            ),
+                            Fixture::Flat => assert_eq!(
+                                topology.cell_kind(28, 28),
+                                Some(Some(RegionKind::Exterior))
+                            ),
+                            Fixture::Island => assert_eq!(topology.cell_kind(28, 28), Some(None)),
+                            _ => {}
+                        }
+                    }
                     let regions = forbidden(fixture, z - allowance + EPS);
                     let mut admitted = 0;
                     for y in 0..ny {
                         for x in 0..nx {
                             let admitted_cell = admitted_rows.contains(x, y);
                             assert_eq!(admitted_cell, field.is_admissible(x, y, z));
+                            assert_eq!(
+                                topology.cell_label(x, y).unwrap().is_some(),
+                                admitted_cell.unwrap()
+                            );
                             if admitted_cell != Some(true) {
                                 continue;
                             }
@@ -338,6 +373,14 @@ fn d6_contact_field_protects_complete_cells_bvh_zgrid() {
                             );
                         }
                     }
+                    assert_eq!(
+                        topology.components().iter().map(|c| c.cells).sum::<usize>(),
+                        admitted
+                    );
+                    assert_eq!(
+                        topology.components().iter().map(|c| c.runs).sum::<usize>(),
+                        admitted_rows.run_count()
+                    );
                     // No aceptar una implementacion trivial que prohíba todo.
                     assert!(admitted > 0);
                     eprintln!(

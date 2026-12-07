@@ -151,6 +151,18 @@ impl<'a> AdmissibleRows<'a> {
         Some(&self.runs[self.offsets[y]..self.offsets[y + 1]])
     }
 
+    /// Indice global del primer intervalo de una fila valida.
+    pub(super) fn row_start(&self, y: usize) -> Option<usize> {
+        if y >= self.dimensions()[1] {
+            return None;
+        }
+        Some(self.offsets[y])
+    }
+
+    pub(super) fn cell_bounds(&self, x: usize, y: usize) -> Option<[f64; 4]> {
+        self.field.cell_bounds(x, y)
+    }
+
     pub(super) fn run_count(&self) -> usize {
         self.runs.len()
     }
