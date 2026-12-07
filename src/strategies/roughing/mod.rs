@@ -33,6 +33,11 @@ pub(crate) mod result;
 mod spans;
 #[allow(
     dead_code,
+    reason = "D6: barridos aun no conectados a las trayectorias"
+)]
+mod sweep;
+#[allow(
+    dead_code,
     reason = "D6: topologia aun no conectada a las trayectorias"
 )]
 mod topology;

@@ -8,9 +8,9 @@ use clipper2_rust::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // 0,0001 mm por unidad; origen local comun para todas las operaciones.
-const SCALE: f64 = 10_000.0;
-const MAX_COORD: i64 = 10_000_000_000;
-const MAX_VERTICES: usize = 1_000_000;
+pub(super) const SCALE: f64 = 10_000.0;
+pub(super) const MAX_COORD: i64 = 10_000_000_000;
+pub(super) const MAX_VERTICES: usize = 1_000_000;
 const ARC_TOLERANCE: f64 = 10.0; // 0,001 mm, aproximacion, no margen de seguridad.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,7 +48,7 @@ impl PolygonFrame {
         Ok(Self { origin })
     }
 
-    fn encode_axis(self, axis: usize, value: f64) -> Result<i64, String> {
+    pub(super) fn encode_axis(self, axis: usize, value: f64) -> Result<i64, String> {
         let scaled = ((value - self.origin[axis]) * SCALE).round();
         if !scaled.is_finite() || scaled.abs() > MAX_COORD as f64 {
             return Err("Coordenada vectorial fuera de rango".into());
@@ -141,6 +141,56 @@ fn boolean_paths(
 }
 
 impl PolygonSet {
+    /// Union de rectangulos en coordenadas ENTERAS del marco. Reservado a
+    /// barridos interiores; sus intersecciones ortogonales son enteras.
+    pub(super) fn from_integer_rectangles(
+        frame: PolygonFrame,
+        rectangles: &[[i64; 4]],
+        limit: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, String> {
+        check_cancelled(cancelled)?;
+        let limit = limit.min(MAX_VERTICES);
+        if rectangles.len().checked_mul(4).is_none_or(|n| n > limit) {
+            return Err("Limite de rectangulos de barrido excedido".into());
+        }
+        let mut paths = Vec::new();
+        paths
+            .try_reserve_exact(rectangles.len())
+            .map_err(|e| e.to_string())?;
+        for &[x0, y0, x1, y1] in rectangles {
+            check_cancelled(cancelled)?;
+            if x0 >= x1
+                || y0 >= y1
+                || [x0, y0, x1, y1]
+                    .iter()
+                    .any(|&v| !(-MAX_COORD..=MAX_COORD).contains(&v))
+            {
+                return Err("Rectangulo entero invalido".into());
+            }
+            paths.push(vec![
+                Point64::new(x0, y0),
+                Point64::new(x1, y0),
+                Point64::new(x1, y1),
+                Point64::new(x0, y1),
+            ]);
+        }
+        let paths = boolean_paths(ClipType::Union, &paths, &Vec::new(), limit, cancelled)?;
+        let result = Self { frame, paths };
+        if !result.is_orthogonal() {
+            return Err("Union de barrido no ortogonal".into());
+        }
+        Ok(result)
+    }
+
+    pub(super) fn is_orthogonal(&self) -> bool {
+        self.paths.iter().all(|p| {
+            p.iter()
+                .zip(p.iter().cycle().skip(1))
+                .all(|(a, b)| a.x == b.x || a.y == b.y)
+        })
+    }
+
     pub(super) fn empty(frame: PolygonFrame) -> Self {
         Self {
             frame,
