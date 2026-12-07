@@ -1,5 +1,7 @@
 //! Desbaste por niveles Z.
 
+#[cfg(test)]
+mod benchmark;
 pub(crate) mod editor;
 #[cfg(test)]
 mod fixtures;

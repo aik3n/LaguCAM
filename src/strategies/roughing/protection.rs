@@ -151,7 +151,7 @@ fn coverage(fixture: Fixture, path: &PlannedToolpath) -> Coverage {
     result
 }
 
-fn params(fixture: Fixture, along_x: bool) -> RoughingBvhParams {
+pub(super) fn params(fixture: Fixture, along_x: bool) -> RoughingBvhParams {
     RoughingBvhParams {
         stock_min: STOCK_MIN,
         stock_max: STOCK_MAX,
@@ -170,7 +170,7 @@ fn params(fixture: Fixture, along_x: bool) -> RoughingBvhParams {
     }
 }
 
-fn assert_case(fixture: Fixture, along_x: bool, engine: &str, plan: &LateralPlan) {
+pub(super) fn assert_case(fixture: Fixture, along_x: bool, engine: &str, plan: &LateralPlan) {
     assert!(plan.validation.is_structurally_valid());
     for (i, m) in plan.path.moves.iter().enumerate() {
         assert!(
