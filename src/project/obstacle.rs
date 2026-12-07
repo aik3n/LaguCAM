@@ -11,6 +11,13 @@ pub struct Obstacle {
     pub offset: [f64; 3],
     pub size: [f64; 3],
     pub visible: bool,
+    /// Inclusion futura en las restricciones CAM, independiente de visible.
+    #[serde(default = "default_active")]
+    pub active: bool,
+}
+
+fn default_active() -> bool {
+    true
 }
 
 impl Obstacle {
@@ -21,6 +28,7 @@ impl Obstacle {
             offset: [0.0; 3],
             size: [20.0, 20.0, 10.0],
             visible: true,
+            active: true,
         }
     }
 
@@ -74,7 +82,7 @@ impl Obstacle {
         Ok(())
     }
 
-    /// Limites en coordenadas fisicas del proyecto. No depende de visibilidad.
+    /// Limites en coordenadas fisicas del proyecto. No depende de visible ni active.
     pub fn bounds(&self, stock_min: [f64; 3]) -> Result<([f64; 3], [f64; 3]), &'static str> {
         self.validate()?;
         let min = std::array::from_fn(|i| stock_min[i] + self.offset[i]);
@@ -107,6 +115,31 @@ pub fn validate_all(obstacles: &[Obstacle], stock_min: Option<[f64; 3]>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_and_visible_are_independent_and_legacy_defaults_to_active() {
+        let mut obstacle = Obstacle::new("Mordaza".into());
+        assert!(obstacle.active);
+        assert!(obstacle.visible);
+        let bounds = obstacle.bounds([0.0; 3]).unwrap();
+        for active in [false, true] {
+            for visible in [false, true] {
+                obstacle.active = active;
+                obstacle.visible = visible;
+                assert_eq!(obstacle.bounds([0.0; 3]).unwrap(), bounds);
+                let copy = obstacle.duplicate();
+                assert_eq!(copy.active, active);
+                assert_eq!(copy.visible, visible);
+                let mut json = serde_json::to_value(&obstacle).unwrap();
+                let restored: Obstacle = serde_json::from_value(json.clone()).unwrap();
+                assert_eq!(restored, obstacle);
+                json.as_object_mut().unwrap().remove("active");
+                let legacy: Obstacle = serde_json::from_value(json).unwrap();
+                assert!(legacy.active);
+                assert_eq!(legacy.visible, visible);
+            }
+        }
+    }
 
     #[test]
     fn bounds_follow_stock_min_but_not_visibility() {

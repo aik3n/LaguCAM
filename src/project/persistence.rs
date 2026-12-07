@@ -779,6 +779,7 @@ mod tests {
         let mut obstacle = Obstacle::new("Mordaza".into());
         obstacle.offset = [-20.25, 30.5, 0.125];
         obstacle.visible = false;
+        obstacle.active = false;
         project.obstacles.push(obstacle);
         let doc = ProjectDocument::from_project(&project, None, &file).unwrap();
         write_project(&file, &doc).unwrap();
@@ -788,6 +789,22 @@ mod tests {
             .restore(String::new(), None)
             .unwrap();
         assert_eq!(loaded.obstacles, project.obstacles);
+        assert!(!loaded.obstacles[0].active);
+        assert!(!loaded.obstacles[0].visible);
+        // Los archivos anteriores no tenian active: incluir el obstaculo aunque estuviese oculto.
+        let mut legacy_json = serde_json::to_value(&doc).unwrap();
+        legacy_json["state"]["obstacles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("active");
+        fs::write(&file, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let restored = read_project(&file)
+            .unwrap()
+            .state
+            .restore(String::new(), None)
+            .unwrap();
+        assert!(restored.obstacles[0].active);
+        assert!(!restored.obstacles[0].visible);
         assert_ne!(ProjectState::capture(&project), legacy.state);
         // Cotas Z negativas de proyectos anteriores: conservar sin migracion silenciosa.
         let mut old = doc.clone();

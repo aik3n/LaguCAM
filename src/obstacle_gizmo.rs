@@ -560,6 +560,8 @@ mod tests {
                 .push(crate::project::obstacle::Obstacle::new(name.into()));
         }
         project.obstacles[1].visible = false;
+        // Un obstaculo inactivo sigue siendo editable y visible si su ojo esta activo.
+        project.obstacles[0].active = false;
         project.selection = Selection::Workspace;
         for visible in [false, true] {
             project.workspace.visible = visible;

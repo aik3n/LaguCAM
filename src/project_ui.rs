@@ -288,6 +288,12 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                 for (i, obstacle) in project.obstacles.iter_mut().enumerate() {
                     ui.push_id(&obstacle.id, |ui| {
                         ui.horizontal(|ui| {
+                            let tip = if obstacle.active {
+                                "Desactivar obstáculo para la futura comprobación CAM"
+                            } else {
+                                "Activar obstáculo para la futura comprobación CAM"
+                            };
+                            ui.checkbox(&mut obstacle.active, "").on_hover_text(tip);
                             if crate::icons::visibility_button(ui, obstacle.visible).clicked() {
                                 obstacle.visible = !obstacle.visible;
                             }
@@ -860,7 +866,9 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                 if project.stock.is_none() {
                     ui.small("Sin bruto: el obstáculo se representará al disponer de él.");
                 }
-                ui.small("Solo visualización; no verifica colisiones.");
+                ui.small(
+                    "La activación se guarda; aún no interviene en CAM ni verifica colisiones.",
+                );
             }
         }
         Selection::Origin => {
