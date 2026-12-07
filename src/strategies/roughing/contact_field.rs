@@ -394,6 +394,145 @@ mod tests {
     }
 
     #[test]
+    fn d6_direct_entry_geometry_feed_stepdown_and_cancellation() {
+        use super::super::{
+            entry::{
+                DirectEntry, DirectPolicy, DirectSpec, EntryDecision, ProgressiveMode,
+                ProgressiveStatus, select_entry,
+            },
+            regions::AdmissibleRows,
+            topology::{ExteriorSpec, RegionKind, Topology},
+        };
+        let cancel = AtomicBool::new(false);
+        let field = FieldPlan::new(
+            FieldSpec {
+                min: [0.0; 2],
+                max: [10.0; 2],
+                max_step: 1.0,
+                diameter: 1.0,
+                allowance: 0.0,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap()
+        .sample(&cancel, |q| {
+            let admitted = (q.x_model < 1.0 && q.y_model < 1.0)
+                || ((4.0..5.0).contains(&q.x_model) && (4.0..5.0).contains(&q.y_model));
+            Ok((!admitted).then_some(4.0))
+        })
+        .unwrap();
+        let rows = AdmissibleRows::extract(&field, 3.0, 16384, &cancel).unwrap();
+        let topo = Topology::classify(
+            &rows,
+            ExteriorSpec {
+                min: [2.0; 2],
+                max: [8.0; 2],
+                clearance: 0.5,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(topo.components().len(), 2);
+        assert_eq!(topo.components()[1].kind, RegionKind::Interior);
+        let spec = DirectSpec {
+            start_z: 6.0,
+            max_stepdown_mm: 3.0,
+            cutting_feed_mm_min: 1200.0,
+            feed_percent: 25.0,
+        };
+        let mut checks = 100;
+        let xy = [4.5, 4.5];
+        let direct = DirectEntry::plan(&topo, 1, xy, spec, &mut checks, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.component, 1);
+        assert_eq!(direct.from, [4.5, 4.5, 6.0]);
+        assert_eq!(direct.to, [4.5, 4.5, 3.0]);
+        assert_eq!(direct.feed_mm_min, 300.0);
+        assert_eq!(
+            select_entry(
+                DirectPolicy::OnlyIfNecessary,
+                false,
+                true,
+                ProgressiveMode::Helix,
+                ProgressiveStatus::Unavailable
+            ),
+            EntryDecision::Direct
+        );
+        for position in [[5.5, 4.5], [0.5, 0.5], [-1.0, 4.5]] {
+            assert!(
+                DirectEntry::plan(&topo, 1, position, spec, &mut checks, &cancel)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(DirectEntry::plan(&topo, 99, xy, spec, &mut checks, &cancel).is_err());
+        assert!(DirectEntry::plan(&topo, 1, [f64::NAN, 4.5], spec, &mut checks, &cancel).is_err());
+        let partial = DirectEntry::plan(
+            &topo,
+            1,
+            xy,
+            DirectSpec {
+                start_z: 4.0,
+                feed_percent: 100.0,
+                ..spec
+            },
+            &mut checks,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(partial.from[2] - partial.to[2], 1.0);
+        assert_eq!(partial.feed_mm_min, 1200.0);
+        for bad in [
+            DirectSpec {
+                start_z: 3.0,
+                ..spec
+            },
+            DirectSpec {
+                start_z: 2.0,
+                ..spec
+            },
+            DirectSpec {
+                start_z: 6.01,
+                ..spec
+            },
+            DirectSpec {
+                start_z: f64::INFINITY,
+                ..spec
+            },
+            DirectSpec {
+                max_stepdown_mm: f64::NAN,
+                ..spec
+            },
+            DirectSpec {
+                cutting_feed_mm_min: 0.0,
+                ..spec
+            },
+            DirectSpec {
+                feed_percent: 0.0,
+                ..spec
+            },
+            DirectSpec {
+                feed_percent: 100.1,
+                ..spec
+            },
+            DirectSpec {
+                feed_percent: f64::NAN,
+                ..spec
+            },
+        ] {
+            assert!(DirectEntry::plan(&topo, 1, xy, bad, &mut checks, &cancel).is_err());
+        }
+        let mut exhausted = 0;
+        assert!(DirectEntry::plan(&topo, 1, xy, spec, &mut exhausted, &cancel).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(DirectEntry::plan(&topo, 1, xy, spec, &mut checks, &cancel).is_err());
+    }
+
+    #[test]
     fn d6_interior_access_distinguishes_room_and_section_clearance() {
         use super::super::{
             contours::segment_admissible,

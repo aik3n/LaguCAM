@@ -14,6 +14,11 @@ mod contour_links;
 )]
 mod contours;
 pub(crate) mod editor;
+#[allow(
+    dead_code,
+    reason = "D6: entradas aun no conectadas a las trayectorias"
+)]
+mod entry;
 #[cfg(test)]
 mod fixtures;
 mod geometry;
