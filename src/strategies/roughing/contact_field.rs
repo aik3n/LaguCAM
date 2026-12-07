@@ -1,0 +1,410 @@
+//! Campo 2D de cotas superiores de contacto para desbaste con fresa plana.
+//! Cada valor cubre una celda cerrada completa, no solo su centro.
+//! Independiente de los niveles Z, paso lateral, direccion y material retirado.
+use cam_libre_visor::cam_geometry::{
+    contact_solver::{ContactQuery, ContactSolver, CutterGeometry},
+    zgrid::{Grid, PhaseBank},
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FieldSpec {
+    pub(super) min: [f64; 2],
+    pub(super) max: [f64; 2],
+    pub(super) max_step: f64,
+    pub(super) diameter: f64,
+    pub(super) allowance: f64,
+}
+
+#[derive(Debug)]
+pub(super) struct FieldPlan {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    cells: usize,
+    diameter: f64,
+    allowance: f64,
+    budget: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct ContactField {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    // None significa ausencia de contacto en la envolvente consultada.
+    // Nunca se usa para representar errores ni posiciones fuera del dominio.
+    heights: Vec<Option<f64>>,
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Relaxed) {
+        Err("Calculo cancelado".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn axis_count(lo: f64, hi: f64, step: f64) -> Result<usize, String> {
+    let span = hi - lo;
+    let n = (span / step).ceil().max(1.0);
+    if !lo.is_finite()
+        || !hi.is_finite()
+        || !span.is_finite()
+        || span <= 0.0
+        || !step.is_finite()
+        || step <= 0.0
+        || !n.is_finite()
+        || n > u32::MAX as f64
+    {
+        return Err("Dominio o resolucion de campo invalido".into());
+    }
+    let n = n as usize;
+    n.checked_add(1).ok_or("Eje fuera de rango")?;
+    Ok(n)
+}
+
+fn axis(lo: f64, hi: f64, n: usize, cancelled: &AtomicBool) -> Result<(Vec<f64>, f64), String> {
+    let mut edges: Vec<f64> = Vec::new();
+    edges.try_reserve_exact(n + 1).map_err(|e| e.to_string())?;
+    let mut half = 0.0_f64;
+    for i in 0..=n {
+        check_cancelled(cancelled)?;
+        let p = if i == n {
+            hi
+        } else {
+            lo + (hi - lo) * (i as f64 / n as f64)
+        };
+        if !p.is_finite() {
+            return Err("Coordenada de campo invalida".into());
+        }
+        if let Some(&prev) = edges.last() {
+            if p <= prev {
+                return Err("Resolucion de coordenadas insuficiente".into());
+            }
+            let mid = p.midpoint(prev);
+            let reach = (mid - prev).max(p - mid).next_up();
+            half = half.max(reach);
+        }
+        edges.push(p);
+    }
+    Ok((edges, half))
+}
+
+fn payload_bytes(nx: usize, ny: usize, cells: usize) -> Option<usize> {
+    nx.checked_add(ny)?
+        .checked_mul(std::mem::size_of::<f64>())?
+        .checked_add(cells.checked_mul(std::mem::size_of::<Option<f64>>())?)
+}
+
+impl FieldPlan {
+    /// El presupuesto cubre ejes y valores, no el indice geometrico ni kernels.
+    /// El dominio explicito debe incluir el margen exterior que necesite el CAM.
+    pub(super) fn new(
+        spec: FieldSpec,
+        budget: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, String> {
+        check_cancelled(cancelled)?;
+        if !spec.diameter.is_finite()
+            || spec.diameter * 0.5 <= 0.0
+            || !spec.allowance.is_finite()
+            || spec.allowance < 0.0
+        {
+            return Err("Herramienta o sobreespesor invalido".into());
+        }
+        let nx = axis_count(spec.min[0], spec.max[0], spec.max_step)?;
+        let ny = axis_count(spec.min[1], spec.max[1], spec.max_step)?;
+        let cells = nx
+            .checked_mul(ny)
+            .ok_or("Numero de celdas fuera de rango")?;
+        let bytes =
+            payload_bytes(nx + 1, ny + 1, cells).ok_or("Memoria de campo fuera de rango")?;
+        let budget = budget.min(isize::MAX as usize);
+        if bytes > budget {
+            return Err("Presupuesto insuficiente para el campo de contacto".into());
+        }
+        let (x, hx) = axis(spec.min[0], spec.max[0], nx, cancelled)?;
+        let (y, hy) = axis(spec.min[1], spec.max[1], ny, cancelled)?;
+        // Para todo p en la celda: D_r(p) contenido en D_(r+rho)(centro).
+        // Usar el mayor semiancho REAL de cada eje, con redondeo hacia fuera.
+        // Un unico diametro virtual permite reutilizar un perfil/kernel.
+        let rho = hx.hypot(hy).next_up();
+        let diameter = (spec.diameter + (2.0 * rho).next_up()).next_up();
+        let radius = (diameter * 0.5 + spec.allowance).next_up();
+        if !diameter.is_finite() || !(radius * radius).is_finite() || radius * radius == 0.0 {
+            return Err("Envolvente de contacto fuera de rango".into());
+        }
+        if payload_bytes(x.capacity(), y.capacity(), cells).is_none_or(|b| b > budget) {
+            return Err("Presupuesto de ejes excedido".into());
+        }
+        check_cancelled(cancelled)?;
+        Ok(Self {
+            x,
+            y,
+            cells,
+            diameter,
+            allowance: spec.allowance,
+            budget,
+        })
+    }
+
+    fn cutter(&self) -> CutterGeometry {
+        CutterGeometry::Flat {
+            diameter_model: self.diameter,
+        }
+    }
+
+    // La consulta debe devolver una cota superior para la envolvente plana
+    // solicitada, o None cuando no exista contacto. Propagar cualquier error.
+    fn sample(
+        self,
+        cancelled: &AtomicBool,
+        mut query: impl FnMut(ContactQuery) -> Result<Option<f64>, String>,
+    ) -> Result<ContactField, String> {
+        check_cancelled(cancelled)?;
+        let mut heights = Vec::new();
+        heights
+            .try_reserve_exact(self.cells)
+            .map_err(|e| e.to_string())?;
+        if payload_bytes(self.x.capacity(), self.y.capacity(), heights.capacity())
+            .is_none_or(|b| b > self.budget)
+        {
+            return Err("Presupuesto del campo excedido".into());
+        }
+        let cutter = self.cutter();
+        for yy in self.y.windows(2) {
+            for xx in self.x.windows(2) {
+                check_cancelled(cancelled)?;
+                let height = query(ContactQuery {
+                    x_model: xx[0].midpoint(xx[1]),
+                    y_model: yy[0].midpoint(yy[1]),
+                    cutter,
+                    allowance_model: self.allowance,
+                })?;
+                if height.is_some_and(|z| !z.is_finite()) {
+                    return Err("Cota de contacto no finita".into());
+                }
+                heights.push(height);
+            }
+        }
+        check_cancelled(cancelled)?;
+        Ok(ContactField {
+            x: self.x,
+            y: self.y,
+            heights,
+        })
+    }
+
+    pub(super) fn compute_bvh(
+        self,
+        solver: &mut ContactSolver,
+        cancelled: &AtomicBool,
+    ) -> Result<ContactField, String> {
+        self.sample(cancelled, |q| {
+            solver
+                .solve(q, cancelled)
+                .map(|solution| solution.tip_z_model)
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    pub(super) fn compute_zgrid(
+        self,
+        grid: &Grid,
+        kernel_budget: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<ContactField, String> {
+        check_cancelled(cancelled)?;
+        let bank =
+            PhaseBank::with_allowance(self.cutter(), grid.step(), kernel_budget, self.allowance)?;
+        self.sample(cancelled, |q| grid.query(&bank, q.x_model, q.y_model))
+    }
+}
+
+impl ContactField {
+    pub(super) fn dimensions(&self) -> [usize; 2] {
+        [self.x.len() - 1, self.y.len() - 1]
+    }
+
+    pub(super) fn cell_bounds(&self, x: usize, y: usize) -> Option<[f64; 4]> {
+        let [nx, ny] = self.dimensions();
+        if x >= nx || y >= ny {
+            return None;
+        }
+        Some([self.x[x], self.y[y], self.x[x + 1], self.y[y + 1]])
+    }
+
+    pub(super) fn height(&self, x: usize, y: usize) -> Option<Option<f64>> {
+        let [nx, ny] = self.dimensions();
+        if x >= nx || y >= ny {
+            return None;
+        }
+        Some(self.heights[y * nx + x])
+    }
+
+    /// Some(true): toda la celda es admisible segun la envolvente y la
+    /// tolerancia del motor. Some(false): no se ha certificado admisibilidad;
+    /// no implica que todos sus puntos sean prohibidos. None: consulta invalida.
+    pub(super) fn is_admissible(&self, x: usize, y: usize, z: f64) -> Option<bool> {
+        if !z.is_finite() {
+            return None;
+        }
+        self.height(x, y)
+            .map(|height| height.is_none_or(|h| h <= z))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> FieldSpec {
+        FieldSpec {
+            min: [-1.0, -2.0],
+            max: [2.0, 3.0],
+            max_step: 2.0,
+            diameter: 2.0,
+            allowance: 0.25,
+        }
+    }
+
+    #[test]
+    fn covers_complete_cells_and_preserves_no_contact() {
+        let cancel = AtomicBool::new(false);
+        let plan = FieldPlan::new(spec(), 4096, &cancel).unwrap();
+        let mut queries = Vec::new();
+        let field = plan
+            .sample(&cancel, |q| {
+                queries.push(q);
+                Ok((queries.len() != 1).then_some(4.0))
+            })
+            .unwrap();
+        assert_eq!(field.dimensions(), [2, 3]);
+        assert_eq!(queries.len(), 6);
+        assert_eq!(field.height(0, 0), Some(None));
+        assert_eq!(field.height(2, 0), None);
+        assert_eq!(field.is_admissible(0, 0, f64::NAN), None);
+        assert_eq!(field.is_admissible(0, 0, -5.0), Some(true));
+        assert_eq!(field.is_admissible(1, 0, 4.0), Some(true));
+        assert_eq!(field.is_admissible(1, 0, 3.99), Some(false));
+        for (i, q) in queries.into_iter().enumerate() {
+            let [x0, y0, x1, y1] = field.cell_bounds(i % 2, i / 2).unwrap();
+            let CutterGeometry::Flat { diameter_model } = q.cutter else {
+                panic!("Envolvente no plana");
+            };
+            assert_eq!(q.allowance_model, spec().allowance);
+            for x in [x0, x1] {
+                for y in [y0, y1] {
+                    let d = (x - q.x_model).hypot(y - q.y_model);
+                    assert!(diameter_model * 0.5 >= spec().diameter * 0.5 + d);
+                }
+            }
+        }
+        assert_eq!(field.cell_bounds(1, 2).unwrap()[2..], spec().max);
+    }
+
+    #[test]
+    fn point_obstacle_near_corner_is_not_lost_between_centers() {
+        let cancel = AtomicBool::new(false);
+        let spec = FieldSpec {
+            min: [0.0; 2],
+            max: [2.0; 2],
+            max_step: 2.0,
+            diameter: 0.2,
+            allowance: 0.0,
+        };
+        let field = FieldPlan::new(spec, 4096, &cancel)
+            .unwrap()
+            .sample(&cancel, |q| {
+                let CutterGeometry::Flat { diameter_model } = q.cutter else {
+                    panic!("Envolvente no plana");
+                };
+                let distance = (q.x_model - 1.95).hypot(q.y_model - 1.95);
+                assert!(distance > spec.diameter * 0.5);
+                Ok((distance <= diameter_model * 0.5).then_some(10.0))
+            })
+            .unwrap();
+        assert_eq!(field.is_admissible(0, 0, 9.0), Some(false));
+    }
+
+    #[test]
+    fn invalid_budget_inputs_and_query_errors() {
+        let cancel = AtomicBool::new(false);
+        assert!(FieldPlan::new(spec(), 1, &cancel).is_err());
+        for step in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-30] {
+            assert!(
+                FieldPlan::new(
+                    FieldSpec {
+                        max_step: step,
+                        ..spec()
+                    },
+                    4096,
+                    &cancel
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            FieldPlan::new(
+                FieldSpec {
+                    min: [2.0, 0.0],
+                    ..spec()
+                },
+                4096,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(
+            FieldPlan::new(
+                FieldSpec {
+                    diameter: 0.0,
+                    ..spec()
+                },
+                4096,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(
+            FieldPlan::new(
+                FieldSpec {
+                    allowance: -0.1,
+                    ..spec()
+                },
+                4096,
+                &cancel
+            )
+            .is_err()
+        );
+        for z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                FieldPlan::new(spec(), 4096, &cancel)
+                    .unwrap()
+                    .sample(&cancel, |_| Ok(Some(z)))
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            FieldPlan::new(spec(), 4096, &cancel)
+                .unwrap()
+                .sample(&cancel, |_| Err("fallo".into()))
+                .unwrap_err(),
+            "fallo"
+        );
+    }
+
+    #[test]
+    fn cancellation_does_not_publish_partial_field() {
+        let cancel = AtomicBool::new(false);
+        let plan = FieldPlan::new(spec(), 4096, &cancel).unwrap();
+        let mut calls = 0;
+        let result = plan.sample(&cancel, |_| {
+            calls += 1;
+            cancel.store(true, Ordering::Relaxed);
+            Ok(None)
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        assert!(FieldPlan::new(spec(), 4096, &cancel).is_err());
+    }
+}

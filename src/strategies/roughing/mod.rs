@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod benchmark;
+#[allow(dead_code, reason = "D6: campo aun no conectado a las trayectorias")]
+mod contact_field;
 pub(crate) mod editor;
 #[cfg(test)]
 mod fixtures;

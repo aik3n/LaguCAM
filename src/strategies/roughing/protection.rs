@@ -278,3 +278,95 @@ fn protection_oracle_rejects_crossing_and_detects_remaining_material() {
     assert_eq!(remaining_at(&path, 12.0, 14.0), 12.0);
     assert_eq!(remaining_at(&PlannedToolpath::default(), 12.0, 12.0), 12.0);
 }
+
+#[test]
+fn d6_contact_field_protects_complete_cells_bvh_zgrid() {
+    use super::contact_field::{ContactField, FieldPlan, FieldSpec};
+
+    let cancel = AtomicBool::new(false);
+    let limits = ContactEngineLimits {
+        max_triangles: 10_000,
+        max_accounted_bytes: BUDGET,
+        cache_bytes: 8 * 1024 * 1024,
+    };
+    for fixture in Fixture::ALL {
+        let file = fixture.write_stl().unwrap();
+        let (mut solver, _) = ContactSolver::open_stl(file.path(), limits, &cancel).unwrap();
+        let source = GridSource::open(file.path(), 0.125, 32 * 1024 * 1024, None, &cancel).unwrap();
+        for allowance in [0.0, 0.2] {
+            let spec = FieldSpec {
+                min: [-2.0; 2],
+                max: [26.0; 2],
+                max_step: 0.5,
+                diameter: RADIUS * 2.0,
+                allowance,
+            };
+            let make_plan = || FieldPlan::new(spec, 1024 * 1024, &cancel).unwrap();
+            let first = make_plan().compute_bvh(&mut solver, &cancel).unwrap();
+            let second = make_plan().compute_bvh(&mut solver, &cancel).unwrap();
+            assert_eq!(first, second, "BVH {fixture:?}");
+            let grid = || {
+                make_plan()
+                    .compute_zgrid(source.grid(), 32 * 1024 * 1024, &cancel)
+                    .unwrap()
+            };
+            let g1 = grid();
+            assert_eq!(g1, grid(), "Z-grid {fixture:?}");
+            for (engine, field) in [("BVH", &first), ("Z-grid", &g1)] {
+                let [nx, ny] = field.dimensions();
+                assert_eq!([nx, ny], [56, 56]);
+                for z in LEVELS {
+                    let regions = forbidden(fixture, z - allowance + EPS);
+                    let mut admitted = 0;
+                    for y in 0..ny {
+                        for x in 0..nx {
+                            if field.is_admissible(x, y, z) != Some(true) {
+                                continue;
+                            }
+                            admitted += 1;
+                            let xy = field.cell_bounds(x, y).unwrap();
+                            assert!(
+                                regions.iter().all(|&region| {
+                                    rect_distance2(xy, region) >= (RADIUS + allowance - EPS).powi(2)
+                                }),
+                                "{engine} {fixture:?} Z={z} allowance={allowance} cell={xy:?}"
+                            );
+                        }
+                    }
+                    // No aceptar una implementacion trivial que prohíba todo.
+                    assert!(admitted > 0);
+                    eprintln!(
+                        "[D6 CONTACT FIELD] {engine} {fixture:?} Z={z} allowance={allowance} admitted={admitted}/{}",
+                        nx * ny
+                    );
+                }
+                let check_witness = |field: &ContactField, x, y, expected| {
+                    assert_eq!(
+                        field.is_admissible(x, y, 9.0),
+                        Some(expected),
+                        "{engine} {fixture:?}"
+                    );
+                };
+                check_witness(field, 0, 0, true); // completamente exterior
+                match fixture {
+                    Fixture::Flat => check_witness(field, 28, 28, true),
+                    Fixture::Step => check_witness(field, 44, 28, false),
+                    Fixture::Ramp => check_witness(field, 8, 28, true),
+                    Fixture::Island => check_witness(field, 28, 28, false),
+                    Fixture::Pocket => check_witness(field, 28, 28, true),
+                    Fixture::Channel if allowance == 0.0 || engine == "BVH" => {
+                        check_witness(field, 24, 28, true)
+                    }
+                    Fixture::Channel => {}
+                }
+                for y in 0..ny {
+                    for x in 0..nx {
+                        let states = LEVELS.map(|z| field.is_admissible(x, y, z).unwrap());
+                        assert!(!states[1] || states[0]);
+                        assert!(!states[2] || states[1]);
+                    }
+                }
+            }
+        }
+    }
+}
