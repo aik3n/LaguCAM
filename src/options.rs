@@ -168,7 +168,7 @@ fn available_memory_bytes() -> Result<u64, String> {
     Err("Consulta de memoria no disponible en esta plataforma; selecciona memoria manual".into())
 }
 
-/// Ajuste de la posicion absoluta relativa al bruto; solo durante el arrastre.
+/// Ajuste de posicion relativa al bruto o dimension; solo durante el arrastre.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GizmoSnap {
@@ -373,7 +373,7 @@ impl Options {
                         self.save();
                         ctx.request_repaint();
                     }
-                }).response.on_hover_text("Ajusta solo el arrastre de obstáculos; origen de la cuadrícula: bruto. La edición numérica es libre.");
+                }).response.on_hover_text("Ajusta la posición relativa al bruto o la dimensión durante el arrastre. La edición numérica es libre.");
                 ui.separator();
                 ui.heading("Motor CAM");
                 let mut geometry = self.settings.geometry;
