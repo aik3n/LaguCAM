@@ -229,6 +229,10 @@ impl<'r, 'f> Topology<'r, 'f> {
         })
     }
 
+    pub(super) fn rows(&self) -> &AdmissibleRows<'f> {
+        self.rows
+    }
+
     pub(super) fn components(&self) -> &[Component] {
         &self.components
     }

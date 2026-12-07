@@ -350,6 +350,30 @@ fn d6_contact_field_protects_complete_cells_bvh_zgrid() {
                             _ => {}
                         }
                     }
+                    use super::polygons::PolygonSet;
+                    let polygons = topology
+                        .components()
+                        .iter()
+                        .enumerate()
+                        .map(|(id, c)| {
+                            let polygon =
+                                PolygonSet::from_component(&topology, id, 100_000, &cancel)
+                                    .unwrap();
+                            // La rejilla del banco tiene celdas exactas de 0,5 mm.
+                            assert_eq!(
+                                polygon.area_mm2(),
+                                c.cells as f64 * 0.25,
+                                "{engine} {fixture:?} Z={z} component={id}"
+                            );
+                            assert_eq!(
+                                polygon,
+                                PolygonSet::from_component(&topology, id, 100_000, &cancel)
+                                    .unwrap()
+                            );
+                            assert!(PolygonSet::from_component(&topology, id, 0, &cancel).is_err());
+                            polygon
+                        })
+                        .collect::<Vec<_>>();
                     let regions = forbidden(fixture, z - allowance + EPS);
                     let mut admitted = 0;
                     for y in 0..ny {
@@ -360,6 +384,18 @@ fn d6_contact_field_protects_complete_cells_bvh_zgrid() {
                                 topology.cell_label(x, y).unwrap().is_some(),
                                 admitted_cell.unwrap()
                             );
+                            let label = topology.cell_label(x, y).unwrap();
+                            let bounds = field.cell_bounds(x, y).unwrap();
+                            for (id, polygon) in polygons.iter().enumerate() {
+                                assert_eq!(
+                                    polygon.contains_sample(
+                                        bounds[0].midpoint(bounds[2]),
+                                        bounds[1].midpoint(bounds[3])
+                                    ),
+                                    label == Some(id),
+                                    "{engine} {fixture:?} Z={z} cell=({x},{y}) component={id}"
+                                );
+                            }
                             if admitted_cell != Some(true) {
                                 continue;
                             }

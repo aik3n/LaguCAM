@@ -15,6 +15,11 @@ mod layers;
 #[cfg(test)]
 mod metrics;
 pub(crate) mod params;
+#[allow(
+    dead_code,
+    reason = "D6: operaciones vectoriales aun no conectadas a las trayectorias"
+)]
+mod polygons;
 #[cfg(test)]
 mod protection;
 #[allow(
