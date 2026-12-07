@@ -375,6 +375,57 @@ fn d6_contact_field_protects_complete_cells_bvh_zgrid() {
                         })
                         .collect::<Vec<_>>();
                     let regions = forbidden(fixture, z - allowance + EPS);
+                    if z == 9.0 {
+                        use super::contours::{ContourFamily, ContourLimits};
+                        let limits = ContourLimits {
+                            levels: 100,
+                            vertices: 100_000,
+                            row_checks: 1_000_000,
+                        };
+                        let mut verified = 0usize;
+                        for id in 0..topology.components().len() {
+                            let family =
+                                ContourFamily::generate(&topology, id, 3.0, limits, &cancel)
+                                    .unwrap();
+                            assert_eq!(family.z, z);
+                            for level in &family.levels {
+                                for c in &level.contours {
+                                    if !c.admissible {
+                                        continue;
+                                    }
+                                    verified += 1;
+                                    // Oraculo analitico del banco: muestreo independiente
+                                    // de puntos sobre cada segmento, no prueba continua.
+                                    for (&a, &b) in
+                                        c.points.iter().zip(c.points.iter().cycle().skip(1))
+                                    {
+                                        let n = ((b[0] - a[0]).hypot(b[1] - a[1]) / 0.1)
+                                            .ceil()
+                                            .max(1.0)
+                                            as usize;
+                                        for i in 0..=n {
+                                            let t = i as f64 / n as f64;
+                                            let x = a[0] + (b[0] - a[0]) * t;
+                                            let y = a[1] + (b[1] - a[1]) * t;
+                                            assert!(
+                                                regions.iter().all(|&r| rect_distance2(
+                                                    [x, y, x, y],
+                                                    r
+                                                ) >= (RADIUS + allowance
+                                                    - EPS)
+                                                    .powi(2)),
+                                                "{engine} {fixture:?} Z={z} contorno {id} ({x},{y})"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            verified > 0,
+                            "{engine} {fixture:?} sin contornos admisibles"
+                        );
+                    }
                     let mut admitted = 0;
                     for y in 0..ny {
                         for x in 0..nx {

@@ -394,6 +394,233 @@ mod tests {
     }
 
     #[test]
+    fn d6_contours_square_hole_and_segment_protection() {
+        use super::super::{
+            contours::{ContourFamily, ContourKind, ContourLimits, segment_admissible},
+            regions::AdmissibleRows,
+            topology::{ExteriorSpec, Topology},
+        };
+        let cancel = AtomicBool::new(false);
+        let spec = FieldSpec {
+            min: [0.0; 2],
+            max: [10.0; 2],
+            max_step: 1.0,
+            diameter: 0.2,
+            allowance: 0.0,
+        };
+        let exterior = ExteriorSpec {
+            min: [2.0; 2],
+            max: [8.0; 2],
+            clearance: 0.1,
+        };
+        let limits = ContourLimits {
+            levels: 100,
+            vertices: 100_000,
+            row_checks: 100_000,
+        };
+        for hole in [false, true] {
+            let field =
+                FieldPlan::new(spec, 4096, &cancel)
+                    .unwrap()
+                    .sample(&cancel, |q| {
+                        Ok((hole
+                            && (4.0..6.0).contains(&q.x_model)
+                            && (4.0..6.0).contains(&q.y_model))
+                        .then_some(4.0))
+                    })
+                    .unwrap();
+            let rows = AdmissibleRows::extract(&field, 3.0, 4096, &cancel).unwrap();
+            let topo = Topology::classify(&rows, exterior, 4096, &cancel).unwrap();
+            assert_eq!(topo.components().len(), 1);
+            let mut work = 100;
+            assert_eq!(
+                segment_admissible(&topo, 0, [1.5, 5.0], [8.5, 5.0], &mut work, &cancel).unwrap(),
+                !hole
+            );
+            assert_eq!(
+                segment_admissible(&topo, 0, [1.5, 1.5], [8.5, 8.5], &mut work, &cancel).unwrap(),
+                !hole
+            );
+            assert!(
+                segment_admissible(&topo, 0, [1.5, 1.5], [1.5, 8.5], &mut work, &cancel).unwrap()
+            );
+            assert!(
+                segment_admissible(&topo, 0, [1.5, 8.5], [1.5, 1.5], &mut work, &cancel).unwrap()
+            );
+            assert!(
+                !segment_admissible(&topo, 0, [-0.1, 1.5], [1.5, 1.5], &mut work, &cancel).unwrap()
+            );
+            let mut exhausted = 0;
+            assert!(
+                segment_admissible(&topo, 0, [1.5, 1.5], [1.5, 8.5], &mut exhausted, &cancel)
+                    .is_err()
+            );
+            let family = ContourFamily::generate(&topo, 0, 1.00009, limits, &cancel).unwrap();
+            assert_eq!(family.step_mm, 1.0);
+            assert_eq!(family.z, 3.0);
+            assert_eq!(
+                family,
+                ContourFamily::generate(&topo, 0, 1.00009, limits, &cancel).unwrap()
+            );
+            assert_eq!(family.levels[0].contours.len(), if hole { 2 } else { 1 });
+            assert_eq!(
+                family.levels[0]
+                    .contours
+                    .iter()
+                    .filter(|c| c.kind == ContourKind::Hole)
+                    .count(),
+                if hole { 1 } else { 0 }
+            );
+            assert!(
+                family.levels[0]
+                    .contours
+                    .iter()
+                    .any(|c| c.kind == ContourKind::Outer && c.admissible)
+            );
+            if !hole {
+                assert_eq!(family.levels.len(), 5);
+                assert!(
+                    family
+                        .levels
+                        .iter()
+                        .all(|l| l.contours.len() == 1 && l.contours[0].admissible)
+                );
+                for (i, l) in family.levels.iter().enumerate() {
+                    assert!((l.distance_mm - (0.001 + i as f64)).abs() < 1e-12);
+                    let c = &l.contours[0];
+                    assert_eq!((c.component, c.level, c.index), (0, i, 0));
+                    assert_eq!(c.points.len(), 4);
+                    let min = c.points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+                    let max = c
+                        .points
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    assert!((min - l.distance_mm).abs() < 1e-9);
+                    assert!((max - (10.0 - l.distance_mm)).abs() < 1e-9);
+                }
+            }
+            assert!(ContourFamily::generate(&topo, 0, 0.0, limits, &cancel).is_err());
+            assert!(ContourFamily::generate(&topo, 0, f64::NAN, limits, &cancel).is_err());
+            assert!(ContourFamily::generate(&topo, 0, 0.00001, limits, &cancel).is_err());
+            assert!(
+                ContourFamily::generate(
+                    &topo,
+                    0,
+                    1.0,
+                    ContourLimits {
+                        levels: 0,
+                        ..limits
+                    },
+                    &cancel
+                )
+                .is_err()
+            );
+            assert!(
+                ContourFamily::generate(
+                    &topo,
+                    0,
+                    1.0,
+                    ContourLimits {
+                        vertices: 3,
+                        ..limits
+                    },
+                    &cancel
+                )
+                .is_err()
+            );
+            assert!(
+                ContourFamily::generate(
+                    &topo,
+                    0,
+                    1.0,
+                    ContourLimits {
+                        row_checks: 0,
+                        ..limits
+                    },
+                    &cancel
+                )
+                .is_err()
+            );
+            assert!(ContourFamily::generate(&topo, 1, 1.0, limits, &cancel).is_err());
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert!(FieldPlan::new(spec, 4096, &cancel).is_err());
+    }
+
+    #[test]
+    fn d6_contours_split_and_preserve_component_identity() {
+        use super::super::{
+            contours::{ContourFamily, ContourKind, ContourLimits},
+            regions::AdmissibleRows,
+            topology::{ExteriorSpec, Topology},
+        };
+        let cancel = AtomicBool::new(false);
+        let spec = FieldSpec {
+            min: [0.0; 2],
+            max: [14.0, 10.0],
+            max_step: 1.0,
+            diameter: 0.2,
+            allowance: 0.0,
+        };
+        let field = FieldPlan::new(spec, 4096, &cancel)
+            .unwrap()
+            .sample(&cancel, |q| {
+                let x = q.x_model;
+                let y = q.y_model;
+                let admitted = ((2.0..6.0).contains(&x) || (8.0..12.0).contains(&x))
+                    && (2.0..8.0).contains(&y)
+                    || (6.0..8.0).contains(&x) && (4.0..5.0).contains(&y)
+                    || x < 1.0 && y < 1.0;
+                Ok((!admitted).then_some(4.0))
+            })
+            .unwrap();
+        let rows = AdmissibleRows::extract(&field, 3.0, 4096, &cancel).unwrap();
+        let topo = Topology::classify(
+            &rows,
+            ExteriorSpec {
+                min: [2.0; 2],
+                max: [12.0, 8.0],
+                clearance: 0.1,
+            },
+            4096,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(topo.components().len(), 2);
+        let limits = ContourLimits {
+            levels: 100,
+            vertices: 100_000,
+            row_checks: 100_000,
+        };
+        let family = ContourFamily::generate(&topo, 1, 0.75, limits, &cancel).unwrap();
+        assert_eq!(
+            family.levels[0]
+                .contours
+                .iter()
+                .filter(|c| c.kind == ContourKind::Outer)
+                .count(),
+            1
+        );
+        assert_eq!(
+            family.levels[1]
+                .contours
+                .iter()
+                .filter(|c| c.kind == ContourKind::Outer)
+                .count(),
+            2
+        );
+        assert!(
+            family.levels[1]
+                .contours
+                .iter()
+                .all(|c| c.component == 1 && c.level == 1 && c.admissible)
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(ContourFamily::generate(&topo, 1, 0.75, limits, &cancel).is_err());
+    }
+
+    #[test]
     fn d6_regions_preserve_every_mask_and_maximal_intervals() {
         use super::super::regions::{AdmissibleRows, Run};
 
