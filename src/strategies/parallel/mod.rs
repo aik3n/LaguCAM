@@ -9,7 +9,10 @@ use self::params::ParallelTestParameters as Parameters;
 use self::result::{ParallelCalculationReport, ParallelResultDetails, ParallelTimings};
 use crate::project::operations::AreaXY;
 use crate::{
-    cam_geometry_cache::{CachedSource, GeometryCache, prepare_bvh, take_matching_source},
+    cam_geometry_cache::{
+        CachedSource, GeometryCache, grid_cache_fits, prepare_bvh, prepare_zgrid,
+        take_matching_source,
+    },
     cam_results::CamResult,
     project::cam_provenance::CamProvenance,
     stl::Bounds,
@@ -22,7 +25,7 @@ use cam_libre_visor::cam_geometry::{
     contact_solver::{ContactQuery, ContactSolver, CutterGeometry},
     service::ContactEngineLimits,
     stl::{BuildControl, GeometryAffine},
-    zgrid::{Grid, GridContactStats, GridSource, PhaseBank},
+    zgrid::{Grid, GridContactStats, PhaseBank},
 };
 #[cfg(test)]
 use cam_libre_visor::toolpath::RasterPattern;
@@ -847,12 +850,7 @@ fn compute_zgrid(
     if let Some((stamp, slot)) = cache.as_mut() {
         if slot.as_ref().is_some_and(|entry| {
             !entry.provenance.same_target_geometry(stamp)
-                || match &entry.source {
-                    CachedSource::Grid(source) => {
-                        source.grid().bytes() > grid_estimate || source.check_source().is_err()
-                    }
-                    CachedSource::Bvh(..) => true,
-                }
+                || !grid_cache_fits(&entry.source, grid_estimate)
         }) {
             **slot = None;
         }
@@ -868,34 +866,18 @@ fn compute_zgrid(
         .and_then(|b| b.checked_sub(workspace))
         .ok_or("Presupuesto Z-grid excedido")?;
     let cached = cache.as_mut().and_then(|(stamp, slot)| {
-        let entry = slot.take()?;
-        if !entry.provenance.same_target_geometry(stamp) || !stamp.source_samples_current() {
-            return None;
-        }
-        match entry.source {
-            CachedSource::Grid(source)
-                if source.grid().bytes() <= grid_budget && source.check_source().is_ok() =>
-            {
-                Some(source)
-            }
-            _ => None,
-        }
+        let source = take_matching_source(slot, stamp)?;
+        stamp.source_samples_current().then_some(source)
     });
-    let hit = cached.is_some();
-    let source = if let Some(entry) = cached {
-        entry
-    } else if requested <= 1 {
-        GridSource::open(path, step, grid_budget, affine, cancelled)?
-    } else {
-        GridSource::open_with_workers(path, step, grid_budget, affine, cancelled, requested)?
-    };
-    let cache_diagnostics = format!(
-        "[ZGRID CACHE] cache={} grid_bytes={}",
-        if hit { "hit" } else { "miss" },
-        source.grid().bytes()
-    );
-    eprintln!("{cache_diagnostics}");
-    crate::diagnostics::record(&cache_diagnostics);
+    let (source, hit, cache_diagnostics) = prepare_zgrid(
+        path,
+        step,
+        grid_budget,
+        affine,
+        cancelled,
+        requested,
+        cached,
+    )?;
     if source.source_len() != expected_size || source.triangles() != expected_triangles as usize {
         return Err("El STL no coincide con el modelo abierto".into());
     }

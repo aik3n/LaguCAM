@@ -7,7 +7,9 @@ use super::{
 use crate::strategies::StrategyResultDetails;
 use crate::{
     cam_execution::CamJob,
-    cam_geometry_cache::{CachedSource, GeometryCache, prepare_bvh, take_matching_source},
+    cam_geometry_cache::{
+        CachedSource, GeometryCache, prepare_bvh, prepare_zgrid, take_matching_source,
+    },
     cam_results::CamResult,
     cam_session::CamSession,
     project::{Project, cam_provenance::CamProvenance},
@@ -17,7 +19,6 @@ use cam_libre_visor::{
     cam_contract::CuttingConditions,
     cam_geometry::{
         contact_solver::CutterGeometry, service::ContactEngineLimits, stl::GeometryAffine,
-        zgrid::GridSource,
     },
 };
 use std::{
@@ -152,14 +153,7 @@ fn calculate(
             .checked_sub(16 * MIB)
             .ok_or("Presupuesto Z-grid insuficiente")?;
         let grid_budget = available / 2;
-        let source = match cached {
-            Some(CachedSource::Grid(source))
-                if source.grid().bytes() <= grid_budget && source.check_source().is_ok() =>
-            {
-                source
-            }
-            _ => GridSource::open(path, step, grid_budget, affine, cancel)?,
-        };
+        let (source, _, _) = prepare_zgrid(path, step, grid_budget, affine, cancel, 1, cached)?;
         if source.source_len() != size || source.triangles() != triangles {
             return Err("El STL no coincide con el modelo abierto".into());
         }

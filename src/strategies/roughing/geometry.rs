@@ -499,6 +499,58 @@ mod tests {
         assert!(compute_bvh(&mut solver, &work, &cancel, None).is_err());
     }
     #[test]
+    fn shared_zgrid_preparation_reuses_grid_and_preserves_roughing_result() {
+        use crate::cam_geometry_cache::{CachedSource, grid_cache_fits, prepare_zgrid};
+        let file = strip();
+        let cancel = AtomicBool::new(false);
+        let grid_budget = 16 * 1024 * 1024;
+        let kernel_budget = 32 * 1024 * 1024;
+        let (source, hit, diagnostics) =
+            prepare_zgrid(&file.0, 0.25, grid_budget, None, &cancel, 1, None).unwrap();
+        assert!(!hit);
+        assert!(diagnostics.contains("cache=miss"));
+        let work = RoughingWorkPlan::new(params(), isize::MAX as usize, &cancel).unwrap();
+        let cold = compute_zgrid(source.grid(), &work, kernel_budget, &cancel, None).unwrap();
+        let bytes = source.grid().bytes();
+        assert!(bytes > 0);
+        let cached = CachedSource::Grid(source);
+        assert!(grid_cache_fits(&cached, grid_budget));
+        assert!(!grid_cache_fits(&cached, bytes - 1));
+        let (source, hit, diagnostics) =
+            prepare_zgrid(&file.0, 0.25, grid_budget, None, &cancel, 2, Some(cached)).unwrap();
+        assert!(hit);
+        assert!(diagnostics.contains("cache=hit"));
+        assert_eq!(source.grid().bytes(), bytes);
+        let warm = compute_zgrid(source.grid(), &work, kernel_budget, &cancel, None).unwrap();
+        assert_eq!(cold.path, warm.path);
+        assert_eq!(cold.validation, warm.validation);
+        assert_eq!(cold.skipped_interior, warm.skipped_interior);
+        let (fresh, hit, diagnostics) =
+            prepare_zgrid(&file.0, 0.25, grid_budget, None, &cancel, 2, None).unwrap();
+        assert!(!hit);
+        assert!(diagnostics.contains("cache=miss"));
+        let parallel = compute_zgrid(fresh.grid(), &work, kernel_budget, &cancel, None).unwrap();
+        assert_eq!(cold.path, parallel.path);
+        assert_eq!(cold.validation, parallel.validation);
+        assert_eq!(cold.skipped_interior, parallel.skipped_interior);
+        drop(fresh);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            prepare_zgrid(
+                &file.0,
+                0.25,
+                grid_budget,
+                None,
+                &cancel,
+                1,
+                Some(CachedSource::Grid(source)),
+            )
+            .is_err()
+        );
+        assert!(prepare_zgrid(&file.0, 0.25, grid_budget, None, &cancel, 1, None).is_err());
+    }
+
+    #[test]
     fn real_zgrid_strip_blocks_crossing_and_stays_within_bvh_cuts() {
         use cam_libre_visor::cam_geometry::zgrid::GridSource;
         let file = strip();
