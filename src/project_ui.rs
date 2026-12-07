@@ -201,11 +201,44 @@ pub fn operation_commands(
     command
 }
 
+#[derive(Clone, Copy)]
+pub enum OperationEditorRequest {
+    Edit(usize),
+    Delete(usize),
+}
+
 #[derive(Default)]
 pub struct OperationTreeActions {
-    pub edit: Option<usize>,
+    pub edit: Option<OperationEditorRequest>,
     pub report: Option<usize>,
     pub move_operation: Option<(usize, usize)>,
+}
+
+// Una copia es una operacion nueva al final de la lista, nunca un resultado CAM.
+fn duplicate_operation(project: &mut Project, index: usize) -> Option<usize> {
+    if project.operations.items.len() >= 32 {
+        return None;
+    }
+    let mut copy = project.operations.items.get(index)?.clone();
+    let base = format!("{} (copia)", copy.name);
+    copy.name = base.clone();
+    let mut serial = 2;
+    while project
+        .operations
+        .items
+        .iter()
+        .any(|op| op.name == copy.name)
+    {
+        copy.name = format!("{base} {serial}");
+        serial += 1;
+    }
+    // Evitar incorporar inadvertidamente otro mecanizado al conjunto activo.
+    copy.active = false;
+    copy.status = OperationStatus::NotCalculated;
+    copy.toolpath_id = None;
+    let index = project.operations.items.len();
+    project.operations.items.push(copy);
+    Some(index)
 }
 
 pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
@@ -346,13 +379,23 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                         false,
                     )
                     .show_header(ui, |ui| {
-                        group_selected = icon_selectable_label(
+                        let response = icon_selectable_label(
                             ui,
                             project.selection == Selection::Operations,
                             "Operaciones",
                             TreeIcon::Operations,
-                        )
-                        .clicked();
+                        );
+                        group_selected = response.clicked();
+                        response.context_menu(|ui| {
+                            if ui.add_enabled(
+                                project.model.is_some() && project.operations.items.len() < 32,
+                                egui::Button::new("Crear operación"),
+                            ).clicked() && let Ok(index) = project.operations.add_new() {
+                                project.selection = Selection::Operation(index);
+                                actions.edit = Some(OperationEditorRequest::Edit(index));
+                                ui.close();
+                            }
+                        });
                     });
                 if group_selected {
                     project.selection = Selection::Operations;
@@ -361,6 +404,8 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                     if project.operations.items.is_empty() {
                         ui.label("(vacía)");
                     }
+                    let can_duplicate = project.model.is_some() && project.operations.items.len() < 32;
+                    let mut duplicate = None;
                     for (i, op) in project.operations.items.iter_mut().enumerate() {
                         let row = egui::Frame::NONE.show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -404,9 +449,23 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                     project.selection = Selection::Operation(i);
                                 }
                                 if response.double_clicked() {
-                                    actions.edit = Some(i);
+                                    actions.edit = Some(OperationEditorRequest::Edit(i));
                                 }
                                 response.context_menu(|ui| {
+                                    if ui.button("Propiedades").clicked() {
+                                        project.selection = Selection::Operation(i);
+                                        actions.edit = Some(OperationEditorRequest::Edit(i));
+                                        ui.close();
+                                    }
+                                    if ui.add_enabled(can_duplicate, egui::Button::new("Duplicar")).clicked() {
+                                        duplicate = Some(i);
+                                        ui.close();
+                                    }
+                                    if ui.button("Eliminar").clicked() {
+                                        actions.edit = Some(OperationEditorRequest::Delete(i));
+                                        ui.close();
+                                    }
+                                    ui.separator();
                                     if ui.add_enabled(
                                         matches!(op.status, crate::project::operations::OperationStatus::Ready | crate::project::operations::OperationStatus::Error),
                                         egui::Button::new("Ver resumen de calculo"),
@@ -441,24 +500,60 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                             actions.move_operation = Some((source.0, i));
                         }
                     }
-                    // La accion de crear siempre queda debajo de las operaciones existentes.
-                    let count = project.operations.items.len();
-                    if ui
-                        .add_enabled(
-                            project.model.is_some() && count < 32,
-                            egui::Button::new("+ Nueva operación"),
-                        )
-                        .double_clicked()
-                        && let Ok(index) = project.operations.add_new()
+                    if let Some(source) = duplicate
+                        && let Some(index) = duplicate_operation(project, source)
                     {
                         project.selection = Selection::Operation(index);
-                        actions.edit = Some(index);
                     }
                 });
             });
         });
     });
     actions
+}
+
+#[cfg(test)]
+mod operation_tree_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_is_new_inactive_operation_without_calculated_result() {
+        let mut project = Project::default();
+        let index = project.operations.add_new().unwrap();
+        let original = &mut project.operations.items[index];
+        original.name = "Desbaste".into();
+        original.active = true;
+        original.visible = false;
+        original.status = OperationStatus::Ready;
+        original.toolpath_id = Some(42);
+        original.tool_number = Some(3);
+        let original = original.clone();
+        let copy_index = duplicate_operation(&mut project, index).unwrap();
+        assert_eq!(copy_index, 1);
+        let copy = &project.operations.items[copy_index];
+        assert_eq!(copy.name, "Desbaste (copia)");
+        assert_eq!(copy.kind, original.kind);
+        assert_eq!(copy.area, original.area);
+        assert_eq!(copy.conditions, original.conditions);
+        assert_eq!(copy.tool_id, original.tool_id);
+        assert_eq!(copy.tool_number, original.tool_number);
+        assert_eq!(copy.visible, original.visible);
+        assert!(!copy.active);
+        assert_eq!(copy.status, OperationStatus::NotCalculated);
+        assert_eq!(copy.toolpath_id, None);
+        assert_eq!(project.operations.items[index].toolpath_id, Some(42));
+        assert!(project.operations.items[index].active);
+        let next = duplicate_operation(&mut project, index).unwrap();
+        assert_ne!(
+            project.operations.items[next].name,
+            project.operations.items[copy_index].name
+        );
+        assert!(duplicate_operation(&mut project, usize::MAX).is_none());
+        while project.operations.items.len() < 32 {
+            project.operations.add_new().unwrap();
+        }
+        assert!(duplicate_operation(&mut project, index).is_none());
+    }
 }
 
 pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) -> bool {

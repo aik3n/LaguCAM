@@ -210,6 +210,14 @@ impl OperationEditor {
         }
     }
 
+    /// El menu contextual usa la misma confirmacion y borrado del editor.
+    pub fn open_delete_confirmation(&mut self, index: usize, project: &Project) {
+        if project.operations.items.get(index).is_some() {
+            self.open_editor(index, project);
+            self.confirm_delete_operation = true;
+        }
+    }
+
     /// Remapea exclusivamente el editor; App remapea la sesion CAM.
     pub fn operation_moved(&mut self, from: usize, to: usize) {
         use crate::project::operations::remap_index_after_move as remap;

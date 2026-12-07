@@ -187,7 +187,7 @@ pub struct PanelLayout {
     dirty: bool,
     window_generation: u32,
     dragging: Option<DockDrag>,
-    edit_operation: Option<usize>,
+    edit_operation: Option<project_ui::OperationEditorRequest>,
     report_operation: Option<usize>,
     move_operation: Option<(usize, usize)>,
     operation_command: Option<project_ui::OperationCommand>,
@@ -215,7 +215,7 @@ impl PanelLayout {
         }
     }
 
-    pub fn take_edit_operation(&mut self) -> Option<usize> {
+    pub fn take_edit_operation(&mut self) -> Option<project_ui::OperationEditorRequest> {
         self.edit_operation.take()
     }
 

@@ -2223,8 +2223,21 @@ impl eframe::App for App {
                 self.message = format!("ERROR: {error}");
             }
         }
-        if let Some(index) = self.panels.take_edit_operation() {
-            self.operation_editor.open_editor(index, &self.project);
+        if let Some(request) = self.panels.take_edit_operation() {
+            match request {
+                project_ui::OperationEditorRequest::Edit(index) => {
+                    self.operation_editor.open_editor(index, &self.project);
+                }
+                project_ui::OperationEditorRequest::Delete(index) => {
+                    if self.cam.calculation_running() || self.batch_calculation.is_some() {
+                        self.message =
+                            "ERROR: Espera a que termine el cálculo CAM antes de eliminar".into();
+                    } else {
+                        self.operation_editor
+                            .open_delete_confirmation(index, &self.project);
+                    }
+                }
+            }
         }
         self.operation_editor.show_editor(
             &mut self.cam,
