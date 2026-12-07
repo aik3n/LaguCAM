@@ -6,6 +6,8 @@ pub(crate) mod editor;
 #[cfg(test)]
 mod fixtures;
 mod geometry;
+#[cfg(test)]
+mod integration;
 pub(crate) mod job;
 mod layers;
 #[cfg(test)]
