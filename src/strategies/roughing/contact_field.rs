@@ -1249,6 +1249,330 @@ mod tests {
     }
 
     #[test]
+    fn d6_integrated_levels_order_rejection_and_material_replay() {
+        use super::super::{
+            contour_graph::GraphLimits,
+            contour_links::{Direction, LinkLimits},
+            contours::ContourLimits,
+            entry::{DirectPolicy, DirectSpec, SkipReason},
+            helix_entry::HelixDirection,
+            interior_access::AccessLimits,
+            interior_pocket::{EntryKind, PocketLimits, PocketSpec, ProgressiveSpec},
+            layers::LevelPlan,
+            level_integration::{BatchKind, IntegratedLevels, IntegrationLimits, Issue},
+            material::MaterialLayer,
+            polygons::{PolygonFrame, PolygonSet},
+            residuals::ResidualLimits,
+            topology::ExteriorSpec,
+        };
+        let cancel = AtomicBool::new(false);
+        let field = FieldPlan::new(
+            FieldSpec {
+                min: [0.0; 2],
+                max: [16.0; 2],
+                max_step: 1.0,
+                diameter: 1.0,
+                allowance: 0.0,
+            },
+            16384,
+            &cancel,
+        )
+        .unwrap()
+        .sample(&cancel, |q| {
+            let (x, y) = (q.x_model, q.y_model);
+            let ring = (4.0..10.0).contains(&x)
+                && (4.0..10.0).contains(&y)
+                && !((5.0..9.0).contains(&x) && (5.0..9.0).contains(&y));
+            Ok(ring.then_some(6.0))
+        })
+        .unwrap();
+        let levels = LevelPlan::new(5.0, 1.0, 2.0, 2, &cancel).unwrap();
+        let frame = PolygonFrame::new([0.0; 2]).unwrap();
+        let initial: Vec<_> = levels
+            .iter()
+            .map(|z| {
+                MaterialLayer::initial(
+                    z,
+                    [3.0, 3.0, 13.0, 13.0],
+                    &PolygonSet::empty(frame),
+                    100_000,
+                    &cancel,
+                )
+                .unwrap()
+            })
+            .collect();
+        let exterior = ExteriorSpec {
+            min: [3.0; 2],
+            max: [13.0; 2],
+            clearance: 0.5,
+        };
+        let spec = PocketSpec {
+            policy: DirectPolicy::Yes,
+            progressive: ProgressiveSpec::Helix {
+                radius_mm: 5.0,
+                pitch_mm: 1.0,
+                max_chord_error_mm: 0.01,
+                direction: HelixDirection::Counterclockwise,
+            },
+            direct: DirectSpec {
+                start_z: 999.0,
+                max_stepdown_mm: 2.0,
+                cutting_feed_mm_min: 1000.0,
+                feed_percent: 25.0,
+            },
+            radius: 0.5,
+            stepover: 2.0,
+            max_strip: 0.25,
+            max_link_mm: 10.0,
+            direction: Direction::AsGenerated,
+        };
+        let limits = IntegrationLimits {
+            rows_bytes: 16384,
+            topology_bytes: 16384,
+            access: AccessLimits {
+                candidates: 1000,
+                row_checks: 100_000,
+                vertices: 100_000,
+            },
+            pocket: PocketLimits {
+                contours: ContourLimits {
+                    levels: 100,
+                    vertices: 100_000,
+                    row_checks: 100_000,
+                },
+                graph: GraphLimits {
+                    nodes: 1000,
+                    edges: 1000,
+                    vertices: 100_000,
+                    pair_checks: 10000,
+                },
+                links: LinkLimits {
+                    segments: 10000,
+                    candidates: 10000,
+                    row_checks: 100_000,
+                },
+                segments: 10000,
+                candidates: 10000,
+                row_checks: 100_000,
+                vertices: 100_000,
+            },
+            residual: ResidualLimits {
+                vertices: 100_000,
+                candidates: 10000,
+                strokes: 10000,
+                row_checks: 100_000,
+            },
+            levels: 2,
+            batches: 10000,
+            moves: 10000,
+            issues: 10000,
+            replay: 100_000,
+            retained_vertices: 200_000,
+        };
+        let mut order = Vec::new();
+        // Aprobacion SINTETICA: no simula accesos de una maquina real.
+        let result = IntegratedLevels::plan(
+            &field,
+            levels,
+            &initial,
+            exterior,
+            spec,
+            limits,
+            |_, _, _| Ok(None),
+            |previous, layer, batch| {
+                let phase = match batch.kind {
+                    BatchKind::ExteriorContour => 0,
+                    BatchKind::ExteriorResidual => 1,
+                    BatchKind::Interior(_) => 2,
+                };
+                order.push((previous.len(), phase));
+                if previous.len() == 1 {
+                    assert!(!previous[0].material.removed().paths().is_empty());
+                }
+                if phase == 2 {
+                    assert!(layer.removed().paths().is_empty());
+                    assert_eq!(batch.start[2], if previous.is_empty() { 5.0 } else { 3.0 });
+                }
+                Ok(phase == 2)
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(result.levels.len(), 2);
+        assert!(order.windows(2).all(|w| w[0] <= w[1]));
+        assert!(order.iter().any(|&(_, p)| p == 0));
+        assert!(order.iter().any(|&(_, p)| p == 1));
+        for (i, level) in result.levels.iter().enumerate() {
+            assert_eq!(level.batches.len(), 1);
+            assert_eq!(
+                level.batches[0].kind,
+                BatchKind::Interior(EntryKind::Direct)
+            );
+            assert!(level.issues.iter().any(|x| matches!(
+                x,
+                Issue::RejectedBatch {
+                    kind: BatchKind::ExteriorContour,
+                    ..
+                }
+            )));
+            assert!(level.material.removed().area_mm2() > 0.0);
+            assert!(!level.material.removed().contains_sample(3.5, 3.5));
+            let mut replay = initial[i].clone();
+            for source in &result.levels[i..] {
+                for batch in &source.batches {
+                    for m in &batch.moves {
+                        replay
+                            .apply_verified_segment(
+                                m.from,
+                                m.to,
+                                spec.radius,
+                                spec.max_strip,
+                                limits.pocket.vertices,
+                                &cancel,
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+            assert_eq!(replay, level.material);
+            assert!(initial[i].removed().paths().is_empty());
+        }
+        // Un rechazo de todos los grupos conserva el material completo.
+        let rejected = IntegratedLevels::plan(
+            &field,
+            levels,
+            &initial,
+            exterior,
+            spec,
+            limits,
+            |_, _, _| Ok(None),
+            |_, _, _| Ok(false),
+            &cancel,
+        )
+        .unwrap();
+        for (i, level) in rejected.levels.iter().enumerate() {
+            assert_eq!(level.material, initial[i]);
+            assert!(level.batches.is_empty());
+        }
+        let skipped = IntegratedLevels::plan(
+            &field,
+            levels,
+            &initial,
+            exterior,
+            PocketSpec {
+                policy: DirectPolicy::No,
+                ..spec
+            },
+            limits,
+            |_, _, _| Ok(None),
+            |_, _, _| Ok(false),
+            &cancel,
+        )
+        .unwrap();
+        for (i, level) in skipped.levels.iter().enumerate() {
+            assert_eq!(level.material, initial[i]);
+            assert!(level.issues.iter().any(|x| matches!(
+                x,
+                Issue::SkippedInterior {
+                    reason: SkipReason::ProgressiveUnavailable,
+                    ..
+                }
+            )));
+        }
+        // Un testigo externo de acceso libre tiene prioridad sobre la politica.
+        // Este testigo es sintetico; no se deduce de clear_at_section.
+        let free = IntegratedLevels::plan(
+            &field,
+            levels,
+            &initial,
+            exterior,
+            PocketSpec {
+                policy: DirectPolicy::No,
+                ..spec
+            },
+            limits,
+            |_, _, region| Ok(region.candidates.first().map(|c| c.xy)),
+            |_, _, b| Ok(matches!(b.kind, BatchKind::Interior(_))),
+            &cancel,
+        )
+        .unwrap();
+        for level in &free.levels {
+            assert_eq!(level.batches.len(), 1);
+            assert_eq!(level.batches[0].kind, BatchKind::Interior(EntryKind::Free));
+            assert_eq!(level.batches[0].start[2], level.material.z());
+        }
+        // Los limites/errores no se convierten en omision ni publicacion parcial.
+        for short in [
+            IntegrationLimits {
+                levels: 1,
+                ..limits
+            },
+            IntegrationLimits {
+                batches: 0,
+                ..limits
+            },
+            IntegrationLimits { moves: 0, ..limits },
+            IntegrationLimits {
+                issues: 0,
+                ..limits
+            },
+            IntegrationLimits {
+                replay: 0,
+                ..limits
+            },
+            IntegrationLimits {
+                retained_vertices: 0,
+                ..limits
+            },
+        ] {
+            assert!(
+                IntegratedLevels::plan(
+                    &field,
+                    levels,
+                    &initial,
+                    exterior,
+                    spec,
+                    short,
+                    |_, _, _| Ok(None),
+                    |_, _, b| Ok(matches!(b.kind, BatchKind::Interior(_))),
+                    &cancel
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            IntegratedLevels::plan(
+                &field,
+                levels,
+                &initial,
+                exterior,
+                spec,
+                limits,
+                |_, _, _| Ok(None),
+                |_, _, _| Err("Error sintetico de acceso".into()),
+                &cancel
+            )
+            .is_err()
+        );
+        let stopped = AtomicBool::new(true);
+        assert!(
+            IntegratedLevels::plan(
+                &field,
+                levels,
+                &initial,
+                exterior,
+                spec,
+                limits,
+                |_, _, _| Ok(None),
+                |_, _, _| Ok(true),
+                &stopped
+            )
+            .is_err()
+        );
+        assert!(initial.iter().all(|l| l.removed().paths().is_empty()));
+    }
+
+    #[test]
     fn d6_interior_access_distinguishes_room_and_section_clearance() {
         use super::super::{
             contours::segment_admissible,

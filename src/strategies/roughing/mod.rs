@@ -38,6 +38,11 @@ mod interior_access;
 mod interior_pocket;
 pub(crate) mod job;
 mod layers;
+#[allow(
+    dead_code,
+    reason = "D6: integracion experimental aun sin adaptador operativo"
+)]
+mod level_integration;
 #[allow(dead_code, reason = "D6: material aun no conectado a las trayectorias")]
 mod material;
 #[cfg(test)]
