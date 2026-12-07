@@ -9,7 +9,7 @@ use self::params::ParallelTestParameters as Parameters;
 use self::result::{ParallelCalculationReport, ParallelResultDetails, ParallelTimings};
 use crate::project::operations::AreaXY;
 use crate::{
-    cam_geometry_cache::{CachedSource, GeometryCache},
+    cam_geometry_cache::{CachedSource, GeometryCache, prepare_bvh, take_matching_source},
     cam_results::CamResult,
     project::cam_provenance::CamProvenance,
     stl::Bounds,
@@ -455,35 +455,17 @@ fn compute_with_workers_cached(
     let prepare_start = std::time::Instant::now();
     let mut cache = cache;
     let cached = cache.as_mut().and_then(|(stamp, slot)| {
-        let entry = slot.take()?;
-        if !entry.provenance.same_target_geometry(stamp) || !stamp.source_samples_current() {
-            return None;
-        }
-        match entry.source {
-            CachedSource::Bvh(mut engine, mut report) => {
-                report.memory = engine.prepare_reuse(limits).ok()?;
-                Some((engine, report))
-            }
-            CachedSource::Grid(_) => None,
-        }
+        let source = take_matching_source(slot, stamp)?;
+        stamp.source_samples_current().then_some(source)
     });
-    let hit = cached.is_some();
-    let (engine, report) = if let Some(pair) = cached {
-        pair
-    } else {
-        match affine {
-            Some(matrix) => ContactSolver::open_stl_transformed(path, limits, cancelled, matrix),
-            None => ContactSolver::open_stl(path, limits, cancelled),
-        }
-        .map_err(|e| format!("Error preparando el motor geometrico: {e}"))?
-    };
+    let (engine, report, hit) = prepare_bvh(path, limits, affine, cancelled, cached)
+        .map_err(|e| format!("Error preparando el motor geometrico: {e}"))?;
+    // El preparador comun ya emite el diagnostico; conservarlo tambien en el informe CAM.
     let cache_diagnostics = format!(
         "[BVH CACHE] cache={} index_bytes={}",
         if hit { "hit" } else { "miss" },
         report.memory.index_capacity_bytes
     );
-    eprintln!("{cache_diagnostics}");
-    crate::diagnostics::record(&cache_diagnostics);
     if report.triangles != expected_triangles as usize {
         return Err("El numero de triangulos del STL no coincide con el modelo abierto".into());
     }

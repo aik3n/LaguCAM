@@ -413,6 +413,59 @@ mod tests {
         }
     }
     #[test]
+    fn shared_bvh_preparation_reuses_index_and_preserves_roughing_result() {
+        use crate::cam_geometry_cache::{CachedSource, prepare_bvh};
+        use cam_libre_visor::cam_geometry::service::ContactEngineError;
+        let file = strip();
+        let cancel = AtomicBool::new(false);
+        let limits = ContactEngineLimits {
+            max_triangles: 100,
+            max_accounted_bytes: 64 * 1024 * 1024,
+            cache_bytes: 8 * 1024 * 1024,
+        };
+        let (mut solver, report, hit) = prepare_bvh(&file.0, limits, None, &cancel, None).unwrap();
+        assert!(!hit);
+        let work = RoughingWorkPlan::new(params(), isize::MAX as usize, &cancel).unwrap();
+        let cold = compute_bvh(&mut solver, &work, &cancel, None).unwrap();
+        solver.release_read_cache();
+        let new_limits = ContactEngineLimits {
+            cache_bytes: 32 * 1024 * 1024,
+            ..limits
+        };
+        let (mut solver, reused_report, hit) = prepare_bvh(
+            &file.0,
+            new_limits,
+            None,
+            &cancel,
+            Some(CachedSource::Bvh(solver, report)),
+        )
+        .unwrap();
+        assert!(hit);
+        assert_eq!(report.triangles, reused_report.triangles);
+        assert_eq!(report.nodes, reused_report.nodes);
+        let warm = compute_bvh(&mut solver, &work, &cancel, None).unwrap();
+        assert_eq!(cold.path, warm.path);
+        assert_eq!(cold.validation, warm.validation);
+        assert_eq!(cold.skipped_interior, warm.skipped_interior);
+        solver.release_read_cache();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            prepare_bvh(
+                &file.0,
+                new_limits,
+                None,
+                &cancel,
+                Some(CachedSource::Bvh(solver, reused_report))
+            ),
+            Err(ContactEngineError::Cancelled)
+        ));
+        assert!(matches!(
+            prepare_bvh(&file.0, limits, None, &cancel, None),
+            Err(ContactEngineError::Cancelled)
+        ));
+    }
+
+    #[test]
     fn real_bvh_strip_blocks_crossing_between_samples() {
         let file = strip();
         let cancel = AtomicBool::new(false);

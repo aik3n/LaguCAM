@@ -7,7 +7,7 @@ use super::{
 use crate::strategies::StrategyResultDetails;
 use crate::{
     cam_execution::CamJob,
-    cam_geometry_cache::{CachedSource, GeometryCache},
+    cam_geometry_cache::{CachedSource, GeometryCache, prepare_bvh, take_matching_source},
     cam_results::CamResult,
     cam_session::CamSession,
     project::{Project, cam_provenance::CamProvenance},
@@ -16,9 +16,7 @@ use crate::{
 use cam_libre_visor::{
     cam_contract::CuttingConditions,
     cam_geometry::{
-        contact_solver::{ContactSolver, CutterGeometry},
-        service::ContactEngineLimits,
-        stl::GeometryAffine,
+        contact_solver::CutterGeometry, service::ContactEngineLimits, stl::GeometryAffine,
         zgrid::GridSource,
     },
 };
@@ -147,16 +145,14 @@ fn calculate(
     if cancel.load(Ordering::Relaxed) || !stamp.source_samples_current() {
         return Err("Calculo cancelado o STL cambiado".into());
     }
-    let cached = cache
-        .take()
-        .filter(|entry| entry.provenance.same_target_geometry(stamp));
+    let cached = take_matching_source(cache, stamp);
     let (plan, source) = if let Some(step) = step {
         // Reservar el buffer de lectura y repartir el resto entre rejilla y kernel.
         let available = budget
             .checked_sub(16 * MIB)
             .ok_or("Presupuesto Z-grid insuficiente")?;
         let grid_budget = available / 2;
-        let source = match cached.map(|entry| entry.source) {
+        let source = match cached {
             Some(CachedSource::Grid(source))
                 if source.grid().bytes() <= grid_budget && source.check_source().is_ok() =>
             {
@@ -181,24 +177,8 @@ fn calculate(
             max_accounted_bytes: budget,
             cache_bytes: 8 * MIB,
         };
-        let reused = match cached.map(|entry| entry.source) {
-            Some(CachedSource::Bvh(mut solver, mut report)) => match solver.prepare_reuse(limits) {
-                Ok(memory) => {
-                    report.memory = memory;
-                    Some((solver, report))
-                }
-                Err(_) => None,
-            },
-            _ => None,
-        };
-        let (mut solver, report) = match reused {
-            Some(pair) => pair,
-            None => match affine {
-                Some(matrix) => ContactSolver::open_stl_transformed(path, limits, cancel, matrix),
-                None => ContactSolver::open_stl(path, limits, cancel),
-            }
-            .map_err(|e| e.to_string())?,
-        };
+        let (mut solver, report, _) =
+            prepare_bvh(path, limits, affine, cancel, cached).map_err(|e| e.to_string())?;
         if report.triangles != triangles {
             return Err("El STL no coincide con el modelo abierto".into());
         }
