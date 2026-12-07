@@ -799,8 +799,39 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                     "Posición relativa al origen del bruto ({})",
                     units.symbol()
                 ));
-                changed |= vector_length(ui, &mut candidate.offset, units);
-                ui.label(format!("Dimensiones ({})", units.symbol()));
+                ui.horizontal(|ui| {
+                    for (i, label) in ["X", "Y", "Z"].iter().enumerate() {
+                        ui.label(*label);
+                        if units
+                            .drag_mm(ui, &mut candidate.offset[i], 0.1, None)
+                            .changed()
+                        {
+                            if i == 2 {
+                                candidate.offset[2] = crate::project::obstacle::Obstacle::edited_z(
+                                    candidate.offset[2],
+                                );
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+                if obstacle.offset[2] < 0.0 {
+                    ui.colored_label(egui::Color32::YELLOW, "Z negativa de un proyecto anterior. Edita Z para ajustarla a 0 o más. Una copia tendrá Z = 0.");
+                }
+                ui.horizontal(|ui| {
+                    ui.label(format!("Dimensiones ({})", units.symbol()));
+                    if crate::icons::button(
+                        ui,
+                        crate::icons::ARROW_LEFT_RIGHT,
+                        true,
+                        "Intercambiar dimensiones X e Y (origen fijo)",
+                    )
+                    .clicked()
+                    {
+                        candidate.swap_xy_dimensions();
+                        changed = true;
+                    }
+                });
                 changed |= vector_length(ui, &mut candidate.size, units);
                 if changed {
                     let validation = candidate.validate().and_then(|()| {

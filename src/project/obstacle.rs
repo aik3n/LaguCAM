@@ -24,10 +24,31 @@ impl Obstacle {
         }
     }
 
+    /// Limite de una nueva cota Z introducida por el usuario.
+    /// No modifica ni invalida las cotas legadas al cargar o representar.
+    pub fn edited_z(value: f64) -> f64 {
+        if value.is_finite() {
+            value.max(0.0)
+        } else {
+            value
+        }
+    }
+
+    /// Intercambia solo las dimensiones horizontales, sin mover el origen.
+    pub fn swap_xy_dimensions(&mut self) {
+        self.size.swap(0, 1);
+    }
+
     pub fn duplicate(&self) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name: format!("{} (copia)", self.name),
+            // Una copia es un obstaculo nuevo: no hereda una Z negativa legada.
+            offset: [
+                self.offset[0],
+                self.offset[1],
+                Self::edited_z(self.offset[2]),
+            ],
             ..self.clone()
         }
     }
@@ -101,6 +122,37 @@ mod tests {
             o.bounds([20.0, 10.0, 5.0]).unwrap(),
             ([5.0, 35.0, 3.0], [15.0, 55.0, 8.0])
         );
+    }
+
+    #[test]
+    fn z_edit_floor_preserves_legacy_geometry_until_an_edit() {
+        let mut o = Obstacle::new("Tope".into());
+        o.offset = [-2.0, -4.0, -3.0];
+        assert!(o.validate().is_ok());
+        assert_eq!(o.bounds([0.0; 3]).unwrap().0, [-2.0, -4.0, -3.0]);
+        assert_eq!(Obstacle::edited_z(-1.5), 0.0);
+        assert_eq!(Obstacle::edited_z(0.0), 0.0);
+        assert_eq!(Obstacle::edited_z(2.5), 2.5);
+        assert!(Obstacle::edited_z(f64::NAN).is_nan());
+        let copy = o.duplicate();
+        assert_eq!(copy.offset, [-2.0, -4.0, 0.0]);
+        assert_eq!(o.offset, [-2.0, -4.0, -3.0]);
+        o.offset[2] = Obstacle::edited_z(o.offset[2]);
+        assert_eq!(o.offset, [-2.0, -4.0, 0.0]);
+    }
+
+    #[test]
+    fn swapping_xy_dimensions_keeps_origin_and_height() {
+        let mut o = Obstacle::new("Tope".into());
+        o.offset = [-12.5, 6.0, 3.0];
+        o.size = [70.0, 20.0, 15.0];
+        let original = o.clone();
+        o.swap_xy_dimensions();
+        assert_eq!(o.offset, original.offset);
+        assert_eq!(o.size, [20.0, 70.0, 15.0]);
+        assert!(o.validate().is_ok());
+        o.swap_xy_dimensions();
+        assert_eq!(o, original);
     }
 
     #[test]

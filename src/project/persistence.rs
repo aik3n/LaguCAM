@@ -789,6 +789,16 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.obstacles, project.obstacles);
         assert_ne!(ProjectState::capture(&project), legacy.state);
+        // Cotas Z negativas de proyectos anteriores: conservar sin migracion silenciosa.
+        let mut old = doc.clone();
+        old.state.obstacles[0].offset[2] = -3.0;
+        write_project(&file, &old).unwrap();
+        let reloaded = read_project(&file)
+            .unwrap()
+            .state
+            .restore(String::new(), None)
+            .unwrap();
+        assert_eq!(reloaded.obstacles[0].offset[2], -3.0);
         let mut invalid = doc.clone();
         invalid
             .state

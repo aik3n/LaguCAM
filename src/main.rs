@@ -1652,6 +1652,7 @@ impl App {
             bindings.orbit,
             response.hovered() && !over_projection_control && !over_nav_cube,
             gizmo_enabled,
+            self.options.gizmo_snap(),
         );
         if !gizmo_blocks_navigation
             && bindings.orbit_pressed(ui.ctx())

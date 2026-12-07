@@ -132,8 +132,24 @@ impl Handles {
     }
 }
 
+/// Resuelve el eje respecto al origen del bruto, nunca al comienzo de la cuadricula del arrastre.
+fn edited_axis(original: f64, delta: f64, axis: usize, snap: crate::options::GizmoSnap) -> f64 {
+    let value = original + delta;
+    let value = match snap.step_mm() {
+        Some(step) => (value / step).round() * step,
+        None => value,
+    };
+    if axis == 2 {
+        crate::project::obstacle::Obstacle::edited_z(value)
+    } else {
+        value
+    }
+}
+
 struct Drag {
     session: u64,
+    snap: crate::options::GizmoSnap,
+    moved: bool,
     id: String,
     axis_index: usize,
     axis: Axis,
@@ -176,6 +192,7 @@ impl ObstacleGizmo {
         button: egui::PointerButton,
         can_start: bool,
         enabled: bool,
+        snap: crate::options::GizmoSnap,
     ) -> bool {
         let (pressed, down, released, pointer) = ui.ctx().input(|i| {
             (
@@ -223,6 +240,8 @@ impl ObstacleGizmo {
             let obstacle = &project.obstacles[index];
             self.drag = Some(Drag {
                 session: project.model_session,
+                snap,
+                moved: false,
                 id: obstacle.id.clone(),
                 axis_index,
                 axis,
@@ -248,7 +267,15 @@ impl ObstacleGizmo {
                 let obstacle = &mut project.obstacles[index];
                 let mut candidate = obstacle.clone();
                 candidate.offset = drag.original;
-                candidate.offset[drag.axis_index] += delta;
+                drag.moved |= delta != 0.0;
+                if drag.moved {
+                    candidate.offset[drag.axis_index] = edited_axis(
+                        drag.original[drag.axis_index],
+                        delta,
+                        drag.axis_index,
+                        drag.snap,
+                    );
+                }
                 if candidate.bounds(drag.stock_min).is_ok() && candidate.offset != obstacle.offset {
                     obstacle.offset = candidate.offset;
                     drag.last = candidate.offset;
@@ -329,6 +356,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn absolute_snap_and_z_floor() {
+        use crate::options::GizmoSnap::*;
+        assert_eq!(edited_axis(2.25, 0.0, 0, OneMm), 2.0);
+        assert_eq!(edited_axis(2.25, 0.5, 0, OneMm), 3.0);
+        assert_eq!(edited_axis(-2.25, -0.5, 1, OneMm), -3.0);
+        assert_eq!(edited_axis(3.0, 3.0, 0, TenMm), 10.0);
+        assert!((edited_axis(2.25, 0.12, 0, TenthMm) - 2.4).abs() < 1e-12);
+        assert_eq!(edited_axis(2.25, 0.125, 0, Free), 2.375);
+        assert_eq!(edited_axis(2.25, -20.0, 2, Free), 0.0);
+        assert_eq!(edited_axis(2.25, -20.0, 2, TenMm), 0.0);
+        assert_eq!(edited_axis(2.25, 3.75, 2, OneMm), 6.0);
+        // Una edicion Z corrige el valor legado incluso si vuelve al origen del gesto.
+        assert_eq!(edited_axis(-3.0, 0.0, 2, OneMm), 0.0);
+        assert_eq!(edited_axis(-3.0, 0.2, 2, OneMm), 0.0);
+        assert!(edited_axis(1.0, f64::INFINITY, 2, OneMm).is_infinite());
+    }
+
+    #[test]
     fn orthographic_scale_and_view_aligned_axis() {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0));
         let h = projected_handles(rect, Mat4::IDENTITY, glam::Vec3::ZERO, 0.01).unwrap();
@@ -370,6 +415,8 @@ mod tests {
         project.obstacles.push(obstacle);
         let drag = || Drag {
             session: 0,
+            snap: crate::options::GizmoSnap::Free,
+            moved: false,
             id: id.clone(),
             axis_index: 0,
             axis: Axis {

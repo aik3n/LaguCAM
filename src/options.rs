@@ -168,6 +168,28 @@ fn available_memory_bytes() -> Result<u64, String> {
     Err("Consulta de memoria no disponible en esta plataforma; selecciona memoria manual".into())
 }
 
+/// Ajuste de la posicion absoluta relativa al bruto; solo durante el arrastre.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GizmoSnap {
+    Free,
+    TenthMm,
+    #[default]
+    OneMm,
+    TenMm,
+}
+
+impl GizmoSnap {
+    pub(crate) fn step_mm(self) -> Option<f64> {
+        match self {
+            Self::Free => None,
+            Self::TenthMm => Some(0.1),
+            Self::OneMm => Some(1.0),
+            Self::TenMm => Some(10.0),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
@@ -177,6 +199,7 @@ struct Settings {
     geometry: GeometrySettings,
     memory: MemorySettings,
     dynamic_lod: bool,
+    gizmo_snap: GizmoSnap,
     show_planner_links: bool,
     show_cam_report: bool,
 }
@@ -190,6 +213,7 @@ impl Default for Settings {
             geometry: GeometrySettings::default(),
             memory: MemorySettings::default(),
             dynamic_lod: true,
+            gizmo_snap: GizmoSnap::default(),
             show_planner_links: true,
             show_cam_report: false,
         }
@@ -245,6 +269,10 @@ impl Options {
             crate::portable::atomic_write(path, &bytes)
         })();
         self.error = result.err();
+    }
+
+    pub(crate) fn gizmo_snap(&self) -> GizmoSnap {
+        self.settings.gizmo_snap
     }
 
     pub fn dynamic_lod(&self) -> bool {
@@ -329,6 +357,23 @@ impl Options {
                     self.save();
                     ctx.request_repaint();
                 }
+                ui.horizontal(|ui| {
+                    ui.label("Snap del manipulador (mm)");
+                    let mut snap = self.settings.gizmo_snap;
+                    for (value, label) in [
+                        (GizmoSnap::Free, "Libre"),
+                        (GizmoSnap::TenthMm, "0,1"),
+                        (GizmoSnap::OneMm, "1"),
+                        (GizmoSnap::TenMm, "10"),
+                    ] {
+                        ui.selectable_value(&mut snap, value, label);
+                    }
+                    if snap != self.settings.gizmo_snap {
+                        self.settings.gizmo_snap = snap;
+                        self.save();
+                        ctx.request_repaint();
+                    }
+                }).response.on_hover_text("Ajusta solo el arrastre de obstáculos; origen de la cuadrícula: bruto. La edición numérica es libre.");
                 ui.separator();
                 ui.heading("Motor CAM");
                 let mut geometry = self.settings.geometry;
@@ -494,6 +539,24 @@ mod tests {
     }
 
     #[test]
+    fn gizmo_snap_defaults_and_roundtrips_all_modes() {
+        let mut settings: Settings = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(settings.gizmo_snap, GizmoSnap::OneMm);
+        for (snap, step) in [
+            (GizmoSnap::Free, None),
+            (GizmoSnap::TenthMm, Some(0.1)),
+            (GizmoSnap::OneMm, Some(1.0)),
+            (GizmoSnap::TenMm, Some(10.0)),
+        ] {
+            settings.gizmo_snap = snap;
+            let restored: Settings =
+                serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(restored.gizmo_snap, snap);
+            assert_eq!(restored.gizmo_snap.step_mm(), step);
+        }
+    }
+
+    #[test]
     fn dynamic_lod_defaults_on_and_persists_off() {
         let mut settings: Settings =
             serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
@@ -544,6 +607,7 @@ mod tests {
                 geometry: GeometrySettings::default(),
                 memory: MemorySettings::default(),
                 dynamic_lod: true,
+                gizmo_snap: GizmoSnap::default(),
                 show_planner_links: true,
                 show_cam_report: false,
             };
@@ -597,6 +661,7 @@ mod tests {
                 geometry: GeometrySettings::default(),
                 memory: MemorySettings::default(),
                 dynamic_lod: true,
+                gizmo_snap: GizmoSnap::default(),
                 show_planner_links: true,
                 show_cam_report: false,
             };
