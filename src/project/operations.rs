@@ -939,3 +939,91 @@ mod motion_height_tests {
         }
     }
 }
+
+impl Operations {
+    pub(crate) fn information(&self, clearance_mm: f64, length: &dyn Fn(f64) -> String) -> String {
+        let active = self.items.iter().filter(|op| op.active).count();
+        let ready = self
+            .items
+            .iter()
+            .filter(|op| op.status == OperationStatus::Ready)
+            .count();
+        let errors = self
+            .items
+            .iter()
+            .filter(|op| op.status == OperationStatus::Error)
+            .count();
+        format!(
+            "Operaciones: {}\nActivas: {active}\nCalculadas: {ready}\nCon error: {errors}\nZ de seguridad global (despeje): {}",
+            self.items.len(),
+            length(clearance_mm)
+        )
+    }
+}
+
+impl Operation {
+    pub(crate) fn information(
+        &self,
+        project: &super::Project,
+        length: &dyn Fn(f64) -> String,
+    ) -> String {
+        use std::fmt::Write as _;
+        let number = self
+            .tool_number
+            .map_or_else(|| "Sin asignar".to_owned(), |n| format!("T{n}"));
+        let state = match self.status {
+            OperationStatus::NotCalculated => "Pendiente de calcular",
+            OperationStatus::Ready => "Calculada (vista previa)",
+            OperationStatus::Error => "Error de cálculo",
+        };
+        let mut text = format!(
+            "Nombre: {}\nActiva: {}\nVisible: {}\nEstado: {state}\nNúmero CNC: {number}\n",
+            self.name,
+            if self.active { "Sí" } else { "No" },
+            if self.visible { "Sí" } else { "No" }
+        );
+        if let Some(feed) = self.conditions.feed_mm_min {
+            let _ = writeln!(text, "Avance: {}/min", length(feed));
+        }
+        if let Some(rpm) = self.conditions.spindle_rpm {
+            let _ = writeln!(text, "Husillo: {rpm} rpm");
+        }
+        text.push_str("\n");
+        // Adaptador transitorio de los parámetros que ya presentaba Propiedades.
+        // La estrategia podrá proporcionar su propio texto sin modificar la ventana.
+        match &self.kind {
+            OperationKind::Placeholder => {
+                text.push_str("Sin estrategia. Doble clic para seleccionar una.\n")
+            }
+            OperationKind::ParallelTest(p) => {
+                let _ = writeln!(
+                    text,
+                    "Estrategia: Acabado paralelo\nPaso lateral: {}\nResolución: {}\nDirección: {}",
+                    length(p.stepover),
+                    length(p.longitudinal),
+                    if p.along_x { "X" } else { "Y" }
+                );
+            }
+            OperationKind::Roughing(p) => {
+                let _ = writeln!(
+                    text,
+                    "Estrategia: Desbaste por niveles Z\nPaso lateral: {}\nPaso longitudinal: {}\nProfundidad por capa: {}",
+                    length(p.stepover),
+                    length(p.longitudinal),
+                    length(p.stepdown)
+                );
+                if let Ok(b) = self.area.work_bounds(project) {
+                    let _ = writeln!(
+                        text,
+                        "Profundidad total del área: {}",
+                        length(b.max[2] - b.min[2])
+                    );
+                }
+                if p.algorithm.is_legacy() {
+                    let _ = writeln!(text, "Dirección: {}", if p.along_x { "X" } else { "Y" });
+                }
+            }
+        }
+        text
+    }
+}

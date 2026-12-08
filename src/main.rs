@@ -10,6 +10,7 @@ mod cam_results;
 mod cam_session;
 mod diagnostics;
 mod icons;
+mod information_ui;
 mod machine_ui;
 mod material_ui;
 mod nav_cube;
@@ -355,6 +356,7 @@ impl App {
         self.cam.clear_source();
         self.operation_editor.clear_source();
         self.cam_panel.clear_source();
+        information_ui::clear(&ctx);
         self.pending_cam_command = None;
         self.batch_calculation = None;
         self.pending_stl_path = Some(path.clone());
@@ -641,6 +643,7 @@ impl App {
                 self.cam.clear_source();
                 self.operation_editor.clear_source();
                 self.cam_panel.clear_source();
+                information_ui::clear(&ctx);
                 self.pending_cam_command = None;
                 self.batch_calculation = None;
                 self.section_profiles = None;
@@ -746,6 +749,7 @@ impl App {
                 self.cam.clear_source();
                 self.operation_editor.clear_source();
                 self.cam_panel.clear_source();
+                information_ui::clear(&ctx);
                 self.pending_cam_command = None;
                 self.batch_calculation = None;
                 self.section_profiles = None;
@@ -860,28 +864,28 @@ impl App {
             ui.menu_button("Archivo", |ui| {
                 let enabled = !self.busy();
                 if ui
-                    .add_enabled(enabled, egui::Button::new("Nuevo proyecto"))
+                    .add_enabled(enabled, egui::Button::new("Nuevo"))
                     .clicked()
                 {
                     ui.close();
                     self.request_action(FileAction::New, ui.ctx().clone());
                 }
                 if ui
-                    .add_enabled(enabled, egui::Button::new("Abrir proyecto…"))
+                    .add_enabled(enabled, egui::Button::new("Abrir…"))
                     .clicked()
                 {
                     ui.close();
                     self.request_action(FileAction::OpenProject, ui.ctx().clone());
                 }
                 if ui
-                    .add_enabled(enabled, egui::Button::new("Guardar proyecto"))
+                    .add_enabled(enabled, egui::Button::new("Guardar"))
                     .clicked()
                 {
                     ui.close();
                     self.save_project(false);
                 }
                 if ui
-                    .add_enabled(enabled, egui::Button::new("Guardar proyecto como…"))
+                    .add_enabled(enabled, egui::Button::new("Guardar como…"))
                     .clicked()
                 {
                     ui.close();
@@ -2253,6 +2257,7 @@ impl eframe::App for App {
             &mut self.project,
             &self.tool_library,
         );
+        information_ui::show(ui.ctx());
         if open_docked || open_floating {
             self.file_dialog(ui.ctx().clone());
         }

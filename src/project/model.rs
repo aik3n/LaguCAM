@@ -67,3 +67,23 @@ mod tests {
         assert_eq!(model.bounds.max, bounds.max);
     }
 }
+
+impl ModelReference {
+    pub(crate) fn information(&self, length: &dyn Fn(f64) -> String) -> String {
+        use std::fmt::Write as _;
+        let mut text = format!(
+            "Archivo: {}\nTriángulos: {}\nTamaño STL: {} bytes\n\nLÍMITES FÍSICOS (ejes del modelo)\n",
+            self.name, self.triangles, self.size_bytes
+        );
+        for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "{axis}: {} .. {} · dimensión {}",
+                length(self.bounds.min[i]),
+                length(self.bounds.max[i]),
+                length(self.bounds.max[i] - self.bounds.min[i])
+            );
+        }
+        text
+    }
+}

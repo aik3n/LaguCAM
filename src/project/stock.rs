@@ -183,3 +183,58 @@ mod extra_tests {
         assert_eq!(stock.extras_from_bounds(&bounds).unwrap()[0], -1.0);
     }
 }
+
+impl Stock {
+    pub(crate) fn information(
+        &self,
+        model_bounds: Option<&Bounds>,
+        length: &dyn Fn(f64) -> String,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::from("DIMENSIONES Y POSICIÓN (ejes del modelo)\n");
+        for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "{axis}: dimensión {} · mínimo {}",
+                length(self.size[i]),
+                length(self.min[i])
+            );
+        }
+        if let Some(max) = self.max() {
+            let _ = writeln!(
+                text,
+                "Máximo: X {} · Y {} · Z {}",
+                length(max[0]),
+                length(max[1]),
+                length(max[2])
+            );
+        }
+        let volume = self.size.iter().product::<f64>() / 1000.0;
+        if volume.is_finite() {
+            let _ = writeln!(text, "Volumen del bruto: {volume:.3} cm³");
+        }
+        let _ = writeln!(text, "Visible: {}", if self.visible { "Sí" } else { "No" });
+        if let Some(bounds) = model_bounds {
+            match self.extras_from_bounds(bounds) {
+                Ok(extras) => {
+                    text.push_str("\nMATERIAL EXTRA RESPECTO AL STL\n");
+                    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                        let _ = writeln!(
+                            text,
+                            "{axis}-: {} · {axis}+: {}",
+                            length(extras[2 * i]),
+                            length(extras[2 * i + 1])
+                        );
+                    }
+                    if extras.iter().any(|v| *v < 0.0) {
+                        text.push_str("El bruto no contiene completamente el STL.\n");
+                    }
+                }
+                Err(error) => {
+                    let _ = writeln!(text, "Material extra no disponible: {error}");
+                }
+            }
+        }
+        text
+    }
+}

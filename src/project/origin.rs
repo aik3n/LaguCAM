@@ -347,3 +347,46 @@ mod tests {
         );
     }
 }
+
+impl WorkOrigin {
+    pub(crate) fn information(
+        &self,
+        geometry: Option<(&Stock, &Bounds)>,
+        length: &dyn Fn(f64) -> String,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mut text = format!(
+            "Referencia: {}\nPunto: {}\nVisible: {}\n\n",
+            self.reference.label(),
+            self.point.label(),
+            if self.visible { "Sí" } else { "No" }
+        );
+        for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "{axis}: offset {} · rotación {:.6}°",
+                length(self.offset[i]),
+                self.rotation_degrees[i]
+            );
+        }
+        if let Some((stock, bounds)) = geometry {
+            match self.model_position(stock, bounds) {
+                Ok(point) => {
+                    let _ = writeln!(
+                        text,
+                        "\nOrigen en modelo: X {} · Y {} · Z {}",
+                        length(point[0]),
+                        length(point[1]),
+                        length(point[2])
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(text, "Origen no disponible: {error}");
+                }
+            }
+        } else {
+            text.push_str("\nDefine primero el modelo y el bruto.");
+        }
+        text
+    }
+}

@@ -119,3 +119,94 @@ impl Project {
         self.operations.items.clear();
     }
 }
+
+impl Project {
+    /// Consulta bajo demanda; el texto no se guarda en el proyecto.
+    pub(crate) fn information(
+        &self,
+        selection: selection::Selection,
+        length: &dyn Fn(f64) -> String,
+    ) -> (String, String) {
+        use selection::Selection;
+        let stock_limits = self
+            .stock
+            .as_ref()
+            .and_then(|s| s.max().map(|max| (s.min, max)));
+        match selection {
+            Selection::Model => (
+                "Modelo STL".into(),
+                self.model
+                    .as_ref()
+                    .map_or_else(|| "Sin modelo STL.".into(), |m| m.information(length)),
+            ),
+            Selection::Stock => (
+                "Bruto".into(),
+                self.stock.as_ref().map_or_else(
+                    || "Sin bruto.".into(),
+                    |s| s.information(self.model.as_ref().map(|m| &m.bounds), length),
+                ),
+            ),
+            Selection::Origin => (
+                "Origen CNC".into(),
+                self.origin.information(
+                    self.stock
+                        .as_ref()
+                        .zip(self.model.as_ref().map(|m| &m.bounds)),
+                    length,
+                ),
+            ),
+            Selection::Workspace => (
+                "Área de trabajo".into(),
+                self.workspace.information(stock_limits, length),
+            ),
+            Selection::Obstacle(i) => self.obstacles.get(i).map_or_else(
+                || ("Obstáculo".into(), "Obstáculo no disponible.".into()),
+                |o| {
+                    (
+                        o.name.clone(),
+                        o.information(self.stock.as_ref().map(|s| s.min), length),
+                    )
+                },
+            ),
+            Selection::Operations => (
+                "Operaciones".into(),
+                self.operations.information(self.clearance_mm, length),
+            ),
+            Selection::Operation(i) => self.operations.items.get(i).map_or_else(
+                || ("Operación".into(), "Operación no disponible.".into()),
+                |o| (o.name.clone(), o.information(self, length)),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod information_tests {
+    use super::*;
+
+    #[test]
+    fn information_is_read_only_and_targets_requested_operation() {
+        let mut project = Project::default();
+        let i = project.operations.add_new().unwrap();
+        project.operations.items[i].name = "Prueba de información".into();
+        let previous = project.selection;
+        let length = |v: f64| format!("{v:.3} mm");
+        let (title, body) = project.information(selection::Selection::Operation(i), &length);
+        assert_eq!(title, "Prueba de información");
+        assert!(body.contains("Pendiente de calcular"));
+        assert_eq!(project.selection, previous);
+        assert_eq!(project.operations.items.len(), 1);
+        assert!(
+            project
+                .information(selection::Selection::Operation(999), &length)
+                .1
+                .contains("no disponible")
+        );
+        assert!(
+            project
+                .information(selection::Selection::Stock, &length)
+                .1
+                .contains("Sin bruto")
+        );
+    }
+}

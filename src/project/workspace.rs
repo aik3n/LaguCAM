@@ -137,3 +137,45 @@ mod tests {
         );
     }
 }
+
+impl Workspace {
+    pub(crate) fn information(
+        &self,
+        stock_limits: Option<([f64; 3], [f64; 3])>,
+        length: &dyn Fn(f64) -> String,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mut text = format!(
+            "Visible: {}\n\nMÁRGENES RESPECTO AL BRUTO\n",
+            if self.visible { "Sí" } else { "No" }
+        );
+        for (i, axis) in ["X", "Y"].iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "{axis}-: {} · {axis}+: {}",
+                length(self.margins[i * 2]),
+                length(self.margins[i * 2 + 1])
+            );
+        }
+        if let Some((min, max)) = stock_limits {
+            match self.rectangle(min, max) {
+                Ok(rect) => {
+                    let _ = writeln!(
+                        text,
+                        "\nDimensiones XY: {} × {}\nZ: {}",
+                        length(rect.max[0] - rect.min[0]),
+                        length(rect.max[1] - rect.min[1]),
+                        length(rect.z)
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(text, "Límites no disponibles: {error}");
+                }
+            }
+        } else {
+            text.push_str("\nSin bruto válido para resolver los límites.\n");
+        }
+        text.push_str("\nSolo visualización; no limita ni verifica movimientos CAM.");
+        text
+    }
+}

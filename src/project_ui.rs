@@ -244,6 +244,7 @@ fn duplicate_operation(project: &mut Project, index: usize) -> Option<usize> {
 
 pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
     let mut actions = OperationTreeActions::default();
+    let mut information_target = None;
     ui.separator();
     ui.vertical(|ui| {
         // Se mantiene el ID anterior para conservar el estado abierto/cerrado.
@@ -265,36 +266,51 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                 .model
                 .as_ref()
                 .map_or("(sin STL)", |m| m.name.as_str());
-            if icon_selectable_label(
+            let response = icon_selectable_label(
                 ui,
                 project.selection == Selection::Model,
                 &format!("Modelo STL · {name}"),
                 TreeIcon::Model,
-            )
-            .clicked()
-            {
+            );
+            if response.clicked() {
                 project.selection = Selection::Model;
             }
-            if icon_selectable_label(
+            response.context_menu(|ui| {
+                if ui.button("Información").clicked() {
+                    information_target = Some(Selection::Model);
+                    ui.close();
+                }
+            });
+            let response = icon_selectable_label(
                 ui,
                 project.selection == Selection::Stock,
                 "Bruto",
                 TreeIcon::Stock,
-            )
-            .clicked()
-            {
+            );
+            if response.clicked() {
                 project.selection = Selection::Stock;
             }
-            if icon_selectable_label(
+            response.context_menu(|ui| {
+                if ui.button("Información").clicked() {
+                    information_target = Some(Selection::Stock);
+                    ui.close();
+                }
+            });
+            let response = icon_selectable_label(
                 ui,
                 project.selection == Selection::Origin,
                 "Origen CNC",
                 TreeIcon::Origin,
-            )
-            .clicked()
-            {
+            );
+            if response.clicked() {
                 project.selection = Selection::Origin;
             }
+            response.context_menu(|ui| {
+                if ui.button("Información").clicked() {
+                    information_target = Some(Selection::Origin);
+                    ui.close();
+                }
+            });
             let workspace_id = ui.make_persistent_id("lagucam_workspace_group");
             let workspace_state = egui::collapsing_header::CollapsingState::load_with_default_open(
                 ui.ctx(), workspace_id, true,
@@ -312,6 +328,10 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                 response.context_menu(|ui| {
                     if ui.button("Crear obstáculo").clicked() {
                         create_obstacle(project);
+                        ui.close();
+                    }
+                    if ui.button("Información").clicked() {
+                        information_target = Some(Selection::Workspace);
                         ui.close();
                     }
                 });
@@ -351,6 +371,11 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                 }
                                 if ui.button("Eliminar").clicked() {
                                     delete = Some(i);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Información").clicked() {
+                                    information_target = Some(Selection::Obstacle(i));
                                     ui.close();
                                 }
                             });
@@ -400,6 +425,10 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                             if ui.button("Simulador").clicked() {
                                 project.selection = Selection::Operations;
                                 actions.open_simulator = true;
+                                ui.close();
+                            }
+                            if ui.button("Información").clicked() {
+                                information_target = Some(Selection::Operations);
                                 ui.close();
                             }
                         });
@@ -478,6 +507,10 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                         actions.open_simulator = true;
                                         ui.close();
                                     }
+                                    if ui.button("Información").clicked() {
+                                        information_target = Some(Selection::Operation(i));
+                                        ui.close();
+                                    }
                                     if ui.add_enabled(
                                         matches!(op.status, crate::project::operations::OperationStatus::Ready | crate::project::operations::OperationStatus::Error),
                                         egui::Button::new("Ver resumen de calculo"),
@@ -521,6 +554,11 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
             });
         });
     });
+    if let Some(target) = information_target {
+        let units = crate::work_units::current(ui.ctx());
+        let (title, text) = project.information(target, &|v| units.length(v, 6));
+        crate::information_ui::open(ui.ctx(), title, text);
+    }
     actions
 }
 
@@ -574,27 +612,10 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
     match project.selection {
         Selection::Model => {
             if let Some(model) = &project.model {
-                ui.label(format!("Archivo: {}", model.name));
-                ui.label(format!("Triángulos: {}", model.triangles));
-                ui.label(format!("Tamaño STL: {} bytes", model.size_bytes));
-                ui.label(format!(
-                    "Dimensiones fisicas del modelo ({}):",
-                    units.symbol()
-                ));
-                for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
-                    ui.label(format!(
-                        "{axis}: {:.6} .. {:.6} ({:.6} {})",
-                        units.display(model.bounds.min[i]),
-                        units.display(model.bounds.max[i]),
-                        units.display(model.bounds.max[i] - model.bounds.min[i]),
-                        units.symbol(),
-                    ));
-                }
                 ui.horizontal(|ui| {
                     ui.label("Color del modelo STL");
                     ui.color_edit_button_srgb(&mut project.model_color);
                 });
-                ui.small("STL original sin modificar; geometria y CAM expresados en mm.");
                 ui.separator();
                 ui.heading("Transformacion del modelo");
                 let id = ui.make_persistent_id((
@@ -844,7 +865,6 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                         error.clear();
                     }
                 }
-                ui.small("El bruto conserva coordenadas f64; no altera el STL original.");
             } else {
                 ui.label("Abre un STL primero.");
             }
@@ -891,14 +911,7 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                     .ok_or("Limites del bruto fuera del rango numerico")
                     .and_then(|max| project.workspace.rectangle(stock.min, max));
                 match rect {
-                    Ok(rect) => {
-                        ui.label(format!(
-                            "Dimensiones: {} × {} {}",
-                            units.display(rect.max[0] - rect.min[0]),
-                            units.display(rect.max[1] - rect.min[1]),
-                            units.symbol(),
-                        ));
-                    }
+                    Ok(_) => {}
                     Err(message) => {
                         ui.colored_label(egui::Color32::RED, message);
                     }
@@ -1035,15 +1048,6 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                         (Err(message), _) | (_, Err(message)) => *error = message.into(),
                     }
                 }
-                if let Ok(point) = project.origin.model_position(stock, &model.bounds) {
-                    ui.label(format!(
-                        "Origen en modelo ({}): X {:.6}, Y {:.6}, Z {:.6}",
-                        units.symbol(),
-                        units.display(point[0]),
-                        units.display(point[1]),
-                        units.display(point[2])
-                    ));
-                }
                 ui.small("Seleccionar un punto rojo restablece el offset a cero. La rotación solo orienta los ejes CNC.");
             } else {
                 ui.label("Define primero el modelo y el bruto.");
@@ -1078,78 +1082,8 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                 }
                 ui.label(units.symbol());
             });
-            ui.separator();
-            ui.label(format!("Operaciones: {}", project.operations.items.len()));
-            ui.label(format!(
-                "Activas: {}",
-                project
-                    .operations
-                    .items
-                    .iter()
-                    .filter(|op| op.active)
-                    .count()
-            ));
         }
-        Selection::Operation(i) => {
-            if let Some(op) = project.operations.items.get(i) {
-                ui.heading(&op.name);
-                ui.label(match op.tool_number {
-                    Some(number) => format!("Numero de herramienta CNC: T{number}"),
-                    None => "Numero de herramienta CNC: sin asignar".to_owned(),
-                });
-                match &op.kind {
-                    OperationKind::Placeholder => {
-                        ui.label("Sin estrategia. Doble clic para seleccionar una.");
-                    }
-                    OperationKind::Roughing(p) => {
-                        ui.label("Estrategia: Desbaste por niveles Z");
-                        ui.label(format!("Paso lateral: {}", units.length(p.stepover, 3)));
-                        ui.label(format!(
-                            "Paso longitudinal: {}",
-                            units.length(p.longitudinal, 3)
-                        ));
-                        ui.label(format!(
-                            "Profundidad por capa: {}",
-                            units.length(p.stepdown, 3)
-                        ));
-                        if let Ok(b) = op.area.work_bounds(project) {
-                            ui.label(format!(
-                                "Profundidad total: {}",
-                                units.length(b.max[2] - b.min[2], 3)
-                            ));
-                        }
-                        ui.label(format!("Direccion: {}", if p.along_x { "X" } else { "Y" }));
-                        match &op.status {
-                            OperationStatus::NotCalculated => {
-                                ui.label("Estado: pendiente de calcular")
-                            }
-                            OperationStatus::Ready => ui.label("Estado: calculada (vista previa)"),
-                            OperationStatus::Error => ui.label("Estado: error de calculo"),
-                        };
-                        ui.separator();
-                        ui.small("Doble clic en la operacion para editarla.");
-                        ui.small("Trayectoria 3D no persistente.");
-                    }
-                    OperationKind::ParallelTest(p) => {
-                        ui.label("Estrategia: Acabado paralelo — TEST");
-                        ui.label(format!("Fresa esférica: Ø {}", units.length(p.diameter, 3)));
-                        ui.label(format!("Paso lateral: {}", units.length(p.stepover, 3)));
-                        ui.label(format!("Resolución: {}", units.length(p.longitudinal, 3)));
-                        ui.label(format!("Dirección: {}", if p.along_x { "X" } else { "Y" }));
-                        match &op.status {
-                            OperationStatus::NotCalculated => {
-                                ui.label("Estado: pendiente de calcular")
-                            }
-                            OperationStatus::Ready => ui.label("Estado: calculada (vista previa)"),
-                            OperationStatus::Error => ui.label("Estado: error de cálculo"),
-                        };
-                        ui.separator();
-                        ui.small("Doble clic en la operación para editar y generar.");
-                        ui.small("Parámetros guardados; trayectoria 3D no persistente.");
-                    }
-                };
-            }
-        }
+        Selection::Operation(_) => {}
     }
     if !error.is_empty() {
         ui.colored_label(egui::Color32::RED, error.as_str());

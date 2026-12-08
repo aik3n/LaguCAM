@@ -208,3 +208,42 @@ mod tests {
         assert!(o.bounds([f64::MAX, 0.0, 0.0]).is_err());
     }
 }
+
+impl Obstacle {
+    pub(crate) fn information(
+        &self,
+        stock_min: Option<[f64; 3]>,
+        length: &dyn Fn(f64) -> String,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mut text = format!(
+            "Nombre: {}\nActivo: {}\nVisible: {}\n\nPOSICIÓN RELATIVA AL BRUTO Y DIMENSIONES\n",
+            self.name,
+            if self.active { "Sí" } else { "No" },
+            if self.visible { "Sí" } else { "No" }
+        );
+        for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "{axis}: offset {} · dimensión {}",
+                length(self.offset[i]),
+                length(self.size[i])
+            );
+        }
+        if let Some(stock_min) = stock_min {
+            match self.bounds(stock_min) {
+                Ok((min, max)) => {
+                    text.push_str("\nLÍMITES FÍSICOS (ejes del modelo)\n");
+                    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                        let _ = writeln!(text, "{axis}: {} .. {}", length(min[i]), length(max[i]));
+                    }
+                }
+                Err(error) => {
+                    let _ = writeln!(text, "Límites no disponibles: {error}");
+                }
+            }
+        }
+        text.push_str("\nLa activación aún no interviene en CAM ni verifica colisiones.");
+        text
+    }
+}
