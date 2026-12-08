@@ -54,6 +54,74 @@ fn schematic(kind: ToolKind) -> Tool {
     tool
 }
 
+/// Silueta tipológica para la biblioteca. Usa el perfil ilustrativo existente,
+/// no la geometría guardada de una herramienta concreta ni datos CAM nuevos.
+pub(crate) fn paint_kind_icon(ui: &egui::Ui, rect: egui::Rect, kind: ToolKind) {
+    let mut tool = schematic(kind);
+    tool.cutting_length_mm = 12.0;
+    tool.total_length_mm = 20.0;
+    let Ok(points) = tool.geometry.profile(tool.cutting_length_mm) else {
+        return;
+    };
+    let painter = ui.painter_at(rect);
+    let width = rect.width() * 0.88 / tool.geometry.diameter_mm() as f32;
+    let height = rect.height() * 0.9 / tool.total_length_mm as f32;
+    let bottom = rect.bottom() - rect.height() * 0.05;
+    let pos = |radius: f64, z: f64| {
+        egui::pos2(
+            rect.center().x + radius as f32 * width,
+            bottom - z as f32 * height,
+        )
+    };
+    let (cut, shaft, edge) = if ui.visuals().dark_mode {
+        (
+            egui::Color32::from_rgb(95, 185, 221),
+            egui::Color32::from_rgb(145, 155, 165),
+            egui::Color32::from_gray(215),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(36, 130, 170),
+            egui::Color32::from_gray(128),
+            egui::Color32::from_gray(60),
+        )
+    };
+    let r = tool.shank_diameter_mm * 0.5;
+    painter.rect_filled(
+        egui::Rect::from_two_pos(
+            pos(-r, tool.total_length_mm),
+            pos(r, tool.cutting_length_mm),
+        ),
+        0.0,
+        shaft,
+    );
+    let mut outline = Vec::with_capacity(points.len() * 2 + 1);
+    for p in &points {
+        outline.push(pos(p.radius_mm, p.z_mm));
+    }
+    for p in points.iter().rev() {
+        outline.push(pos(-p.radius_mm, p.z_mm));
+    }
+    for pair in points.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pos(-a.radius_mm, a.z_mm),
+                pos(a.radius_mm, a.z_mm),
+                pos(b.radius_mm, b.z_mm),
+                pos(-b.radius_mm, b.z_mm),
+            ],
+            cut,
+            egui::Stroke::NONE,
+        ));
+    }
+    if let Some(first) = outline.first().copied() {
+        outline.push(first);
+        painter.add(egui::Shape::line(outline, egui::Stroke::new(0.65, edge)));
+    }
+}
+
 fn line(painter: &egui::Painter, points: [egui::Pos2; 2], color: egui::Color32) {
     painter.line_segment(points, egui::Stroke::new(0.9, color));
 }

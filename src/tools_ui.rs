@@ -47,6 +47,16 @@ impl ToolUi {
         self.confirm_delete = false;
     }
 
+    // Las acciones contextuales se refieren al UUID de la fila, no a una
+    // selección anterior. Nunca sustituir un borrador pendiente.
+    fn select_context_target(&mut self, lib: &ToolLibrary, id: &str) -> bool {
+        if self.blocked || self.has_pending_edit(lib) || lib.get(id).is_none() {
+            return false;
+        }
+        self.switch_to(lib, id);
+        self.selected_id.as_deref() == Some(id)
+    }
+
     fn begin_new(&mut self, lib: &ToolLibrary) {
         if self.has_pending_edit(lib) {
             self.error =
@@ -163,68 +173,84 @@ impl ToolUi {
     }
 
     fn list_panel(&mut self, ui: &mut egui::Ui, lib: &mut ToolLibrary, path: Option<&Path>) {
+        let pending = self.has_pending_edit(lib);
+        if pending {
+            self.confirm_delete = false;
+        }
         ui.horizontal(|ui| {
-            ui.label("Nombre");
-            ui.text_edit_singleline(&mut self.query.search);
-        });
-        egui::ComboBox::from_label("Tipo")
-            .selected_text(self.query.kind.map_or("Todos", ToolKind::label))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.query.kind, None, "Todos");
-                for kind in ToolKind::ALL {
-                    ui.selectable_value(&mut self.query.kind, Some(kind), kind.label());
-                }
-            });
-        ui.label(format!(
-            "Diámetro de corte [{}]",
-            crate::work_units::current(ui.ctx()).symbol()
-        ));
-        ui.horizontal(|ui| {
-            ui.label("Mín.");
-            crate::work_units::current(ui.ctx()).drag_mm(
-                ui,
-                &mut self.query.min_diameter_mm,
-                0.5,
-                Some((0.0, 1.0e100)),
+            ui.add(
+                egui::TextEdit::singleline(&mut self.query.search)
+                    .hint_text("Buscar herramienta…")
+                    .desired_width((ui.available_width() - 85.0).max(80.0)),
             );
-            let mut maximum_enabled = self.query.max_diameter_mm.is_some();
-            if ui.checkbox(&mut maximum_enabled, "Máx.").changed() {
-                self.query.max_diameter_mm = maximum_enabled.then_some(10.0);
-            }
-            if let Some(maximum) = &mut self.query.max_diameter_mm {
-                crate::work_units::current(ui.ctx()).drag_mm(
-                    ui,
-                    maximum,
-                    0.5,
-                    Some((0.0, f64::MAX)),
-                );
-            }
-        });
-        egui::ComboBox::from_label("Orden")
-            .selected_text(self.query.sort.label())
-            .show_ui(ui, |ui| {
-                for sort in ToolSort::ALL {
-                    ui.selectable_value(&mut self.query.sort, sort, sort.label());
-                }
-            });
-        ui.separator();
-        ui.horizontal(|ui| {
             if ui
-                .add_enabled(!self.blocked, egui::Button::new("Nueva"))
+                .add_enabled(!self.blocked, egui::Button::new("+ Nueva"))
                 .clicked()
             {
                 self.begin_new(lib);
             }
+        });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("tool_list_kind")
+                .selected_text(self.query.kind.map_or("Todos los tipos", ToolKind::label))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.query.kind, None, "Todos los tipos");
+                    for kind in ToolKind::ALL {
+                        ui.selectable_value(&mut self.query.kind, Some(kind), kind.label());
+                    }
+                });
             if ui
-                .add_enabled(
-                    !self.blocked && self.selected_id.is_some(),
-                    egui::Button::new("Duplicar"),
-                )
+                .small_button("Restablecer")
+                .on_hover_text("Quitar filtros y restablecer el orden")
                 .clicked()
             {
-                self.duplicate(lib);
+                self.query = ToolQuery::default();
             }
         });
+        let advanced = self.query.min_diameter_mm > 0.0
+            || self.query.max_diameter_mm.is_some()
+            || self.query.sort != ToolSort::Name;
+        egui::CollapsingHeader::new(if advanced {
+            "Filtros avanzados (activos)"
+        } else {
+            "Filtros avanzados"
+        })
+        .id_salt("tool_list_advanced")
+        .show(ui, |ui| {
+            ui.label(format!(
+                "Diámetro de corte [{}]",
+                crate::work_units::current(ui.ctx()).symbol()
+            ));
+            ui.horizontal(|ui| {
+                ui.label("Mín.");
+                crate::work_units::current(ui.ctx()).drag_mm(
+                    ui,
+                    &mut self.query.min_diameter_mm,
+                    0.5,
+                    Some((0.0, 1.0e100)),
+                );
+                let mut maximum_enabled = self.query.max_diameter_mm.is_some();
+                if ui.checkbox(&mut maximum_enabled, "Máx.").changed() {
+                    self.query.max_diameter_mm = maximum_enabled.then_some(10.0);
+                }
+                if let Some(maximum) = &mut self.query.max_diameter_mm {
+                    crate::work_units::current(ui.ctx()).drag_mm(
+                        ui,
+                        maximum,
+                        0.5,
+                        Some((0.0, f64::MAX)),
+                    );
+                }
+            });
+            egui::ComboBox::from_label("Orden")
+                .selected_text(self.query.sort.label())
+                .show_ui(ui, |ui| {
+                    for sort in ToolSort::ALL {
+                        ui.selectable_value(&mut self.query.sort, sort, sort.label());
+                    }
+                });
+        });
+        ui.separator();
         let list: Vec<_> = self
             .query
             .filtered(lib)
@@ -238,41 +264,83 @@ impl ToolUi {
                 )
             })
             .collect();
-        ui.label(format!(
+        ui.small(format!(
             "{} herramientas de {}",
             list.len(),
             lib.tools.len()
         ));
+        let can_manage = !self.blocked && !pending;
         egui::ScrollArea::vertical()
+            .id_salt("tool_list_scroll")
             .max_height(390.0)
             .show(ui, |ui| {
+                if list.is_empty() {
+                    ui.small(if lib.tools.is_empty() {
+                        "Biblioteca vacía"
+                    } else {
+                        "Sin coincidencias"
+                    });
+                }
+                ui.spacing_mut().interact_size.y = 34.0;
                 for (id, name, kind, diameter) in list {
-                    let selected = self.selected_id.as_deref() == Some(id.as_str());
-                    if ui
-                        .selectable_label(
+                    ui.push_id(&id, |ui| {
+                        let selected = self.selected_id.as_deref() == Some(id.as_str());
+                        let units = crate::work_units::current(ui.ctx());
+                        // Una única respuesta para selección y menú, incluida la silueta.
+                        let response = ui.selectable_label(
                             selected,
-                            format!(
-                                "{} · Ø{} · {name}",
-                                kind.label(),
-                                crate::work_units::current(ui.ctx()).length(diameter, 3)
-                            ),
-                        )
-                        .clicked()
-                    {
-                        self.switch_to(lib, &id);
-                    }
+                            format!("       {name} · Ø{}", units.length(diameter, 3),),
+                        );
+                        let icon_rect = egui::Rect::from_center_size(
+                            egui::pos2(response.rect.left() + 13.0, response.rect.center().y),
+                            egui::vec2(20.0, 30.0),
+                        );
+                        crate::tools_profile::paint_kind_icon(ui, icon_rect, kind);
+                        if response.clicked() && !selected {
+                            self.switch_to(lib, &id);
+                        }
+                        response.context_menu(|ui| {
+                            if ui
+                                .add_enabled(selected || !pending, egui::Button::new("Propiedades"))
+                                .clicked()
+                            {
+                                if !selected {
+                                    self.switch_to(lib, &id);
+                                }
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(can_manage, egui::Button::new("Duplicar"))
+                                .clicked()
+                            {
+                                if self.select_context_target(lib, &id) {
+                                    self.duplicate(lib);
+                                }
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_manage && path.is_some(),
+                                    egui::Button::new("Eliminar"),
+                                )
+                                .clicked()
+                            {
+                                if self.select_context_target(lib, &id) {
+                                    self.confirm_delete = true;
+                                }
+                                ui.close();
+                            }
+                        });
+                        response.on_hover_text(kind.label());
+                    });
                 }
             });
-        ui.separator();
-        if self.selected_id.is_some() && !self.blocked {
-            if !self.confirm_delete {
-                if ui.button("Eliminar…").clicked() {
-                    self.confirm_delete = true;
-                }
-            } else {
+        if self.confirm_delete && !self.blocked && !self.has_pending_edit(lib) {
+            if let Some(tool) = self.selected_id.as_deref().and_then(|id| lib.get(id)) {
+                ui.separator();
                 ui.colored_label(
                     egui::Color32::YELLOW,
-                    "¿Eliminar definitivamente esta herramienta?",
+                    format!("¿Eliminar definitivamente «{}»?", tool.name),
                 );
                 ui.horizontal(|ui| {
                     if ui.button("Confirmar borrado").clicked() {
@@ -388,6 +456,31 @@ fn validate_draft(draft: &Tool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contextual_target_does_not_discard_pending_draft() {
+        let mut lib = ToolLibrary::default();
+        let mut tool = Tool::blank(ToolKind::Flat);
+        tool.name = "Plana 6".into();
+        tool.geometry = ToolGeometry::Flat {
+            cutting_diameter_mm: 6.0,
+        };
+        tool.shank_diameter_mm = 6.0;
+        tool.cutting_length_mm = 20.0;
+        tool.total_length_mm = 50.0;
+        let first = lib.add(tool.clone()).unwrap();
+        tool.name = "Plana 6 B".into();
+        let second = lib.add(tool).unwrap();
+        let mut ui = ToolUi::default();
+        assert!(ui.select_context_target(&lib, &first));
+        ui.draft.as_mut().unwrap().name = "Borrador".into();
+        assert!(!ui.select_context_target(&lib, &second));
+        assert_eq!(ui.selected_id.as_deref(), Some(first.as_str()));
+        assert_eq!(ui.draft.as_ref().unwrap().name, "Borrador");
+        ui.draft = lib.get(&first).cloned();
+        assert!(ui.select_context_target(&lib, &second));
+        assert_eq!(ui.selected_id.as_deref(), Some(second.as_str()));
+    }
 
     #[test]
     fn draft_validation_does_not_assign_identity() {
