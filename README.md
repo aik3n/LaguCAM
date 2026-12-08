@@ -24,7 +24,8 @@ El código incluye visor STL, proyectos `.lagucam`, bruto y origen, biblioteca g
 
 - Windows, PowerShell 7 y Rust según `rust-toolchain.toml`.
 - Carpeta de proyecto: `$HOME\Desktop\LaguCAM` (sin usuario ni unidad fijos).
-- Ejecutable Cargo: `cam-libre-visor.exe` (el nombre interno del paquete sigue siendo `cam-libre-visor`).
+- Ejecutable Cargo: `target/release/LaguCAM.exe` en Windows (`LaguCAM` en Linux); el paquete interno sigue siendo `cam-libre-visor`.
+- Icono oficial integrado en el ejecutable Windows y en la ventana; recursos en `assets/lagucam.png` y `assets/lagucam.ico`. En Windows MSVC no requiere herramientas adicionales a las de enlace; MinGW requiere `windres` (configurable mediante `WINDRES`).
 
 ```powershell
 $proyecto = Join-Path $HOME 'Desktop\LaguCAM'

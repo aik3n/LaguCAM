@@ -8,7 +8,7 @@ struct Information {
 }
 
 fn key() -> egui::Id {
-    egui::Id::new("lagucam_information_snapshot")
+    egui::Id::unique("lagucam_information_snapshot")
 }
 
 pub(crate) fn open(ctx: &egui::Context, title: String, text: String) {
@@ -27,7 +27,7 @@ pub(crate) fn show(ctx: &egui::Context) {
     let mut open = true;
     let mut close = false;
     egui::Window::new(format!("Información · {}", info.title))
-        .id(egui::Id::new("lagucam_information_window"))
+        .id(egui::Id::unique("lagucam_information_window"))
         .open(&mut open)
         .default_size([480.0, 340.0])
         .resizable(true)

@@ -200,6 +200,7 @@ struct Settings {
     memory: MemorySettings,
     dynamic_lod: bool,
     gizmo_snap: GizmoSnap,
+    show_grid: bool,
     show_planner_links: bool,
     show_cam_report: bool,
 }
@@ -214,6 +215,7 @@ impl Default for Settings {
             memory: MemorySettings::default(),
             dynamic_lod: true,
             gizmo_snap: GizmoSnap::default(),
+            show_grid: true,
             show_planner_links: true,
             show_cam_report: false,
         }
@@ -273,6 +275,10 @@ impl Options {
 
     pub(crate) fn gizmo_snap(&self) -> GizmoSnap {
         self.settings.gizmo_snap
+    }
+
+    pub(crate) fn show_grid(&self) -> bool {
+        self.settings.show_grid
     }
 
     pub fn dynamic_lod(&self) -> bool {
@@ -350,6 +356,13 @@ impl Options {
                 }
                 ui.separator();
                 ui.heading("Visor 3D");
+                if ui.checkbox(&mut self.settings.show_grid, "Mostrar rejilla XY")
+                    .on_hover_text("Rejilla adaptativa en Z=0 del modelo, independiente del origen CNC.")
+                    .changed()
+                {
+                    self.save();
+                    ctx.request_repaint();
+                }
                 if ui.checkbox(&mut self.settings.dynamic_lod, "Nivel de detalle dinámico (LOD)")
                     .on_hover_text("Reduce temporalmente los triángulos durante la navegación; no afecta al CAM.")
                     .changed()
@@ -593,6 +606,17 @@ mod tests {
     }
 
     #[test]
+    fn grid_defaults_visible_and_persists_hidden() {
+        let mut settings: Settings = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert!(settings.show_grid);
+        assert!(Settings::default().show_grid);
+        settings.show_grid = false;
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(!restored.show_grid);
+    }
+
+    #[test]
     fn planner_links_default_visible_and_persist_hidden() {
         let mut settings: Settings =
             serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
@@ -632,6 +656,7 @@ mod tests {
                 memory: MemorySettings::default(),
                 dynamic_lod: true,
                 gizmo_snap: GizmoSnap::default(),
+                show_grid: true,
                 show_planner_links: true,
                 show_cam_report: false,
             };
@@ -732,6 +757,7 @@ mod tests {
                 memory: MemorySettings::default(),
                 dynamic_lod: true,
                 gizmo_snap: GizmoSnap::default(),
+                show_grid: true,
                 show_planner_links: true,
                 show_cam_report: false,
             };

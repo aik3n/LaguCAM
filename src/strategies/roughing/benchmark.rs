@@ -157,7 +157,7 @@ fn report(
 }
 
 #[test]
-#[ignore = "Benchmark optativo; ejecutar con cargo test --release --bin cam-libre-visor roughing_benchmark -- --ignored --nocapture --test-threads=1"]
+#[ignore = "Benchmark optativo; ejecutar con cargo test --release --bin LaguCAM roughing_benchmark -- --ignored --nocapture --test-threads=1"]
 fn roughing_benchmark() {
     assert!(
         !cfg!(debug_assertions),

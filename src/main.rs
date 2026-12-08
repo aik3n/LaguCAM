@@ -11,6 +11,7 @@ mod cam_session;
 mod cube_gesture;
 mod diagnostics;
 mod gizmo_projection;
+mod grid_render;
 mod icons;
 mod information_ui;
 mod machine_ui;
@@ -181,6 +182,7 @@ struct App {
     renderer: Arc<Mutex<render::Render3d>>,
     stock_renderer: Arc<Mutex<stock_render::StockRenderer>>,
     workspace_renderer: Arc<workspace_render::WorkspaceRenderer>,
+    grid_renderer: Arc<grid_render::GridRenderer>,
     cam_marker_renderer: Arc<Mutex<cam_markers_3d::MarkerRenderer3d>>,
     project: project::Project,
     property_error: String,
@@ -265,6 +267,16 @@ impl App {
                 return Err(error);
             }
         };
+        let grid_renderer = match grid_render::GridRenderer::new(gl) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                workspace_renderer.destroy(gl);
+                marker_renderer.destroy(gl);
+                stock_renderer.destroy(gl);
+                mesh_renderer.destroy(gl);
+                return Err(error);
+            }
+        };
         // Biblioteca independiente de proyectos STL y ficheros .lagucam.
         let (tool_library, tool_library_path, tool_error) = match tools::storage::config_path() {
             Ok(path) => match tools::storage::load(&path) {
@@ -277,6 +289,7 @@ impl App {
             renderer: Arc::new(Mutex::new(mesh_renderer)),
             stock_renderer: Arc::new(Mutex::new(stock_renderer)),
             workspace_renderer: Arc::new(workspace_renderer),
+            grid_renderer: Arc::new(grid_renderer),
             cam_marker_renderer: Arc::new(Mutex::new(marker_renderer)),
             project: project::Project::default(),
             property_error: String::new(),
@@ -1917,6 +1930,15 @@ impl App {
         let renderer = Arc::clone(&self.renderer);
         let stock_renderer = Arc::clone(&self.stock_renderer);
         let workspace_renderer = Arc::clone(&self.workspace_renderer);
+        let grid_renderer = Arc::clone(&self.grid_renderer);
+        let grid_frame = if self.options.show_grid() {
+            self.project
+                .model
+                .as_ref()
+                .and_then(|model| grid_render::GridFrame::new(model, work_units::current(ui.ctx())))
+        } else {
+            None
+        };
         let workspace_geometry = workspace_render::WorkspaceGeometry::from_project(&self.project);
         let mut obstacle_geometries =
             workspace_render::ObstacleGeometry::from_project(&self.project);
@@ -2018,6 +2040,16 @@ impl App {
                     );
                     *pick_result.lock() = Some(hit);
                     pick_ctx.request_repaint();
+                }
+                // Rejilla despues de STL y picking, sin escribir profundidad.
+                if let Some(frame) = grid_frame {
+                    grid_renderer.paint(
+                        painter.gl(),
+                        frame,
+                        mount_mvp,
+                        pan,
+                        info.viewport.height(),
+                    );
                 }
                 // El plano es un overlay independiente; no altera picking ni la malla.
                 if let Some(geometry) = &workspace_geometry {
@@ -2642,6 +2674,7 @@ impl eframe::App for App {
         if let Some(gl) = gl {
             self.nc_playback_ui.destroy_scene_gl(gl);
             self.cam_marker_renderer.lock().destroy(gl);
+            self.grid_renderer.destroy(gl);
             self.workspace_renderer.destroy(gl);
             self.stock_renderer.lock().destroy(gl);
             self.renderer.lock().destroy(gl);
@@ -2658,6 +2691,10 @@ fn main() -> eframe::Result {
         multisampling: 4,
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_WINDOW_TITLE)
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/lagucam.png"))
+                    .expect("Icono LaguCAM integrado invalido"),
+            )
             .with_inner_size([1280.0, 800.0])
             .with_maximized(true),
         ..Default::default()

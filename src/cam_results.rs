@@ -161,6 +161,7 @@ impl CamResults {
         self.result_for(index, NcPurpose::Simulation)
     }
 
+    #[cfg(test)]
     pub(crate) fn nc_result_id(&self, index: usize) -> Option<u64> {
         self.nc_result(index)?;
         let id = self.entries.get(&index)?.id;
@@ -184,6 +185,7 @@ impl CamResults {
         Some(self.provenance(&index)?.tool_signature().clone())
     }
 
+    #[cfg(test)]
     pub(crate) fn nc_tool_signature(&self, index: usize) -> Option<ToolSignature> {
         self.tool_signature_for(index, NcPurpose::Export)
     }
