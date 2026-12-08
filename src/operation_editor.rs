@@ -196,6 +196,7 @@ pub(crate) struct OperationEditor {
     editor_draft: Option<OperationEditorDraft>,
     editor_tab: OperationEditorTab,
     area_gizmo: crate::operation_area_gizmo::AreaGizmo,
+    height_gizmo: crate::motion_height_gizmo::HeightGizmo,
     editor_error: String,
     confirm_delete_operation: bool,
 }
@@ -204,6 +205,7 @@ impl OperationEditor {
     pub fn open_editor(&mut self, index: usize, project: &Project) {
         if let Some(op) = project.operations.items.get(index) {
             // Solo un editor: al editar otra operacion se descarta el borrador anterior.
+            self.height_gizmo.cancel();
             self.area_gizmo = Default::default();
             self.editing = Some(index);
             self.editor_draft = Some(OperationEditorDraft::from_operation(op));
@@ -227,10 +229,12 @@ impl OperationEditor {
         if from == to {
             return;
         }
+        self.height_gizmo.cancel();
         self.editing = self.editing.map(|index| remap(index, from, to));
     }
 
     pub fn operation_deleted(&mut self, deleted: usize) {
+        self.height_gizmo.cancel();
         let previous_editor = self.editing;
         self.editing = self
             .editing
@@ -239,6 +243,7 @@ impl OperationEditor {
             // Cerrar el editor si la operacion borrada estaba abierta; si
             // era una anterior, conservar el borrador de la que sigue abierta.
             if self.editing.is_none() {
+                self.height_gizmo.cancel();
                 self.area_gizmo = Default::default();
                 self.editor_draft = None;
                 self.editor_error.clear();
@@ -247,6 +252,7 @@ impl OperationEditor {
     }
 
     pub(crate) fn clear_source(&mut self) {
+        self.height_gizmo.cancel();
         self.area_gizmo = Default::default();
         self.editing = None;
         self.editor_draft = None;
@@ -311,6 +317,91 @@ impl OperationEditor {
                 ui, project, draft.area, rect, mvp, pointer, enabled, reserved,
             );
         }
+    }
+
+    // La seguridad pertenece al proyecto; la aproximacion, al borrador de cada operacion.
+    fn height_context(
+        &self,
+        project: &Project,
+    ) -> Option<(crate::motion_height_gizmo::Target, f64)> {
+        use crate::{motion_height_gizmo::Target, project::selection::Selection};
+        if project.selection == Selection::Operations {
+            return Some((Target::Clearance, project.clearance_mm));
+        }
+        if self.editor_tab != OperationEditorTab::Movimientos || self.confirm_delete_operation {
+            return None;
+        }
+        let index = self.editing?;
+        if project.selection != Selection::Operation(index)
+            || project.operations.items.get(index).is_none()
+        {
+            return None;
+        }
+        let offset = match &self.editor_draft.as_ref()?.kind {
+            OperationKind::ParallelTest(p) => p.approach_mm,
+            OperationKind::Roughing(p) => p.approach_mm,
+            OperationKind::Placeholder => return None,
+        };
+        Some((Target::Approach(index), offset))
+    }
+
+    pub(crate) fn cancel_height_drag(&mut self) {
+        self.height_gizmo.cancel();
+    }
+
+    pub(crate) fn update_height_gizmo(
+        &mut self,
+        ui: &egui::Ui,
+        project: &mut Project,
+        rect: egui::Rect,
+        mvp: glam::Mat4,
+        can_start: bool,
+        enabled: bool,
+        snap: crate::options::GizmoSnap,
+        reserved: &[Option<egui::Rect>],
+    ) -> bool {
+        use crate::motion_height_gizmo::Target;
+        let current = self.height_context(project);
+        let (blocked, change) = self.height_gizmo.update(
+            ui, project, current, rect, mvp, can_start, enabled, snap, reserved,
+        );
+        match change {
+            // App detecta clearance_mm modificado e invalida el CAM por la via habitual.
+            Some((Target::Clearance, value)) => project.clearance_mm = value,
+            Some((Target::Approach(_), value)) => {
+                if let Some(draft) = &mut self.editor_draft {
+                    match &mut draft.kind {
+                        OperationKind::ParallelTest(p) => p.approach_mm = value,
+                        OperationKind::Roughing(p) => p.approach_mm = value,
+                        OperationKind::Placeholder => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        blocked
+    }
+
+    pub(crate) fn paint_height_gizmo(
+        &self,
+        ui: &egui::Ui,
+        project: &Project,
+        rect: egui::Rect,
+        mvp: glam::Mat4,
+        pointer: Option<egui::Pos2>,
+        enabled: bool,
+        reserved: &[Option<egui::Rect>],
+    ) {
+        self.height_gizmo.paint(
+            ui,
+            project,
+            self.height_context(project),
+            rect,
+            mvp,
+            pointer,
+            enabled,
+            reserved,
+        );
     }
 
     pub(crate) fn show_editor(
@@ -547,6 +638,7 @@ impl OperationEditor {
                             }
                             OperationEditorTab::Movimientos => {
                                 ui.heading("Movimientos");
+                                ui.small("Plano de aproximación nominal sobre bruto/STL; la trayectoria calculada puede requerir una altura mayor.");
                                 match &mut draft.kind {
                                     OperationKind::ParallelTest(p) => parallel_editor::show_motion_fields(
                                         ui, p, units, running, project.clearance_mm,
@@ -764,6 +856,7 @@ impl OperationEditor {
             self.editor_error.clear();
         }
         if !window_open || cancel_edit || accept {
+            self.height_gizmo.cancel();
             self.area_gizmo = Default::default();
             ctx.request_repaint();
             self.editing = None;

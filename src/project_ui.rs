@@ -1059,15 +1059,7 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                     .drag_mm(ui, &mut clearance, 0.5, Some((0.01, 1_000_000.0)))
                     .changed()
                 {
-                    let validation =
-                        crate::project::validate_clearance_mm(clearance).and_then(|()| {
-                            for op in &project.operations.items {
-                                op.kind
-                                    .validate_with_clearance(clearance)
-                                    .map_err(|e| format!("{}: {e}", op.name))?;
-                            }
-                            Ok(())
-                        });
+                    let validation = project.validate_clearance_for_operations(clearance);
                     match validation {
                         Ok(()) => {
                             project.clearance_mm = clearance;

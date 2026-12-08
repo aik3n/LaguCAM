@@ -15,6 +15,7 @@ mod icons;
 mod information_ui;
 mod machine_ui;
 mod material_ui;
+mod motion_height_gizmo;
 mod nav_cube;
 mod navigation;
 mod nc_export_ui;
@@ -1636,6 +1637,7 @@ impl App {
             self.cube_gesture.abort();
             self.cube_transition = None;
             self.operation_editor.cancel_area_drag();
+            self.operation_editor.cancel_height_drag();
             self.obstacle_gizmo.cancel(&mut self.project);
             return;
         }
@@ -1726,7 +1728,20 @@ impl App {
             self.options.gizmo_snap(),
             &area_reserved,
         );
-        if area_blocks_navigation {
+        let height_blocks_navigation = self.operation_editor.update_height_gizmo(
+            ui,
+            &mut self.project,
+            rect,
+            gizmo_mvp,
+            response.hovered()
+                && !over_projection_control
+                && !over_nav_cube
+                && !area_blocks_navigation,
+            area_gizmo_enabled,
+            self.options.gizmo_snap(),
+            &area_reserved,
+        );
+        if area_blocks_navigation || height_blocks_navigation {
             self.pending_pick = None;
             *self.pick_result.lock() = None;
             self.pivot_press = PivotPress::default();
@@ -1740,11 +1755,13 @@ impl App {
             response.hovered()
                 && !over_projection_control
                 && !over_nav_cube
-                && !area_blocks_navigation,
+                && !area_blocks_navigation
+                && !height_blocks_navigation,
             gizmo_enabled,
             self.options.gizmo_snap(),
         );
-        let gizmo_blocks_navigation = obstacle_blocks_navigation || area_blocks_navigation;
+        let gizmo_blocks_navigation =
+            obstacle_blocks_navigation || area_blocks_navigation || height_blocks_navigation;
         let cube_input = self.cube_gesture.update(
             cube_start,
             cube_position,
@@ -1999,7 +2016,7 @@ impl App {
             },
             graduated_axes,
             !gizmo_blocks_navigation && response.clicked() && !over_nav_cube,
-            if cube_input.consumed || area_blocks_navigation {
+            if cube_input.consumed || area_blocks_navigation || height_blocks_navigation {
                 None
             } else {
                 response.hover_pos()
@@ -2129,6 +2146,23 @@ impl App {
             rect,
             mount_mvp,
             if over_projection_control || over_nav_cube || obstacle_blocks_navigation {
+                None
+            } else {
+                response.hover_pos()
+            },
+            area_gizmo_enabled,
+            &area_reserved,
+        );
+        self.operation_editor.paint_height_gizmo(
+            ui,
+            &self.project,
+            rect,
+            mount_mvp,
+            if over_projection_control
+                || over_nav_cube
+                || obstacle_blocks_navigation
+                || area_blocks_navigation
+            {
                 None
             } else {
                 response.hover_pos()

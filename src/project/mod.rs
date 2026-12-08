@@ -73,6 +73,17 @@ impl Default for Project {
 }
 
 impl Project {
+    /// La edicion numerica y grafica comparten la misma validacion de despeje global.
+    pub(crate) fn validate_clearance_for_operations(&self, value: f64) -> Result<(), String> {
+        validate_clearance_mm(value)?;
+        for op in &self.operations.items {
+            op.kind
+                .validate_with_clearance(value)
+                .map_err(|e| format!("{}: {e}", op.name))?;
+        }
+        Ok(())
+    }
+
     /// Aplica las unidades y transformaciones sin sobrescribir el STL original.
     /// El bruto vuelve a los limites fisicos del modelo; revisar ajustes manuales.
     pub fn set_model_transform(&mut self, value: ModelTransform) -> Result<(), String> {
