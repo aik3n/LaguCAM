@@ -149,13 +149,13 @@ impl ToolUi {
             .show(ctx, |ui| {
                 if self.blocked {
                     ui.colored_label(
-                        egui::Color32::RED,
+                        ui.visuals().error_fg_color,
                         "La biblioteca guardada no se puede leer. No se sobrescribirá.",
                     );
                     ui.small("Revisa o respalda tools.json antes de recuperar la biblioteca.");
                 }
                 if !self.error.is_empty() {
-                    ui.colored_label(egui::Color32::LIGHT_RED, &self.error);
+                    ui.colored_label(ui.visuals().error_fg_color, &self.error);
                 }
                 ui.separator();
                 ui.columns(2, |columns| {
@@ -339,7 +339,7 @@ impl ToolUi {
             if let Some(tool) = self.selected_id.as_deref().and_then(|id| lib.get(id)) {
                 ui.separator();
                 ui.colored_label(
-                    egui::Color32::YELLOW,
+                    ui.visuals().warn_fg_color,
                     format!("¿Eliminar definitivamente «{}»?", tool.name),
                 );
                 ui.horizontal(|ui| {
@@ -408,7 +408,7 @@ impl ToolUi {
             });
         let validation = validate_draft(draft);
         if let Err(error) = &validation {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         ui.separator();
         ui.horizontal(|ui| {

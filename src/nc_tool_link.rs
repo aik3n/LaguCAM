@@ -13,11 +13,11 @@ pub enum ToolLinkStatus {
 }
 
 impl ToolLinkStatus {
-    pub fn color(self) -> egui::Color32 {
+    pub fn color(self, visuals: &egui::Visuals) -> egui::Color32 {
         match self {
-            Self::Verified => egui::Color32::LIGHT_GREEN,
-            Self::Manual => egui::Color32::YELLOW,
-            Self::Unproven => egui::Color32::LIGHT_RED,
+            Self::Verified => crate::options::success_color(visuals),
+            Self::Manual => visuals.warn_fg_color,
+            Self::Unproven => visuals.error_fg_color,
         }
     }
 

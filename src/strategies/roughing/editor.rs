@@ -115,7 +115,7 @@ pub(crate) fn show_strategy_fields(
             show_contour_fields(ui, p, units);
         }
         if let Err(error) = p.validate() {
-            ui.colored_label(egui::Color32::YELLOW, error);
+            ui.colored_label(ui.visuals().warn_fg_color, error);
         }
     });
 }
@@ -248,7 +248,7 @@ pub(crate) fn show_motion_fields(
             units.length(clearance_mm, 3)
         ));
         if let Err(error) = p.validate_with_clearance(clearance_mm) {
-            ui.colored_label(egui::Color32::YELLOW, error);
+            ui.colored_label(ui.visuals().warn_fg_color, error);
         }
     });
 }

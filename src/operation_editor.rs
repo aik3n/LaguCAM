@@ -319,7 +319,7 @@ impl OperationEditor {
                                         ui.end_row();
                                     });
                                     if draft.name.trim().is_empty() {
-                                        ui.colored_label(egui::Color32::YELLOW, "Nombre obligatorio");
+                                        ui.colored_label(ui.visuals().warn_fg_color, "Nombre obligatorio");
                                     }
                                 });
                                 ui.separator();
@@ -382,7 +382,7 @@ impl OperationEditor {
                                         if matches!(&draft.kind, OperationKind::Roughing(_))
                                             && !matches!(&tool.geometry, ToolGeometry::Flat { .. })
                                         {
-                                            ui.colored_label(egui::Color32::YELLOW,
+                                            ui.colored_label(ui.visuals().warn_fg_color,
                                                 "Desbaste: selecciona una fresa plana.");
                                         }
                                         if cam.geometry_step_mm().is_none() && !matches!(&tool.geometry,
@@ -392,7 +392,7 @@ impl OperationEditor {
                                             ui.small("Esta geometria requiere el motor Z-grid.");
                                         }
                                     } else {
-                                        ui.colored_label(egui::Color32::YELLOW,
+                                        ui.colored_label(ui.visuals().warn_fg_color,
                                             "La fresa asignada no existe en la biblioteca.");
                                     }
                                 }
@@ -472,10 +472,10 @@ impl OperationEditor {
                                             ui.end_row();
                                         });
                                         if draft.conditions.feed_mm_min.is_some_and(|f| !f.is_finite() || f <= 0.0 || f > 1_000_000.0) {
-                                            ui.colored_label(egui::Color32::YELLOW, "F debe ser positivo");
+                                            ui.colored_label(ui.visuals().warn_fg_color, "F debe ser positivo");
                                         }
                                         if draft.conditions.spindle_rpm.is_some_and(|s| !s.is_finite() || s <= 0.0 || s > 1_000_000.0) {
-                                            ui.colored_label(egui::Color32::YELLOW, "S debe ser positivo");
+                                            ui.colored_label(ui.visuals().warn_fg_color, "S debe ser positivo");
                                         }
                                     });
                                 } else {
@@ -502,12 +502,12 @@ impl OperationEditor {
                     .and_then(|()| draft.kind.validate_with_clearance(project.clearance_mm))
                     .and_then(|()| validate_strategy_tool(&draft, tool_library));
                 if let Err(error) = &validation {
-                    ui.colored_label(egui::Color32::YELLOW, error.as_str());
+                    ui.colored_label(ui.visuals().warn_fg_color, error.as_str());
                 }
                 let area_support = draft.kind.validate_area_for_calculation(draft.area, project);
                 if validation.is_ok() {
                     if let Err(error) = &area_support {
-                        ui.colored_label(egui::Color32::YELLOW, error.as_str());
+                        ui.colored_label(ui.visuals().warn_fg_color, error.as_str());
                     }
                 }
                 match &draft.kind {
@@ -522,7 +522,7 @@ impl OperationEditor {
                     }
                 }
                 if !self.editor_error.is_empty() {
-                    ui.colored_label(egui::Color32::LIGHT_RED, &self.editor_error);
+                    ui.colored_label(ui.visuals().error_fg_color, &self.editor_error);
                 }
                 let message = cam.calculation_message();
                 if !running && !message.is_empty() && !message.starts_with("ERROR") {
@@ -546,11 +546,11 @@ impl OperationEditor {
                     let report = &result.validation;
                     ui.separator();
                     let color = if !report.is_structurally_valid() {
-                        egui::Color32::LIGHT_RED
+                        ui.visuals().error_fg_color
                     } else if report.cutting_moves == 0 {
-                        egui::Color32::YELLOW
+                        ui.visuals().warn_fg_color
                     } else {
-                        egui::Color32::LIGHT_GREEN
+                        crate::options::success_color(ui.visuals())
                     };
                     ui.colored_label(
                         color,
@@ -569,8 +569,8 @@ impl OperationEditor {
                             _ => "Operacion".to_owned(),
                         };
                         let issue_color = match issue.severity {
-                            Severity::Error => egui::Color32::LIGHT_RED,
-                            Severity::Warning => egui::Color32::YELLOW,
+                            Severity::Error => ui.visuals().error_fg_color,
+                            Severity::Warning => ui.visuals().warn_fg_color,
                         };
                         ui.colored_label(
                             issue_color,
@@ -611,7 +611,7 @@ impl OperationEditor {
                                         }
                                         _ => {
                                             ui.colored_label(
-                                                egui::Color32::LIGHT_RED,
+                                                ui.visuals().error_fg_color,
                                                 "Error al convertir los extremos al cero de trabajo",
                                             );
                                         }
@@ -622,7 +622,7 @@ impl OperationEditor {
                             }
                             Err(error) => {
                                 ui.colored_label(
-                                    egui::Color32::YELLOW,
+                                    ui.visuals().warn_fg_color,
                                     format!("Origen de trabajo: {error}"),
                                 );
                             }
@@ -649,7 +649,7 @@ impl OperationEditor {
                 ui.allocate_ui(egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 8.0), |ui| {
                     if confirm_delete && !running {
                         ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::LIGHT_RED, "¿Eliminar definitivamente esta operación?");
+                        ui.colored_label(ui.visuals().error_fg_color, "¿Eliminar definitivamente esta operación?");
                         if ui.button("Sí, eliminar").clicked() {
                             delete_now = true;
                         }

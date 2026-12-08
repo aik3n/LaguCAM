@@ -307,7 +307,7 @@ impl CamPanel {
                                             r.skipped_interior
                                         ));
                                         if let Some(d) = &r.contour_preview {
-                                            ui.colored_label(egui::Color32::YELLOW, "Contornos experimental: NC y simulacion no habilitados");
+                                            ui.colored_label(ui.visuals().warn_fg_color, "Contornos experimental: NC y simulacion no habilitados");
                                             ui.label(format!("Grupos aceptados: {} · rechazados: {}", d.accepted_batches, d.rejected_batches));
                                             ui.label(format!("Contornos sin resolver: {}", d.unresolved_nodes));
                                             ui.collapsing("Material pendiente estimado por nivel (mm²)", |ui| {

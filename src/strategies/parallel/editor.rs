@@ -77,16 +77,16 @@ pub(crate) fn show_strategy_fields(
             ui.end_row();
         });
         if !p.stepover.is_finite() || p.stepover <= 0.0 || p.stepover > 1_000_000.0 {
-            ui.colored_label(egui::Color32::YELLOW, "Paso lateral invalido");
+            ui.colored_label(ui.visuals().warn_fg_color, "Paso lateral invalido");
         }
         if !p.longitudinal.is_finite() || p.longitudinal <= 0.0 || p.longitudinal > 1_000_000.0 {
-            ui.colored_label(egui::Color32::YELLOW, "Paso longitudinal invalido");
+            ui.colored_label(ui.visuals().warn_fg_color, "Paso longitudinal invalido");
         }
         if p.offset_z_mm < 0.0 {
-            ui.colored_label(egui::Color32::YELLOW, "Offset Z negativo: riesgo de sobremecanizado");
+            ui.colored_label(ui.visuals().warn_fg_color, "Offset Z negativo: riesgo de sobremecanizado");
         }
         if !p.allowance_mm.is_finite() || !(0.0..=1_000_000.0).contains(&p.allowance_mm) {
-            ui.colored_label(egui::Color32::YELLOW, "Sobrematerial inválido");
+            ui.colored_label(ui.visuals().warn_fg_color, "Sobrematerial inválido");
         }
     });
 }
@@ -112,7 +112,7 @@ pub(crate) fn show_motion_fields(
             ui.end_row();
         });
         if let Err(error) = p.validate_with_clearance(clearance_mm) {
-            ui.colored_label(egui::Color32::YELLOW, error);
+            ui.colored_label(ui.visuals().warn_fg_color, error);
         }
     });
 }
@@ -164,7 +164,7 @@ pub(crate) fn show_estimate(
                 }
             }
             Some(Err(error)) => {
-                ui.colored_label(egui::Color32::YELLOW, error.as_str());
+                ui.colored_label(ui.visuals().warn_fg_color, error.as_str());
             }
             None => {
                 ui.small("Una operacion sin estrategia no puede generar.");

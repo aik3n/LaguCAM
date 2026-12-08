@@ -922,7 +922,7 @@ impl MaterialUi {
         }
         self.tick_sparse_worker(ui.ctx(), playhead);
         ui.collapsing("Simulacion de arranque de material · Heightfield 2.5D", |ui| {
-            ui.colored_label(egui::Color32::YELLOW,
+            ui.colored_label(ui.visuals().warn_fg_color,
                 "Vista aproximada para fresado 3 ejes vertical. No simula socavados, mango, fijaciones ni seguridad CNC.");
             let previous_tool = self.selected_tool_id.clone();
             let selected = self.selected_tool_id.as_ref().and_then(|id| library.get(id))
@@ -997,7 +997,7 @@ impl MaterialUi {
                     stats.tiles, stats.height_bytes as f64 / 1_048_576.0, stats.checkpoints));
                 let vertices = nx.checked_mul(ny).unwrap_or(usize::MAX);
                 if vertices > 4_500_000 {
-                    ui.colored_label(egui::Color32::RED,
+                    ui.colored_label(ui.visuals().error_fg_color,
                         format!("Superficie demasiado grande para el renderer continuo: {vertices} vertices. No se decima."));
                 }
                 ui.small("Geometria completa indexada, sombreado por cara; las alturas no se suavizan.");
@@ -1011,12 +1011,12 @@ impl MaterialUi {
                 if let Some(snapshot) = &self.snapshot {
                     let step = snapshot.stock.size_mm[0] / (field.cells[0]-1) as f64;
                     if snapshot.tool.geometry.diameter_mm() < step * 2.0 {
-                        ui.colored_label(egui::Color32::YELLOW,
+                        ui.colored_label(ui.visuals().warn_fg_color,
                             format!("Fresa estrecha respecto a la malla (paso X {:.3} mm). Aumenta resolucion para mejor detalle.", step));
                     }
                 }
                 if field.rapid_cut_moves > 0 {
-                    ui.colored_label(egui::Color32::YELLOW,
+                    ui.colored_label(ui.visuals().warn_fg_color,
                         format!("AVISO: {} movimientos G0 retiran material con husillo activo.", field.rapid_cut_moves));
                 }
                 ui.small("El calculo utiliza el texto NC final. El dibujo limita el numero de triangulos para mantener fluidez; la resolucion geometrica se conserva en memoria.");

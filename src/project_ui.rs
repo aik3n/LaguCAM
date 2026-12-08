@@ -20,7 +20,7 @@ enum TreeIcon {
     Operation,
 }
 
-fn paint_tree_icon(ui: &egui::Ui, rect: egui::Rect, icon: TreeIcon, header: bool, selected: bool) {
+fn paint_tree_icon(ui: &egui::Ui, rect: egui::Rect, icon: TreeIcon, header: bool, _selected: bool) {
     let center = if header {
         // La cabecera coloca el icono en un rectangulo propio, sin espacios de texto.
         rect.center()
@@ -28,7 +28,7 @@ fn paint_tree_icon(ui: &egui::Ui, rect: egui::Rect, icon: TreeIcon, header: bool
         egui::pos2(rect.left() + 9.0, rect.center().y)
     };
     // Identidad de cada nodo, independiente del estado de seleccion y del CAM.
-    // En tema claro sin seleccionar se usan tonos mas oscuros para el contraste.
+    // En tema claro se usan tonos oscuros incluso al seleccionar.
     let (bright, dark) = match icon {
         TreeIcon::Project => ([240, 190, 75], [135, 94, 15]),
         TreeIcon::Model => ([185, 157, 250], [115, 67, 170]),
@@ -39,11 +39,7 @@ fn paint_tree_icon(ui: &egui::Ui, rect: egui::Rect, icon: TreeIcon, header: bool
         TreeIcon::Operations => ([65, 205, 200], [12, 118, 117]),
         TreeIcon::Operation => ([65, 205, 200], [12, 118, 117]),
     };
-    let [r, g, b] = if ui.visuals().dark_mode || selected {
-        bright
-    } else {
-        dark
-    };
+    let [r, g, b] = if ui.visuals().dark_mode { bright } else { dark };
     let color = egui::Color32::from_rgb(r, g, b);
     let glyph = match icon {
         TreeIcon::Project => crate::icons::FOLDER,
@@ -724,7 +720,7 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                     ui.ctx().data_mut(|data| data.insert_temp(id, candidate));
                 }
                 if let Err(message) = candidate.validate() {
-                    ui.colored_label(egui::Color32::LIGHT_RED, message);
+                    ui.colored_label(ui.visuals().error_fg_color, message);
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Restablecer valores").clicked() {
@@ -815,7 +811,7 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                         Ok(mut extras) => {
                             if extras.iter().any(|extra| *extra < 0.0) {
                                 ui.colored_label(
-                                    egui::Color32::YELLOW,
+                                    ui.visuals().warn_fg_color,
                                     "El bruto manual no contiene completamente el STL. Ajusta sus límites antes de usar extras.",
                                 );
                             }
@@ -857,7 +853,7 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                             }
                         }
                         Err(message) => {
-                            ui.colored_label(egui::Color32::RED, message);
+                            ui.colored_label(ui.visuals().error_fg_color, message);
                         }
                     }
                     if ui.button("Ajustar a límites del STL").clicked() {
@@ -913,7 +909,7 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                 match rect {
                     Ok(_) => {}
                     Err(message) => {
-                        ui.colored_label(egui::Color32::RED, message);
+                        ui.colored_label(ui.visuals().error_fg_color, message);
                     }
                 }
             } else {
@@ -951,7 +947,7 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
                     }
                 });
                 if obstacle.offset[2] < 0.0 {
-                    ui.colored_label(egui::Color32::YELLOW, "Z negativa de un proyecto anterior. Edita Z para ajustarla a 0 o más. Una copia tendrá Z = 0.");
+                    ui.colored_label(ui.visuals().warn_fg_color, "Z negativa de un proyecto anterior. Edita Z para ajustarla a 0 o más. Una copia tendrá Z = 0.");
                 }
                 ui.horizontal(|ui| {
                     ui.label(format!("Dimensiones ({})", units.symbol()));
@@ -1086,7 +1082,7 @@ pub fn properties(ui: &mut egui::Ui, project: &mut Project, error: &mut String) 
         Selection::Operation(_) => {}
     }
     if !error.is_empty() {
-        ui.colored_label(egui::Color32::RED, error.as_str());
+        ui.colored_label(ui.visuals().error_fg_color, error.as_str());
     }
     open_model
 }

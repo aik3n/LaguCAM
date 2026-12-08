@@ -718,7 +718,7 @@ impl NcExportUi {
         ui.heading("Resultados del programa NC");
         if available.is_empty() {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                ui.visuals().error_fg_color,
                 "\u{2716} No hay una operacion CAM lista para exportar.",
             );
         }
@@ -735,7 +735,7 @@ impl NcExportUi {
         ui.small(format!("Maquina global: {}", machine_ui.display_name()));
         if profiles.is_empty() {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                ui.visuals().error_fg_color,
                 "\u{2716} Postprocesador global no disponible. Revisa su configuracion.",
             );
         }
@@ -749,7 +749,7 @@ impl NcExportUi {
             ));
             if !profile.start_commands.is_empty() || !profile.end_commands.is_empty() {
                 ui.colored_label(
-                    egui::Color32::YELLOW,
+                    ui.visuals().warn_fg_color,
                     "\u{26a0} Start/End personalizados pueden introducir movimientos adicionales.",
                 );
             }
@@ -785,7 +785,7 @@ impl NcExportUi {
                 }
                 Err(reason) => {
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        ui.visuals().warn_fg_color,
                         format!("\u{26a0} Metricas NC no disponibles: {reason}"),
                     );
                 }
@@ -800,7 +800,7 @@ impl NcExportUi {
                 }
                 Some(Err(reason)) => {
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        ui.visuals().warn_fg_color,
                         format!("\u{26a0} Verificacion no disponible: {reason}"),
                     );
                 }
@@ -818,7 +818,7 @@ impl NcExportUi {
                             for (issue_index, issue) in report.issues.iter().enumerate() {
                                 let (symbol, color) = match issue.severity {
                                     VerificationSeverity::Warning => {
-                                        ("\u{26a0}", egui::Color32::YELLOW)
+                                        ("\u{26a0}", ui.visuals().warn_fg_color)
                                     }
                                     VerificationSeverity::Info => {
                                         ("\u{24d8}", ui.visuals().text_color())
@@ -870,7 +870,7 @@ impl NcExportUi {
             ui.separator();
             if self.message.starts_with("ERROR:") {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    ui.visuals().error_fg_color,
                     format!("\u{2716} {}", self.message),
                 );
             } else {

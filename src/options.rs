@@ -412,7 +412,7 @@ impl Options {
                             ui.small("75 % de la memoria disponible al comenzar cada cálculo.");
                             match memory.budget_bytes() {
                                 Ok(bytes) => { ui.small(format!("Presupuesto actual estimado: {:.2} GiB", bytes as f64 / GIB)); }
-                                Err(error) => { ui.colored_label(egui::Color32::YELLOW, error); }
+                                Err(error) => { ui.colored_label(ui.visuals().warn_fg_color, error); }
                             }
                         }
                         MemoryMode::Manual => {
@@ -439,10 +439,19 @@ impl Options {
                 if let Some(path) = self.path.as_ref() { ui.monospace(path.display().to_string()); }
                 ui.small("Configuración local: fuera de target en desarrollo; junto al ejecutable en distribución.");
                 if let Some(error) = &self.error {
-                    ui.colored_label(egui::Color32::RED, error.as_str());
+                    ui.colored_label(ui.visuals().error_fg_color, error.as_str());
                 }
             });
         self.open = open;
+    }
+}
+
+/// Color semantico de exito: legible sobre las superficies de cada tema.
+pub(crate) fn success_color(visuals: &egui::Visuals) -> egui::Color32 {
+    if visuals.dark_mode {
+        egui::Color32::from_rgb(118, 218, 156)
+    } else {
+        egui::Color32::from_rgb(15, 102, 52)
     }
 }
 
@@ -459,7 +468,7 @@ fn apply_theme(ctx: &egui::Context, theme: Theme) {
             [23, 28, 35],
             [53, 61, 72],
             [67, 80, 96],
-            [57, 103, 150],
+            [46, 78, 115],
             [78, 149, 216],
         ),
         Theme::Light => (
@@ -469,7 +478,7 @@ fn apply_theme(ctx: &egui::Context, theme: Theme) {
             [255, 255, 255],
             [222, 230, 239],
             [205, 219, 234],
-            [159, 191, 225],
+            [193, 214, 238],
             [34, 103, 169],
         ),
     };
@@ -481,7 +490,22 @@ fn apply_theme(ctx: &egui::Context, theme: Theme) {
         egui::Color32::from_rgb(inactive[0], inactive[1], inactive[2]);
     visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(hovered[0], hovered[1], hovered[2]);
     visuals.widgets.active.bg_fill = egui::Color32::from_rgb(active[0], active[1], active[2]);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(accent[0], accent[1], accent[2]);
+    // La seleccion y los colores semanticos son pares de fondo/primer plano,
+    // independientes del acento de los enlaces.
+    let (selection, selection_text, error, warning) = match theme {
+        Theme::Dark => (
+            [45, 80, 120],
+            [235, 243, 250],
+            [255, 180, 180],
+            [255, 213, 110],
+        ),
+        Theme::Light => ([199, 220, 241], [22, 46, 74], [160, 24, 34], [122, 75, 0]),
+    };
+    visuals.selection.bg_fill = egui::Color32::from_rgb(selection[0], selection[1], selection[2]);
+    visuals.selection.stroke.color =
+        egui::Color32::from_rgb(selection_text[0], selection_text[1], selection_text[2]);
+    visuals.error_fg_color = egui::Color32::from_rgb(error[0], error[1], error[2]);
+    visuals.warn_fg_color = egui::Color32::from_rgb(warning[0], warning[1], warning[2]);
     visuals.hyperlink_color = egui::Color32::from_rgb(accent[0], accent[1], accent[2]);
     // En egui 0.37 cambiar solo los Visuals NO cambia el tema activo:
     // ThemePreference::System puede seleccionar el tema opuesto al guardado.
@@ -631,6 +655,52 @@ mod tests {
                 .as_str(),
             Some("inch")
         );
+    }
+
+    #[test]
+    fn semantic_text_contrasts_on_configured_surfaces() {
+        fn luminance(c: egui::Color32) -> f64 {
+            fn linear(v: u8) -> f64 {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+        }
+        fn contrast(a: egui::Color32, b: egui::Color32) -> f64 {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+        let ctx = egui::Context::default();
+        for (theme, active) in [
+            (Theme::Light, egui::Theme::Light),
+            (Theme::Dark, egui::Theme::Dark),
+        ] {
+            apply_theme(&ctx, theme);
+            let style = ctx.style_of(active);
+            let v = &style.visuals;
+            for fg in [v.error_fg_color, v.warn_fg_color, success_color(v)] {
+                for bg in [
+                    v.panel_fill,
+                    v.window_fill,
+                    v.faint_bg_color,
+                    v.extreme_bg_color,
+                    v.widgets.inactive.bg_fill,
+                    v.widgets.hovered.bg_fill,
+                    v.widgets.active.bg_fill,
+                    v.selection.bg_fill,
+                ] {
+                    assert!(
+                        contrast(fg, bg) >= 4.5,
+                        "Contraste insuficiente: {fg:?} / {bg:?}"
+                    );
+                }
+            }
+            assert!(contrast(v.selection.stroke.color, v.selection.bg_fill) >= 4.5);
+        }
     }
 
     #[test]

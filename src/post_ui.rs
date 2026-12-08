@@ -191,7 +191,7 @@ impl PostUi {
                 ui.small("Config/postprocessor.json. La antigua postprocessors.json se conserva intacta, sin utilizar.");
                 if !self.message.is_empty() {
                     let color = if self.blocked || self.message.starts_with("ERROR") {
-                        egui::Color32::LIGHT_RED
+                        ui.visuals().error_fg_color
                     } else { ui.visuals().text_color() };
                     ui.colored_label(color, &self.message);
                 }
@@ -211,7 +211,7 @@ impl PostUi {
                         self.draft = PostProcessorProfile::grbl_3axis_mm();
                     }
                 });
-                ui.colored_label(egui::Color32::YELLOW,
+                ui.colored_label(ui.visuals().warn_fg_color,
                     "Tn M6 requiere un controlador o macro M6 compatible y configurado. LaguCAM no puede verificar el cambio fisico.");
                 ui.separator();
                 let mut save = false;

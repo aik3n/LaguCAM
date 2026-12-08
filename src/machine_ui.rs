@@ -225,7 +225,7 @@ impl MachineUi {
                 ui.small("Los datos son informativos: aun no verifican limites fisicos, fijaciones ni seguridad CNC.");
                 if !self.message.is_empty() {
                     ui.colored_label(if self.blocked || self.message.starts_with("ERROR") {
-                        egui::Color32::LIGHT_RED
+                        ui.visuals().error_fg_color
                     } else { ui.visuals().text_color() }, &self.message);
                 }
                 ui.horizontal(|ui| {

@@ -1453,15 +1453,15 @@ impl App {
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(80));
             } else if let Some(error) = self.nc_playback_ui.detached_error(&self.project) {
-                ui.colored_label(egui::Color32::RED, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             } else if self.sample_profile_job.is_some() {
                 ui.label("Calculando perfiles");
                 ui.spinner();
                 ui.ctx().request_repaint_after(Duration::from_millis(80));
             } else if self.message.starts_with("ERROR") {
-                ui.colored_label(egui::Color32::RED, &self.message);
+                ui.colored_label(ui.visuals().error_fg_color, &self.message);
             } else if self.cam.calculation_message().starts_with("ERROR") {
-                ui.colored_label(egui::Color32::RED, self.cam.calculation_message());
+                ui.colored_label(ui.visuals().error_fg_color, self.cam.calculation_message());
             }
         });
     }

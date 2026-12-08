@@ -1766,7 +1766,7 @@ impl NcPlaybackUi {
                             ui.small("Material no calculado o no retenido");
                         }
                         if let Some((_, error)) = &self.panel_error {
-                            ui.colored_label(egui::Color32::RED, error);
+                            ui.colored_label(ui.visuals().error_fg_color, error);
                         }
                     });
             });
@@ -2920,13 +2920,13 @@ impl NcPlaybackUi {
                         }
                         let status = self.material.compact_status();
                         if status.contains("ERROR") || status.contains("Fresa o bruto modificado") {
-                            ui.colored_label(egui::Color32::RED, status);
+                            ui.colored_label(ui.visuals().error_fg_color, status);
                         }
                         if self
                             .message
                             .starts_with("No se pudo cambiar la simulacion:")
                         {
-                            ui.colored_label(egui::Color32::RED, &self.message);
+                            ui.colored_label(ui.visuals().error_fg_color, &self.message);
                         }
                     });
             });
@@ -3165,7 +3165,7 @@ impl NcPlaybackUi {
                 }
                 ui.label(&self.source_name);
             });
-            ui.colored_label(egui::Color32::YELLOW,
+            ui.colored_label(ui.visuals().warn_fg_color,
                     "Reproduccion geometrica; NO verifica colisiones, aceleraciones ni seguridad de maquina.");
             ui.separator();
             ui.label("Posicion inicial de la punta de herramienta, en coordenadas de trabajo (mm), ANTES de Start:");
@@ -3313,7 +3313,7 @@ impl NcPlaybackUi {
                     trace_changes_tool(trace),
                 );
                 ui.colored_label(
-                    link.color(),
+                    link.color(ui.visuals()),
                     format!("Fresa de simulacion: {}", link.label()),
                 );
             }
@@ -3347,7 +3347,7 @@ impl NcPlaybackUi {
                         let link = evaluate_tool_link(
                             self.source_tool.as_ref(), selected_tool, self.playback.as_ref().and_then(|pb| pb.source.trace()).is_some_and(|trace| trace_changes_tool(trace))
                         );
-                        ui.colored_label(link.color(), format!(
+                        ui.colored_label(link.color(ui.visuals()), format!(
                             "Fresa de verificacion: {}", link.label()
                         ));
                         if chosen != self.verify_tool_id {
@@ -3369,14 +3369,14 @@ impl NcPlaybackUi {
                             ui.label(format!("G1 con husillo parado: {} · comandos T no asociados: {}",
                                 report.feed_spindle_stopped, report.unverified_tool_commands));
                             if report.omitted_issues > 0 {
-                                ui.colored_label(egui::Color32::YELLOW,
+                                ui.colored_label(ui.visuals().warn_fg_color,
                                     format!("{} avisos adicionales no mostrados; recuentos completos conservados", report.omitted_issues));
                             }
                             egui::ScrollArea::vertical().max_height(185.0).show(ui, |ui| {
                                 for issue in &report.issues {
                                     let caption = format!("L{} · {}", issue.source_line, issue.code.label());
                                     let color = if issue.severity == VerificationSeverity::Warning {
-                                        egui::Color32::YELLOW
+                                        ui.visuals().warn_fg_color
                                     } else {
                                         ui.visuals().text_color()
                                     };
@@ -3394,7 +3394,7 @@ impl NcPlaybackUi {
                             });
                         }
                         if !self.verify_message.is_empty() {
-                            ui.colored_label(egui::Color32::YELLOW, &self.verify_message);
+                            ui.colored_label(ui.visuals().warn_fg_color, &self.verify_message);
                         }
                     });
         }

@@ -348,7 +348,7 @@ fn dimension(
         ui.painter().rect_stroke(
             response.rect,
             3.0,
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(240, 85, 85)),
+            egui::Stroke::new(1.5, ui.visuals().error_fg_color),
             egui::StrokeKind::Inside,
         );
     }
@@ -366,11 +366,23 @@ pub fn edit(ui: &mut egui::Ui, draft: &mut Tool) {
     let width = ui.available_width().max(340.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 432.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    let bg = egui::Color32::from_rgb(25, 30, 36);
-    let guide = egui::Color32::from_rgb(146, 160, 173);
-    let ink = egui::Color32::from_rgb(214, 224, 232);
-    let cutter = egui::Color32::from_rgb(95, 185, 221);
-    let shaft = egui::Color32::from_rgb(135, 146, 156);
+    let (bg, guide, ink, cutter, shaft) = if ui.visuals().dark_mode {
+        (
+            egui::Color32::from_rgb(25, 30, 36),
+            egui::Color32::from_rgb(146, 160, 173),
+            egui::Color32::from_rgb(214, 224, 232),
+            egui::Color32::from_rgb(95, 185, 221),
+            egui::Color32::from_rgb(135, 146, 156),
+        )
+    } else {
+        (
+            ui.visuals().extreme_bg_color,
+            egui::Color32::from_rgb(79, 98, 113),
+            egui::Color32::from_rgb(37, 51, 65),
+            egui::Color32::from_rgb(88, 174, 211),
+            egui::Color32::from_rgb(166, 177, 188),
+        )
+    };
     painter.rect_filled(rect, 5.0, bg);
     let cx = rect.center().x;
     let bottom = rect.bottom() - 112.0;
@@ -499,7 +511,11 @@ pub fn edit(ui: &mut egui::Ui, draft: &mut Tool) {
         bottom_field.y - 20.0,
         guide,
     );
-    let detail = egui::Color32::from_rgb(240, 207, 135);
+    let detail = if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(240, 207, 135)
+    } else {
+        egui::Color32::from_rgb(122, 75, 0)
+    };
     match &tool.geometry {
         ToolGeometry::BullNose {
             corner_radius_mm: r,
@@ -567,7 +583,11 @@ pub fn edit(ui: &mut egui::Ui, draft: &mut Tool) {
             "Esquema sin escala"
         },
         egui::FontId::proportional(11.0),
-        if valid { ink } else { egui::Color32::YELLOW },
+        if valid {
+            ink
+        } else {
+            ui.visuals().warn_fg_color
+        },
     );
     painter.text(
         rect.right_top() + egui::vec2(-9.0, 8.0),

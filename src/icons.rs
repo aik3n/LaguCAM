@@ -92,9 +92,11 @@ pub fn help_button(ui: &mut egui::Ui, key: &str, title: &str, tooltip: &str, con
 
 pub fn visibility_button(ui: &mut egui::Ui, visible: bool) -> egui::Response {
     let color = if visible {
-        egui::Color32::from_rgb(49, 183, 106)
+        crate::options::success_color(ui.visuals())
+    } else if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(160, 167, 177)
     } else {
-        egui::Color32::from_rgb(133, 139, 149)
+        egui::Color32::from_rgb(79, 91, 105)
     };
     ui.add(
         egui::Button::new(
