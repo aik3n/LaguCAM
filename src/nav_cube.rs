@@ -24,6 +24,53 @@ impl SnapTarget {
     }
 }
 
+/// Transicion de orientacion del cubo, no altera centro, zoom ni pivote.
+pub struct Transition {
+    started: std::time::Instant,
+    from_yaw: f32,
+    from_pitch: f32,
+    yaw_delta: f32,
+    target: SnapTarget,
+}
+
+impl Transition {
+    const SECONDS: f32 = 0.20;
+
+    pub fn new(yaw: f32, pitch: f32, target: SnapTarget) -> Self {
+        let pi = std::f32::consts::PI;
+        let yaw_delta = (target.yaw - yaw + pi).rem_euclid(2.0 * pi) - pi;
+        Self {
+            started: std::time::Instant::now(),
+            from_yaw: yaw,
+            from_pitch: pitch,
+            yaw_delta,
+            target,
+        }
+    }
+
+    pub fn sample(&self) -> (SnapTarget, bool) {
+        self.sample_at(self.started.elapsed().as_secs_f32())
+    }
+
+    fn sample_at(&self, elapsed: f32) -> (SnapTarget, bool) {
+        let t = (elapsed / Self::SECONDS).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            // La vista final es exactamente la vista nominal del cubo.
+            return (self.target, true);
+        }
+        let eased = t * t * (3.0 - 2.0 * t);
+        (
+            SnapTarget {
+                yaw: self.from_yaw + self.yaw_delta * eased,
+                pitch: self.from_pitch + (self.target.pitch - self.from_pitch) * eased,
+                // Conservar la proyeccion durante el movimiento.
+                axial: false,
+            },
+            false,
+        )
+    }
+}
+
 pub fn viewport_rect(viewport: egui::Rect) -> Option<egui::Rect> {
     (viewport.width() >= 180.0 && viewport.height() >= 178.0).then(|| {
         egui::Rect::from_min_size(
@@ -382,6 +429,40 @@ pub fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transition_uses_shortest_yaw_across_wrap() {
+        let target = SnapTarget {
+            yaw: 10_f32.to_radians(),
+            pitch: 30_f32.to_radians(),
+            axial: false,
+        };
+        let transition = Transition::new(350_f32.to_radians(), 0.0, target);
+        let (mid, done) = transition.sample_at(0.1);
+        assert!(!done);
+        assert!((mid.yaw - 360_f32.to_radians()).abs() < 1e-5);
+        assert!((mid.pitch - 15_f32.to_radians()).abs() < 1e-5);
+        let (end, done) = transition.sample_at(0.2);
+        assert!(done);
+        assert_eq!(end.yaw, target.yaw);
+        assert_eq!(end.pitch, target.pitch);
+    }
+
+    #[test]
+    fn transition_eases_and_finishes_at_exact_axial_target() {
+        let target = SnapTarget::from_direction(Vec3::Z, true);
+        let transition = Transition::new(target.yaw, 0.0, target);
+        let (start, done) = transition.sample_at(0.0);
+        assert!(!done);
+        assert_eq!(start.pitch, 0.0);
+        let (early, _) = transition.sample_at(0.05);
+        assert!(early.pitch < target.pitch * 0.25);
+        assert!(!early.axial);
+        let (end, done) = transition.sample_at(2.0);
+        assert!(done && end.axial);
+        assert_eq!(end.pitch, target.pitch);
+        assert_eq!(end.yaw, target.yaw);
+    }
+
     #[test]
     fn top_face_is_exact_and_preserves_xy_orientation() {
         let view = SnapTarget::from_direction(Vec3::Z, true);

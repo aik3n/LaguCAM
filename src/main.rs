@@ -221,6 +221,7 @@ struct App {
     orbit_pivot: Option<glam::Vec3>,
     pivot_press: PivotPress,
     cube_gesture: cube_gesture::CubeGesture,
+    cube_transition: Option<nav_cube::Transition>,
     obstacle_gizmo: obstacle_gizmo::ObstacleGizmo,
     navigation_bindings: NavigationBindings,
     panels: panel_layout::PanelLayout,
@@ -316,6 +317,7 @@ impl App {
             orbit_pivot: None,
             pivot_press: PivotPress::default(),
             cube_gesture: cube_gesture::CubeGesture::default(),
+            cube_transition: None,
             obstacle_gizmo: obstacle_gizmo::ObstacleGizmo::default(),
             navigation_bindings: NavigationBindings::default(),
             panels: panel_layout::PanelLayout::load(),
@@ -581,17 +583,41 @@ impl App {
     }
 
     fn cube_view(&mut self, target: nav_cube::SnapTarget) {
-        // El cubo solo modifica la camara; mantiene el centro y la escala.
-        self.yaw = target.yaw;
-        self.pitch = target.pitch;
-        if target.axial {
-            self.projection = navigation::Projection::Orthographic;
-        }
+        // La transicion conserva el centro, la escala y el pivote existente.
+        self.cube_transition = Some(nav_cube::Transition::new(self.yaw, self.pitch, target));
         self.pending_pick = None;
         *self.pick_result.lock() = None;
         self.pivot_press = PivotPress::default();
     }
+    fn advance_cube_transition(&mut self, ctx: &egui::Context) {
+        // Cualquier nueva interaccion de camara toma el control inmediatamente.
+        let interrupted = ctx.input(|i| {
+            !i.raw.focused
+                || i.pointer.any_down()
+                || i.pointer.any_pressed()
+                || i.smooth_scroll_delta != egui::Vec2::ZERO
+        });
+        if interrupted {
+            self.cube_transition = None;
+            return;
+        }
+        if let Some(transition) = &self.cube_transition {
+            let (view, finished) = transition.sample();
+            self.yaw = view.yaw;
+            self.pitch = view.pitch;
+            if finished {
+                if view.axial {
+                    self.projection = navigation::Projection::Orthographic;
+                }
+                self.cube_transition = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn center_view(&mut self) {
+        self.cube_transition = None;
         self.yaw = 45f32.to_radians();
         self.pitch = 35f32.to_radians();
         self.distance = 1.0;
@@ -603,6 +629,7 @@ impl App {
     }
 
     fn orbit_by(&mut self, drag: egui::Vec2) {
+        self.cube_transition = None;
         let next_yaw = self.yaw - drag.x * 0.008;
         // Admitir +/-90 grados sin saltar a 83 grados en el primer arrastre.
         let next_pitch = (self.pitch + drag.y * 0.008)
@@ -1604,10 +1631,12 @@ impl App {
         let size = ui.available_size();
         if size.x <= 5.0 || size.y <= 5.0 {
             self.cube_gesture.abort();
+            self.cube_transition = None;
             self.obstacle_gizmo.cancel(&mut self.project);
             return;
         }
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        self.advance_cube_transition(ui.ctx());
         // Cubo visible en el visor; se oculta en superficies demasiado estrechas.
         // El selector de proyeccion permanece accesible bajo el cubo.
         let cube_rect = nav_cube::viewport_rect(rect);
@@ -2173,6 +2202,7 @@ impl App {
                     && !active
                     && !gizmo_blocks_navigation
                 {
+                    self.cube_transition = None;
                     self.projection = mode;
                     ui.ctx().request_repaint();
                 }
