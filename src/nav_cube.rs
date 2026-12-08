@@ -1,5 +1,5 @@
 //! Cubo de orientacion del visor (solo UI, no participa en CAM ni en el render STL).
-//! Las caras eligen vistas axiales y los vertices una vista isometrica.
+//! Caras axiales, aristas a 45 grados y vertices isometricos; fondo transparente.
 use crate::navigation;
 use eframe::egui;
 use glam::Vec3;
@@ -131,8 +131,134 @@ fn inside_convex(poly: &[egui::Pos2; 4], p: egui::Pos2) -> bool {
     !(positive && negative)
 }
 
-/// Pinta usando el egui Painter. Sin una segunda escena OpenGL o lecturas GPU.
-/// Usa el clic ya adquirido por el viewport; evita widgets superpuestos.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Feature {
+    Face(usize),
+    Edge(Vec3), // Punto medio: dos componentes ±1 y una cero.
+    Corner(Vec3),
+}
+
+type ProjectedFace = (usize, [egui::Pos2; 4], f32);
+
+fn visible_features(all: &[Face; 6], visible: &[ProjectedFace]) -> (Vec<Vec3>, Vec<(Vec3, Vec3)>) {
+    let mut corners = Vec::with_capacity(8);
+    let mut edges = Vec::with_capacity(12);
+    for (index, _, _) in visible {
+        let vertices = all[*index].vertices;
+        for i in 0..4 {
+            let a = vertices[i];
+            let b = vertices[(i + 1) % 4];
+            if !corners.contains(&a) {
+                corners.push(a);
+            }
+            if !edges
+                .iter()
+                .any(|&(c, d)| (a == c && b == d) || (a == d && b == c))
+            {
+                edges.push((a, b));
+            }
+        }
+    }
+    (corners, edges)
+}
+
+fn segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> Option<(f32, f32)> {
+    let ab = b - a;
+    let len2 = ab.length_sq();
+    if len2 < 0.01 {
+        return None;
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    Some((p.distance(a + ab * t), t))
+}
+
+fn nearer(distance: f32, depth: f32, previous: Option<(Feature, f32, f32)>) -> bool {
+    previous
+        .is_none_or(|(_, d, z)| distance < d - 0.05 || ((distance - d).abs() <= 0.05 && depth > z))
+}
+
+fn hit_test(
+    pointer: egui::Pos2,
+    right: Vec3,
+    up: Vec3,
+    back: Vec3,
+    center: egui::Pos2,
+    visible: &[ProjectedFace],
+    corners: &[Vec3],
+    edges: &[(Vec3, Vec3)],
+) -> Option<Feature> {
+    // Prioridad fija: vértice, arista, cara. Solo elementos de caras visibles.
+    let mut best = None;
+    for &corner in corners {
+        let distance = pointer.distance(project(corner, right, up, center));
+        let depth = corner.dot(back);
+        if distance <= 7.5 && nearer(distance, depth, best) {
+            best = Some((Feature::Corner(corner), distance, depth));
+        }
+    }
+    if let Some((feature, _, _)) = best {
+        return Some(feature);
+    }
+    for &(a, b) in edges {
+        if let Some((distance, t)) = segment_distance(
+            pointer,
+            project(a, right, up, center),
+            project(b, right, up, center),
+        ) {
+            let depth = a.lerp(b, t).dot(back);
+            if distance <= 5.0 && nearer(distance, depth, best) {
+                best = Some((Feature::Edge((a + b) * 0.5), distance, depth));
+            }
+        }
+    }
+    if let Some((feature, _, _)) = best {
+        return Some(feature);
+    }
+    visible
+        .iter()
+        .rev()
+        .find(|(_, poly, _)| inside_convex(poly, pointer))
+        .map(|(index, _, _)| Feature::Face(*index))
+}
+
+fn target(feature: Feature, all: &[Face; 6]) -> SnapTarget {
+    match feature {
+        Feature::Face(index) => SnapTarget::from_direction(all[index].normal, true),
+        Feature::Edge(midpoint) | Feature::Corner(midpoint) => {
+            SnapTarget::from_direction(midpoint.normalize(), false)
+        }
+    }
+}
+
+fn direction_key(dir: Vec3) -> i32 {
+    (dir.x as i32 + 1) * 9 + (dir.y as i32 + 1) * 3 + dir.z as i32 + 1
+}
+
+fn glow(ui: &egui::Ui, key: i32, active: bool) -> f32 {
+    ui.ctx()
+        .animate_bool_with_time(ui.make_persistent_id(("nav_cube_hover", key)), active, 0.12)
+}
+
+fn tinted(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let channel = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    egui::Color32::from_rgb(
+        channel(a.r(), b.r()),
+        channel(a.g(), b.g()),
+        channel(a.b(), b.b()),
+    )
+}
+
+fn alpha(rgb: [u8; 3], strength: f32, opacity: f32) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        rgb[0],
+        rgb[1],
+        rgb[2],
+        (255.0 * strength * opacity).round() as u8,
+    )
+}
+
+/// Dibuja únicamente la geometría del cubo y su realce local, sin fondo.
+/// El viewport conserva la adquisición del clic y las reglas de navegación.
 pub fn paint(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -142,97 +268,115 @@ pub fn paint(
     clicked: bool,
 ) -> Option<SnapTarget> {
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        egui::CornerRadius::same(8),
-        egui::Color32::from_rgba_unmultiplied(25, 31, 40, 225),
-    );
     let (right, up, back) = navigation::camera_axes(yaw, pitch);
     let all = faces();
-    let mut visible: Vec<(usize, [egui::Pos2; 4], f32)> = Vec::with_capacity(3);
+    let center = rect.center();
+    let mut visible: Vec<ProjectedFace> = Vec::with_capacity(3);
     for (index, face) in all.iter().enumerate() {
-        let toward_camera = face.normal.dot(back);
-        if toward_camera > 0.00001 {
-            let points = face.vertices.map(|v| project(v, right, up, rect.center()));
-            visible.push((index, points, toward_camera));
+        let facing = face.normal.dot(back);
+        if facing > 0.00001 {
+            visible.push((
+                index,
+                face.vertices.map(|v| project(v, right, up, center)),
+                facing,
+            ));
         }
     }
     visible.sort_by(|a, b| a.2.total_cmp(&b.2));
-
-    // Preferir vertices: son las ocho posiciones isometricas accesibles.
-    let mut corner_hit: Option<(Vec3, f32)> = None;
-    if let Some(p) = pointer {
-        for (face_index, _, _) in &visible {
-            for v in all[*face_index].vertices {
-                let dist = p.distance(project(v, right, up, rect.center()));
-                if dist <= 8.5 && corner_hit.is_none_or(|(_, prev)| dist < prev) {
-                    corner_hit = Some((v, dist));
-                }
-            }
-        }
-    }
-    let face_hit = pointer.and_then(|p| {
-        visible
-            .iter()
-            .rev()
-            .find(|(_, poly, _)| inside_convex(poly, p))
-            .map(|(index, _, _)| *index)
-    });
-    for (index, poly, _) in &visible {
+    let (corners, edges) = visible_features(&all, &visible);
+    let hovered = pointer
+        .filter(|p| rect.contains(*p))
+        .and_then(|p| hit_test(p, right, up, back, center, &visible, &corners, &edges));
+    // Paleta propia del cubo: contrasta con el cielo y con la pieza, sin depender del tema.
+    let edge_ink = egui::Color32::from_rgb(46, 65, 81);
+    let ink = egui::Color32::from_rgb(23, 35, 48);
+    let cyan = [67, 225, 238];
+    let mut face_glows = Vec::with_capacity(3);
+    for (index, poly, facing) in &visible {
         let face = &all[*index];
-        let hovered = corner_hit.is_none() && face_hit == Some(*index);
-        let fill = if hovered {
-            egui::Color32::from_rgb(173, 193, 212)
-        } else {
-            face.color
-        };
+        let strength = glow(
+            ui,
+            direction_key(face.normal),
+            hovered == Some(Feature::Face(*index)),
+        );
+        face_glows.push((*poly, strength));
+        let base = tinted(face.color, egui::Color32::from_rgb(240, 248, 253), 0.52);
+        let fill = tinted(base, egui::Color32::from_rgb(116, 228, 242), strength);
         painter.add(egui::Shape::convex_polygon(
             poly.to_vec(),
             fill,
-            egui::Stroke::new(1.4, egui::Color32::from_rgb(218, 229, 239)),
+            egui::Stroke::new(1.2, edge_ink),
         ));
-        let label_pos = project(face.normal, right, up, rect.center());
-        if face.normal.dot(back) >= 0.21 {
+        if *facing >= 0.21 {
             painter.text(
-                label_pos,
+                project(face.normal, right, up, center),
                 egui::Align2::CENTER_CENTER,
                 face.label,
                 egui::FontId::proportional(11.0),
-                egui::Color32::from_rgb(23, 35, 48),
+                ink,
             );
         }
     }
-    // Puntos discretos en los vertices visibles: hacen reconocible la accion isometrica.
-    let mut drawn = Vec::<egui::Pos2>::new();
-    for (index, _, _) in &visible {
-        for corner in all[*index].vertices {
-            let pos = project(corner, right, up, rect.center());
-            if drawn.iter().any(|other| other.distance(pos) < 0.75) {
-                continue;
+    // Realces por encima de todas las caras. Sin puntos permanentes ni botones extra.
+    for (poly, strength) in face_glows {
+        if strength > 0.001 {
+            let mut contour = poly.to_vec();
+            contour.push(poly[0]);
+            for (width, opacity) in [(7.0, 0.16), (4.0, 0.30), (1.7, 0.95)] {
+                painter.add(egui::Shape::line(
+                    contour.clone(),
+                    egui::Stroke::new(width, alpha(cyan, strength, opacity)),
+                ));
             }
-            drawn.push(pos);
-            let highlight = corner_hit.is_some_and(|(v, _)| (v - corner).length_squared() < 0.1);
-            painter.circle_filled(
-                pos,
-                if highlight { 5.0 } else { 2.8 },
-                if highlight {
-                    egui::Color32::from_rgb(255, 218, 104)
-                } else {
-                    egui::Color32::from_rgb(226, 233, 240)
-                },
+        }
+    }
+    for &(a, b) in &edges {
+        let midpoint = (a + b) * 0.5;
+        let strength = glow(
+            ui,
+            direction_key(midpoint),
+            hovered == Some(Feature::Edge(midpoint)),
+        );
+        if strength > 0.001 {
+            let points = [project(a, right, up, center), project(b, right, up, center)];
+            for (width, opacity) in [(10.0, 0.12), (7.0, 0.23), (4.0, 0.92)] {
+                painter.line_segment(
+                    points,
+                    egui::Stroke::new(width, alpha(cyan, strength, opacity)),
+                );
+            }
+            painter.line_segment(
+                points,
+                egui::Stroke::new(1.3, alpha([240, 255, 255], strength, 1.0)),
             );
         }
     }
-    if corner_hit.is_some() || face_hit.is_some() {
+    for &corner in &corners {
+        let strength = glow(
+            ui,
+            direction_key(corner),
+            hovered == Some(Feature::Corner(corner)),
+        );
+        if strength > 0.001 {
+            let pos = project(corner, right, up, center);
+            for (radius, opacity) in [(10.0, 0.14), (7.0, 0.28), (4.5, 1.0)] {
+                painter.circle_filled(pos, radius, alpha(cyan, strength, opacity));
+            }
+            painter.circle_stroke(
+                pos,
+                4.5,
+                egui::Stroke::new(1.2, alpha([240, 255, 255], strength, 1.0)),
+            );
+        }
+    }
+    if hovered.is_some() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if !clicked {
-        return None;
+    if clicked {
+        hovered.map(|feature| target(feature, &all))
+    } else {
+        None
     }
-    if let Some((corner, _)) = corner_hit {
-        return Some(SnapTarget::from_direction(corner.normalize(), false));
-    }
-    face_hit.map(|index| SnapTarget::from_direction(all[index].normal, true))
 }
 
 #[cfg(test)]
@@ -272,6 +416,68 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn all_twelve_edges_are_non_axial_and_bisect_adjacent_faces() {
+        let all = faces();
+        let projected = (0..6)
+            .map(|i| (i, [egui::Pos2::ZERO; 4], 1.0))
+            .collect::<Vec<_>>();
+        let (corners, edges) = visible_features(&all, &projected);
+        assert_eq!(corners.len(), 8);
+        assert_eq!(edges.len(), 12);
+        let mut keys = std::collections::HashSet::new();
+        for face in &all {
+            assert!(keys.insert(direction_key(face.normal)));
+        }
+        for corner in corners {
+            assert!(keys.insert(direction_key(corner)));
+        }
+        for (a, b) in edges {
+            let m = (a + b) * 0.5;
+            assert!(keys.insert(direction_key(m)));
+            let view = target(Feature::Edge(m), &all);
+            assert!(!view.axial);
+            let (_, _, back) = navigation::camera_axes(view.yaw, view.pitch);
+            assert!((back - m.normalize()).length() < 1e-5);
+            let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+            let adjacent = axes.into_iter().filter(|axis| m.dot(*axis).abs() == 1.0);
+            for axis in adjacent {
+                let normal = axis * m.dot(axis);
+                assert!((back.dot(normal) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+            }
+        }
+        assert_eq!(keys.len(), 26);
+    }
+
+    #[test]
+    fn axial_hit_priority_and_hidden_vertices() {
+        let all = faces();
+        let (right, up, back) =
+            navigation::camera_axes(navigation::TOP_VIEW_YAW, navigation::TOP_VIEW_PITCH);
+        let center = egui::pos2(57.0, 57.0);
+        let visible = vec![(
+            0,
+            all[0].vertices.map(|v| project(v, right, up, center)),
+            1.0,
+        )];
+        let (corners, edges) = visible_features(&all, &visible);
+        assert_eq!(corners.len(), 4);
+        assert!(corners.iter().all(|v| v.z == 1.0));
+        let hit = |p| hit_test(p, right, up, back, center, &visible, &corners, &edges);
+        let corner = Vec3::new(1.0, 1.0, 1.0);
+        let midpoint = Vec3::new(1.0, 0.0, 1.0);
+        assert_eq!(
+            hit(project(corner, right, up, center)),
+            Some(Feature::Corner(corner))
+        );
+        assert_eq!(
+            hit(project(midpoint, right, up, center)),
+            Some(Feature::Edge(midpoint))
+        );
+        assert_eq!(hit(center), Some(Feature::Face(0)));
+        assert_eq!(hit(egui::pos2(0.0, 0.0)), None);
+    }
+
     #[test]
     fn polygon_hit_test_respects_visible_face() {
         let poly = [

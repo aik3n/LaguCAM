@@ -8,6 +8,7 @@ mod cam_markers_3d;
 mod cam_panel;
 mod cam_results;
 mod cam_session;
+mod cube_gesture;
 mod diagnostics;
 mod icons;
 mod information_ui;
@@ -219,6 +220,7 @@ struct App {
     pick_result: PickMailbox,
     orbit_pivot: Option<glam::Vec3>,
     pivot_press: PivotPress,
+    cube_gesture: cube_gesture::CubeGesture,
     obstacle_gizmo: obstacle_gizmo::ObstacleGizmo,
     navigation_bindings: NavigationBindings,
     panels: panel_layout::PanelLayout,
@@ -313,6 +315,7 @@ impl App {
             pick_result: Arc::new(Mutex::new(None)),
             orbit_pivot: None,
             pivot_press: PivotPress::default(),
+            cube_gesture: cube_gesture::CubeGesture::default(),
             obstacle_gizmo: obstacle_gizmo::ObstacleGizmo::default(),
             navigation_bindings: NavigationBindings::default(),
             panels: panel_layout::PanelLayout::load(),
@@ -1600,6 +1603,7 @@ impl App {
         self.pivot_press.sync_held(bindings.orbit_down(ui.ctx()));
         let size = ui.available_size();
         if size.x <= 5.0 || size.y <= 5.0 {
+            self.cube_gesture.abort();
             self.obstacle_gizmo.cancel(&mut self.project);
             return;
         }
@@ -1620,8 +1624,31 @@ impl App {
             && response
                 .hover_pos()
                 .is_some_and(|pos| projection_control_rect.contains(pos));
-        let over_nav_cube = cube_rect
-            .is_some_and(|area| response.hover_pos().is_some_and(|pos| area.contains(pos)));
+        // El gesto empieza exclusivamente con el boton primario dentro del area del cubo.
+        // El area ya estaba reservada para la navegacion del cubo antes de este cambio.
+        let (cube_pressed, cube_down, cube_released, cube_position, cube_press_origin, focused) =
+            ui.ctx().input(|i| {
+                let button = egui::PointerButton::Primary;
+                (
+                    i.pointer.button_pressed(button),
+                    i.pointer.button_down(button),
+                    i.pointer.button_released(button),
+                    i.pointer.interact_pos(),
+                    i.pointer.press_origin(),
+                    i.raw.focused,
+                )
+            });
+        let cube_start = if cube_pressed && response.hovered() {
+            cube_press_origin
+                .or(cube_position)
+                .filter(|pos| cube_rect.is_some_and(|area| area.contains(*pos)))
+        } else {
+            None
+        };
+        let mut over_nav_cube = self.cube_gesture.active()
+            || cube_start.is_some()
+            || cube_rect
+                .is_some_and(|area| response.hover_pos().is_some_and(|pos| area.contains(pos)));
         // Dibujado antes del callback OpenGL; no se modifica la malla STL.
         // Cuatro vértices: azul más intenso arriba y claro abajo.
         let mut sky = egui::Mesh::default();
@@ -1658,6 +1685,24 @@ impl App {
             gizmo_enabled,
             self.options.gizmo_snap(),
         );
+        let cube_input = self.cube_gesture.update(
+            cube_start,
+            cube_position,
+            cube_down,
+            cube_released,
+            focused && cube_rect.is_some() && !gizmo_blocks_navigation,
+        );
+        over_nav_cube |= cube_input.consumed;
+        if cube_input.started {
+            // No seleccionar otro pivote sobre la pieza al pulsar el cubo.
+            self.pending_pick = None;
+            *self.pick_result.lock() = None;
+            self.pivot_press = PivotPress::default();
+        }
+        if cube_input.delta != egui::Vec2::ZERO {
+            self.orbit_by(cube_input.delta);
+            ui.ctx().request_repaint();
+        }
         if !gizmo_blocks_navigation
             && bindings.orbit_pressed(ui.ctx())
             && response.hovered()
@@ -1886,7 +1931,11 @@ impl App {
                 projection,
             },
             !gizmo_blocks_navigation && response.clicked() && !over_nav_cube,
-            response.hover_pos(),
+            if cube_input.consumed {
+                None
+            } else {
+                response.hover_pos()
+            },
         );
         if self.project.model_transform.is_identity()
             && let (Some(profiles), Some(model)) = (&self.sample_profiles, &self.project.model)
@@ -2059,13 +2108,21 @@ impl App {
                 area,
                 yaw,
                 pitch,
-                response.hover_pos(),
-                !gizmo_blocks_navigation && response.clicked(),
+                if cube_input.dragging {
+                    None
+                } else {
+                    cube_input.click.or_else(|| response.hover_pos())
+                },
+                !gizmo_blocks_navigation && cube_input.click.is_some(),
             )
         {
             self.cube_view(target);
             ui.ctx().request_repaint();
-        } // Dibujar despues de la escena para que el control quede delante.
+        }
+        if cube_input.dragging {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        // Dibujar despues de la escena para que el control quede delante.
         if show_projection_control {
             // Ambos estados permanecen visibles; solo el activo se resalta.
             // Se toman los colores del tema de egui (claro u oscuro).
