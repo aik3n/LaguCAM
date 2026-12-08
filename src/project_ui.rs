@@ -210,6 +210,7 @@ pub enum OperationEditorRequest {
 #[derive(Default)]
 pub struct OperationTreeActions {
     pub edit: Option<OperationEditorRequest>,
+    pub open_simulator: bool,
     pub report: Option<usize>,
     pub move_operation: Option<(usize, usize)>,
 }
@@ -395,6 +396,12 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                 actions.edit = Some(OperationEditorRequest::Edit(index));
                                 ui.close();
                             }
+                            ui.separator();
+                            if ui.button("Simulador").clicked() {
+                                project.selection = Selection::Operations;
+                                actions.open_simulator = true;
+                                ui.close();
+                            }
                         });
                     });
                 if group_selected {
@@ -466,6 +473,11 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                         ui.close();
                                     }
                                     ui.separator();
+                                    if ui.button("Simulador").clicked() {
+                                        project.selection = Selection::Operation(i);
+                                        actions.open_simulator = true;
+                                        ui.close();
+                                    }
                                     if ui.add_enabled(
                                         matches!(op.status, crate::project::operations::OperationStatus::Ready | crate::project::operations::OperationStatus::Error),
                                         egui::Button::new("Ver resumen de calculo"),

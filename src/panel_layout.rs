@@ -188,6 +188,7 @@ pub struct PanelLayout {
     window_generation: u32,
     dragging: Option<DockDrag>,
     edit_operation: Option<project_ui::OperationEditorRequest>,
+    open_simulator: bool,
     report_operation: Option<usize>,
     move_operation: Option<(usize, usize)>,
     operation_command: Option<project_ui::OperationCommand>,
@@ -209,10 +210,16 @@ impl PanelLayout {
             window_generation: 0,
             dragging: None,
             edit_operation: None,
+            open_simulator: false,
             report_operation: None,
             move_operation: None,
             operation_command: None,
         }
+    }
+
+    /// Peticion de interfaz, no es un comando de calculo de material.
+    pub fn take_open_simulator(&mut self) -> bool {
+        std::mem::take(&mut self.open_simulator)
     }
 
     pub fn take_edit_operation(&mut self) -> Option<project_ui::OperationEditorRequest> {
@@ -237,6 +244,7 @@ impl PanelLayout {
         self.window_generation = self.window_generation.wrapping_add(1);
         self.dragging = None;
         self.edit_operation = None;
+        self.open_simulator = false;
         self.report_operation = None;
         self.move_operation = None;
         self.operation_command = None;
@@ -319,6 +327,7 @@ impl PanelLayout {
                 .show(ui, |ui| match pane {
                     Pane::Project => {
                         let actions = project_ui::tree(ui, project);
+                        self.open_simulator |= actions.open_simulator;
                         if let Some(index) = actions.edit {
                             self.edit_operation = Some(index);
                         }
@@ -806,6 +815,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn simulator_open_request_is_consumed_once_and_reset() {
+        let mut layout = PanelLayout::load();
+        assert!(!layout.take_open_simulator());
+        layout.open_simulator = true;
+        assert!(layout.take_open_simulator());
+        assert!(!layout.take_open_simulator());
+        layout.open_simulator = true;
+        layout.reset();
+        assert!(!layout.take_open_simulator());
+        assert!(layout.take_operation_command().is_none());
+    }
+
+    #[test]
     fn visual_ghost_remains_inside_normal_viewport() {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
         let size = egui::vec2(335.0, 155.0);
@@ -826,6 +848,7 @@ mod tests {
             window_generation: 0,
             dragging: None,
             edit_operation: None,
+            open_simulator: false,
             report_operation: None,
             move_operation: None,
             operation_command: None,
@@ -883,6 +906,7 @@ mod tests {
             window_generation: 0,
             dragging: None,
             edit_operation: None,
+            open_simulator: false,
             report_operation: None,
             move_operation: None,
             operation_command: None,
@@ -923,6 +947,7 @@ mod tests {
             window_generation: 0,
             dragging: None,
             edit_operation: None,
+            open_simulator: false,
             report_operation: None,
             move_operation: None,
             operation_command: None,
@@ -945,6 +970,7 @@ mod tests {
             window_generation: 0,
             dragging: None,
             edit_operation: None,
+            open_simulator: false,
             report_operation: None,
             move_operation: None,
             operation_command: None,

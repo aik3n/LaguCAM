@@ -2212,6 +2212,14 @@ impl eframe::App for App {
             self.cam.sync_tools(&mut self.project, &self.tool_library);
             self.message = "Transformacion STL aplicada: bruto reajustado y CAM invalidado; revisar setup y area de corte".into();
         }
+        // Consumir despues de ambos tipos de panel (acoplado y flotante).
+        // La sincronizacion existente recupera el material retenido en el siguiente frame.
+        if self.panels.take_open_simulator() {
+            if !self.nc_playback_ui.simulator_panel_open() {
+                self.nc_playback_ui.set_simulator_panel_open(true);
+            }
+            ui.ctx().request_repaint();
+        }
         if let Some(command) = self.panels.take_operation_command() {
             self.request_cam_command(command, ui.ctx());
         }
