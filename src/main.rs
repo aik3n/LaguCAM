@@ -28,6 +28,7 @@ mod obstacle_gizmo;
 mod operation_area_gizmo;
 mod operation_editor;
 mod options;
+mod origin_gizmo;
 mod overlay;
 mod panel_layout;
 mod portable;
@@ -227,6 +228,7 @@ struct App {
     cube_gesture: cube_gesture::CubeGesture,
     cube_transition: Option<nav_cube::Transition>,
     obstacle_gizmo: obstacle_gizmo::ObstacleGizmo,
+    origin_gizmo: origin_gizmo::OriginGizmo,
     navigation_bindings: NavigationBindings,
     panels: panel_layout::PanelLayout,
     options: options::Options,
@@ -323,6 +325,7 @@ impl App {
             cube_gesture: cube_gesture::CubeGesture::default(),
             cube_transition: None,
             obstacle_gizmo: obstacle_gizmo::ObstacleGizmo::default(),
+            origin_gizmo: origin_gizmo::OriginGizmo::default(),
             navigation_bindings: NavigationBindings::default(),
             panels: panel_layout::PanelLayout::load(),
             options: options::Options::load(&cc.egui_ctx),
@@ -659,6 +662,7 @@ impl App {
     }
 
     fn request_action(&mut self, action: FileAction, ctx: egui::Context) {
+        self.origin_gizmo.cancel(&mut self.project);
         self.obstacle_gizmo.cancel(&mut self.project);
         if self.busy() {
             return;
@@ -704,6 +708,7 @@ impl App {
     }
 
     fn save_project(&mut self, save_as: bool) -> bool {
+        self.origin_gizmo.cancel(&mut self.project);
         self.obstacle_gizmo.cancel(&mut self.project);
         if self.busy() {
             self.message = "ERROR: espera a que finalice la importación STL".into();
@@ -1638,6 +1643,7 @@ impl App {
             self.cube_transition = None;
             self.operation_editor.cancel_area_drag();
             self.operation_editor.cancel_height_drag();
+            self.origin_gizmo.cancel(&mut self.project);
             self.obstacle_gizmo.cancel(&mut self.project);
             return;
         }
@@ -1741,7 +1747,21 @@ impl App {
             self.options.gizmo_snap(),
             &area_reserved,
         );
-        if area_blocks_navigation || height_blocks_navigation {
+        let origin_blocks_navigation = self.origin_gizmo.update(
+            ui,
+            &mut self.project,
+            rect,
+            gizmo_mvp,
+            response.hovered()
+                && !over_projection_control
+                && !over_nav_cube
+                && !area_blocks_navigation
+                && !height_blocks_navigation,
+            area_gizmo_enabled,
+            self.options.gizmo_snap(),
+            &area_reserved,
+        );
+        if area_blocks_navigation || height_blocks_navigation || origin_blocks_navigation {
             self.pending_pick = None;
             *self.pick_result.lock() = None;
             self.pivot_press = PivotPress::default();
@@ -1756,12 +1776,15 @@ impl App {
                 && !over_projection_control
                 && !over_nav_cube
                 && !area_blocks_navigation
-                && !height_blocks_navigation,
+                && !height_blocks_navigation
+                && !origin_blocks_navigation,
             gizmo_enabled,
             self.options.gizmo_snap(),
         );
-        let gizmo_blocks_navigation =
-            obstacle_blocks_navigation || area_blocks_navigation || height_blocks_navigation;
+        let gizmo_blocks_navigation = obstacle_blocks_navigation
+            || area_blocks_navigation
+            || height_blocks_navigation
+            || origin_blocks_navigation;
         let cube_input = self.cube_gesture.update(
             cube_start,
             cube_position,
@@ -2016,7 +2039,11 @@ impl App {
             },
             graduated_axes,
             !gizmo_blocks_navigation && response.clicked() && !over_nav_cube,
-            if cube_input.consumed || area_blocks_navigation || height_blocks_navigation {
+            if cube_input.consumed
+                || area_blocks_navigation
+                || height_blocks_navigation
+                || origin_blocks_navigation
+            {
                 None
             } else {
                 response.hover_pos()
@@ -2162,6 +2189,24 @@ impl App {
                 || over_nav_cube
                 || obstacle_blocks_navigation
                 || area_blocks_navigation
+            {
+                None
+            } else {
+                response.hover_pos()
+            },
+            area_gizmo_enabled,
+            &area_reserved,
+        );
+        self.origin_gizmo.paint(
+            ui,
+            &self.project,
+            rect,
+            mount_mvp,
+            if over_projection_control
+                || over_nav_cube
+                || obstacle_blocks_navigation
+                || area_blocks_navigation
+                || height_blocks_navigation
             {
                 None
             } else {
@@ -2436,6 +2481,7 @@ impl eframe::App for App {
         }
         self.panels.save_if_needed(ui.ctx());
         if ui.ctx().input(|i| i.viewport().close_requested()) {
+            self.origin_gizmo.cancel(&mut self.project);
             self.obstacle_gizmo.cancel(&mut self.project);
         }
         if ui.ctx().input(|i| i.viewport().close_requested())
