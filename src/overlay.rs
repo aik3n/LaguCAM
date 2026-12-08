@@ -30,6 +30,7 @@ pub fn paint(
     rect: egui::Rect,
     project: &mut Project,
     camera: Camera,
+    graduated_axes: [bool; 3],
     clicked: bool,
     pointer: Option<egui::Pos2>,
 ) {
@@ -76,6 +77,10 @@ pub fn paint(
             egui::Color32::LIGHT_BLUE,
         ];
         for (axis, color) in colors.into_iter().enumerate() {
+            // Una regla CNC sustituye al indicador corto solo si se pudo dibujar.
+            if graduated_axes[axis] {
+                continue;
+            }
             let mut axis_delta = [0.0_f64; 3];
             axis_delta[axis] = axis_len;
             let Ok(target) = project

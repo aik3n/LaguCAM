@@ -34,6 +34,7 @@ mod project;
 mod project_ui;
 mod recent_projects;
 mod render;
+mod ruler_overlay;
 #[allow(dead_code)] // Diagnostico experimental fuera de la UI; conservar contratos y pruebas.
 mod sample_direct;
 #[allow(dead_code)] // Diagnostico experimental fuera de la UI; conservar contratos y pruebas.
@@ -1948,6 +1949,13 @@ impl App {
                 workspace_renderer.paint_obstacles(painter.gl(), &obstacle_geometries, mount_mvp);
             })),
         });
+        // Reglas contextuales proyectadas con la misma camara de la escena.
+        let ruler_reserved = [
+            cube_rect,
+            show_projection_control.then_some(projection_control_rect),
+        ];
+        let graduated_axes =
+            ruler_overlay::paint(ui, rect, &self.project, mount_mvp, &ruler_reserved);
         overlay::paint(
             ui,
             rect,
@@ -1959,6 +1967,7 @@ impl App {
                 pan,
                 projection,
             },
+            graduated_axes,
             !gizmo_blocks_navigation && response.clicked() && !over_nav_cube,
             if cube_input.consumed {
                 None
