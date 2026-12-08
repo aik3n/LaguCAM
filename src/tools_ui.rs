@@ -148,16 +148,13 @@ impl ToolUi {
                     ui.colored_label(egui::Color32::LIGHT_RED, &self.error);
                 }
                 ui.separator();
-                ui.columns(3, |columns| {
-                    columns[0].heading("Listado y filtros");
-                    columns[1].heading("Propiedades");
-                    columns[2].heading("Perfil técnico");
+                ui.columns(2, |columns| {
+                    columns[0].heading("Biblioteca");
+                    columns[1].heading("Herramienta");
                     columns[0].separator();
                     columns[1].separator();
-                    columns[2].separator();
                     self.list_panel(&mut columns[0], lib, path);
                     self.editor_panel(&mut columns[1], lib, path);
-                    self.profile_panel(&mut columns[2], lib);
                 });
                 ui.separator();
                                 ui.small(format!("Biblioteca de usuario independiente de proyectos y máquinas · sin T fijo · vistas en {} (almacenamiento en mm).", crate::work_units::current(ui.ctx()).symbol()));
@@ -297,17 +294,9 @@ impl ToolUi {
             ui.label("Selecciona una herramienta o pulsa Nueva.");
             return;
         };
-        let is_new = draft.id.is_empty();
-        ui.small(if is_new {
-            "Nueva definición (sin guardar)"
-        } else {
-            "Edición pendiente de confirmar"
-        });
-        if !is_new {
-            ui.small(format!("ID: {} · Revisión: {}", draft.id, draft.revision));
-        }
         egui::ScrollArea::vertical()
-            .max_height(475.0)
+            .id_salt("tool_editor_scroll")
+            .max_height(520.0)
             .show(ui, |ui| {
                 ui.label("Nombre");
                 ui.text_edit_singleline(&mut draft.name);
@@ -323,42 +312,41 @@ impl ToolUi {
                     draft.geometry = ToolGeometry::blank(kind);
                 }
                 ui.separator();
-                ui.label("Geometría de corte");
-                geometry_fields(ui, &mut draft.geometry);
-                number(ui, "Longitud de corte [mm]", &mut draft.cutting_length_mm);
+                crate::tools_profile::edit(ui, draft);
                 ui.separator();
-                ui.label("Parte no cortante y longitud total");
-                number(ui, "Diámetro del mango [mm]", &mut draft.shank_diameter_mm);
-                number(ui, "Longitud total [mm]", &mut draft.total_length_mm);
-                ui.small("Desde la punta hasta el extremo del mango; no es la salida de la pinza.");
-                ui.separator();
-                ui.label("Referencia comercial (opcional)");
-                ui.text_edit_singleline(&mut draft.commercial_reference);
-                ui.label("Descripción (opcional)");
-                ui.text_edit_multiline(&mut draft.description);
-                ui.separator();
-                ui.label("Tecnología recomendada (opcional, no validada para máquinas)");
-                optional_u32(ui, "Número de filos", &mut draft.flute_count);
-                optional_u32(ui, "RPM recomendadas", &mut draft.recommended_rpm);
-                optional_f64(
-                    ui,
-                    if units == crate::work_units::WorkUnits::Mm {
-                        "Avance recomendado [mm/min]"
-                    } else {
-                        "Avance recomendado [in/min]"
-                    },
-                    &mut draft.recommended_feed_mm_min,
-                );
-                ui.label("Material recomendado");
-                ui.text_edit_singleline(&mut draft.recommended_material);
-                ui.label("Notas");
-                ui.text_edit_multiline(&mut draft.notes);
+                ui.collapsing("Datos adicionales", |ui| {
+                    ui.label("Referencia comercial (opcional)");
+                    ui.text_edit_singleline(&mut draft.commercial_reference);
+                    ui.label("Descripción (opcional)");
+                    ui.text_edit_multiline(&mut draft.description);
+                    ui.separator();
+                    ui.label("Tecnología recomendada (opcional, no validada para máquinas)");
+                    optional_u32(ui, "Número de filos", &mut draft.flute_count);
+                    optional_u32(ui, "RPM recomendadas", &mut draft.recommended_rpm);
+                    optional_f64(
+                        ui,
+                        if units == crate::work_units::WorkUnits::Mm {
+                            "Avance recomendado [mm/min]"
+                        } else {
+                            "Avance recomendado [in/min]"
+                        },
+                        &mut draft.recommended_feed_mm_min,
+                    );
+                    ui.label("Material recomendado");
+                    ui.text_edit_singleline(&mut draft.recommended_material);
+                    ui.label("Notas");
+                    ui.text_edit_multiline(&mut draft.notes);
+                });
             });
+        let validation = validate_draft(draft);
+        if let Err(error) = &validation {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
         ui.separator();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
-                    !self.blocked && path.is_some(),
+                    !self.blocked && path.is_some() && validation.is_ok(),
                     egui::Button::new("Guardar herramienta"),
                 )
                 .clicked()
@@ -382,81 +370,41 @@ impl ToolUi {
             self.error.clear();
         }
     }
+}
 
-    fn profile_panel(&self, ui: &mut egui::Ui, lib: &ToolLibrary) {
-        let tool = self
-            .draft
-            .as_ref()
-            .or_else(|| self.selected_id.as_ref().and_then(|id| lib.get(id)));
-        if let Some(tool) = tool {
-            crate::tools_profile::draw(ui, tool);
-        } else {
-            crate::tools_profile::draw_empty(ui);
-        }
+/// Validar con el contrato real de biblioteca sin asignar identidad persistente
+/// al borrador nuevo. La identidad efectiva solo se genera al guardar.
+fn validate_draft(draft: &Tool) -> Result<(), String> {
+    if draft.id.is_empty() {
+        let mut candidate = draft.clone();
+        candidate.id = "00000000-0000-0000-0000-000000000001".into();
+        candidate.revision = 1;
+        candidate.validate()
+    } else {
+        draft.validate()
     }
 }
 
-fn number(ui: &mut egui::Ui, label: &str, value: &mut f64) {
-    let units = crate::work_units::current(ui.ctx());
-    let is_length = label.contains("[mm]");
-    let title = if is_length && units == crate::work_units::WorkUnits::Inch {
-        label.replace("[mm]", "[in]")
-    } else {
-        label.to_owned()
-    };
-    ui.horizontal(|ui| {
-        ui.label(title);
-        if is_length {
-            units.drag_mm(ui, value, 0.1, None);
-        } else {
-            // Angulos de corte permanecen en grados, no se convierten.
-            ui.add(egui::DragValue::new(value).speed(0.1).max_decimals(9));
-        }
-    });
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn geometry_fields(ui: &mut egui::Ui, geometry: &mut ToolGeometry) {
-    match geometry {
-        ToolGeometry::Flat {
-            cutting_diameter_mm,
-        }
-        | ToolGeometry::BallNose {
-            cutting_diameter_mm,
-        } => {
-            number(ui, "Diámetro corte Ø [mm]", cutting_diameter_mm);
-        }
-        ToolGeometry::BullNose {
-            cutting_diameter_mm,
-            corner_radius_mm,
-        } => {
-            number(ui, "Diámetro corte Ø [mm]", cutting_diameter_mm);
-            number(ui, "Radio de esquina R [mm]", corner_radius_mm);
-        }
-        ToolGeometry::VBit {
-            cutting_diameter_mm,
-            included_angle_deg,
-        } => {
-            number(ui, "Diámetro máximo corte Ø [mm]", cutting_diameter_mm);
-            number(ui, "Ángulo total [°]", included_angle_deg);
-        }
-        ToolGeometry::ConicalFlat {
-            cutting_diameter_mm,
-            tip_diameter_mm,
-            included_angle_deg,
-        } => {
-            number(ui, "Diámetro máximo corte Ø [mm]", cutting_diameter_mm);
-            number(ui, "Diámetro de punta plana Ø [mm]", tip_diameter_mm);
-            number(ui, "Ángulo total [°]", included_angle_deg);
-        }
-        ToolGeometry::ConicalBall {
-            cutting_diameter_mm,
-            tip_sphere_radius_mm,
-            included_angle_deg,
-        } => {
-            number(ui, "Diámetro máximo corte Ø [mm]", cutting_diameter_mm);
-            number(ui, "Radio esférico de punta R [mm]", tip_sphere_radius_mm);
-            number(ui, "Ángulo total [°]", included_angle_deg);
-        }
+    #[test]
+    fn draft_validation_does_not_assign_identity() {
+        let mut draft = Tool::blank(ToolKind::Flat);
+        assert!(validate_draft(&draft).is_err());
+        draft.name = "Plana 6".into();
+        draft.geometry = ToolGeometry::Flat {
+            cutting_diameter_mm: 6.0,
+        };
+        draft.shank_diameter_mm = 6.0;
+        draft.cutting_length_mm = 20.0;
+        draft.total_length_mm = 50.0;
+        assert!(validate_draft(&draft).is_ok());
+        assert!(draft.id.is_empty());
+        assert_eq!(draft.revision, 0);
+        draft.total_length_mm = 10.0;
+        assert!(validate_draft(&draft).is_err());
     }
 }
 
