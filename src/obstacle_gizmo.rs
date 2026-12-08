@@ -1,6 +1,9 @@
 //! Manipuladores de traslacion y dimensiones del obstaculo seleccionado en el arbol.
 //! El calculo es local al visor; no utiliza coordenadas CNC ni geometria CAM.
-use crate::project::{Project, selection::Selection};
+use crate::{
+    gizmo_projection::Axis,
+    project::{Project, selection::Selection},
+};
 use eframe::egui;
 use glam::{DVec4, Mat4};
 
@@ -49,26 +52,6 @@ const AXIS_COLORS: [egui::Color32; 3] = [
     egui::Color32::from_rgb(40, 185, 85),
     egui::Color32::from_rgb(65, 135, 250),
 ];
-
-#[derive(Clone, Copy)]
-struct Axis {
-    direction: egui::Vec2,
-    pixels_per_mm: f64,
-    w_rate: f64,
-}
-
-impl Axis {
-    /// Proyeccion exacta de una recta en perspectiva u ortografica:
-    /// d(t) = k*t/(1 + w_rate*t). Evitar la singularidad cerca del ojo.
-    fn displacement(self, pixels: f64) -> Option<f64> {
-        let denom = self.pixels_per_mm - pixels * self.w_rate;
-        if !denom.is_finite() || denom <= self.pixels_per_mm * 0.02 {
-            return None;
-        }
-        let mm = pixels / denom;
-        (mm.is_finite() && 1.0 + self.w_rate * mm > 0.02).then_some(mm)
-    }
-}
 
 /// Centro de la cara +Z, en coordenadas fisicas del proyecto.
 fn label_top_center(min: [f64; 3], max: [f64; 3]) -> [f64; 3] {
@@ -176,19 +159,7 @@ fn projected_handles(
         let mut v = DVec4::ZERO;
         v[i] = units_per_mm;
         let q = matrix * v;
-        // Derivada de la proyeccion en el origen, expresada en puntos/mm.
-        let x = (q.x - ndc.x * q.w) / p.w * f64::from(rect.width()) * 0.5;
-        let y = -(q.y - ndc.y * q.w) / p.w * f64::from(rect.height()) * 0.5;
-        let k = x.hypot(y);
-        let rate = q.w / p.w;
-        if !k.is_finite() || k <= 0.0 || !rate.is_finite() {
-            return None;
-        }
-        Some(Axis {
-            direction: egui::vec2((x / k) as f32, (y / k) as f32),
-            pixels_per_mm: k,
-            w_rate: rate,
-        })
+        Axis::from_clip(rect, p, q)
     });
     // Un eje casi paralelo a la vista no proporciona un arrastre estable.
     let strongest = axes

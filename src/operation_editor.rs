@@ -134,6 +134,7 @@ fn show_area_fields(
         });
         if editable {
             *area = OperationArea::Custom { bounds };
+            ui.small("Arrastra los tiradores del volumen en el visor para cambiar cada cota.");
         }
         ui.small(
             "Cotas respecto al cero de trabajo. Los modos automaticos muestran la envolvente.",
@@ -194,6 +195,7 @@ pub(crate) struct OperationEditor {
     editing: Option<usize>,
     editor_draft: Option<OperationEditorDraft>,
     editor_tab: OperationEditorTab,
+    area_gizmo: crate::operation_area_gizmo::AreaGizmo,
     editor_error: String,
     confirm_delete_operation: bool,
 }
@@ -202,6 +204,7 @@ impl OperationEditor {
     pub fn open_editor(&mut self, index: usize, project: &Project) {
         if let Some(op) = project.operations.items.get(index) {
             // Solo un editor: al editar otra operacion se descarta el borrador anterior.
+            self.area_gizmo = Default::default();
             self.editing = Some(index);
             self.editor_draft = Some(OperationEditorDraft::from_operation(op));
             self.editor_tab = OperationEditorTab::General;
@@ -236,6 +239,7 @@ impl OperationEditor {
             // Cerrar el editor si la operacion borrada estaba abierta; si
             // era una anterior, conservar el borrador de la que sigue abierta.
             if self.editing.is_none() {
+                self.area_gizmo = Default::default();
                 self.editor_draft = None;
                 self.editor_error.clear();
             }
@@ -243,11 +247,70 @@ impl OperationEditor {
     }
 
     pub(crate) fn clear_source(&mut self) {
+        self.area_gizmo = Default::default();
         self.editing = None;
         self.editor_draft = None;
         self.editor_tab = OperationEditorTab::General;
         self.editor_error.clear();
         self.confirm_delete_operation = false;
+    }
+
+    fn area_context(&self, project: &Project) -> bool {
+        self.editor_tab == OperationEditorTab::Area
+            && !self.confirm_delete_operation
+            && self.editing.is_some_and(|i| {
+                project.selection == crate::project::selection::Selection::Operation(i)
+                    && project.operations.items.get(i).is_some()
+            })
+    }
+
+    pub(crate) fn cancel_area_drag(&mut self) {
+        self.area_gizmo
+            .cancel(self.editor_draft.as_mut().map(|d| &mut d.area));
+    }
+
+    pub(crate) fn update_area_gizmo(
+        &mut self,
+        ui: &egui::Ui,
+        project: &Project,
+        rect: egui::Rect,
+        mvp: glam::Mat4,
+        can_start: bool,
+        enabled: bool,
+        snap: crate::options::GizmoSnap,
+        reserved: &[Option<egui::Rect>],
+    ) -> bool {
+        let enabled = enabled && self.area_context(project);
+        self.area_gizmo.update(
+            ui,
+            project,
+            self.editor_draft.as_mut().map(|d| &mut d.area),
+            rect,
+            mvp,
+            can_start,
+            enabled,
+            snap,
+            reserved,
+        )
+    }
+
+    pub(crate) fn paint_area_gizmo(
+        &self,
+        ui: &egui::Ui,
+        project: &Project,
+        rect: egui::Rect,
+        mvp: glam::Mat4,
+        pointer: Option<egui::Pos2>,
+        enabled: bool,
+        reserved: &[Option<egui::Rect>],
+    ) {
+        if self.area_context(project)
+            && let Some(draft) = &self.editor_draft
+        {
+            self.area_gizmo.paint(
+                ui, project, draft.area, rect, mvp, pointer, enabled, reserved,
+            );
+        }
     }
 
     pub(crate) fn show_editor(
@@ -701,12 +764,17 @@ impl OperationEditor {
             self.editor_error.clear();
         }
         if !window_open || cancel_edit || accept {
+            self.area_gizmo = Default::default();
+            ctx.request_repaint();
             self.editing = None;
             self.confirm_delete_operation = false;
             self.editor_draft = None;
             self.editor_error.clear();
         } else {
             self.editor_draft = Some(draft);
+            if self.editor_tab != tab {
+                ctx.request_repaint();
+            }
             self.editor_tab = tab;
             self.confirm_delete_operation = confirm_delete;
         }
