@@ -58,6 +58,7 @@ mod tools;
 mod tools_profile;
 mod tools_ui;
 mod work_units;
+mod workspace_gizmo;
 mod workspace_render;
 
 use eframe::{egui, egui_glow, glow};
@@ -233,6 +234,7 @@ struct App {
     obstacle_gizmo: obstacle_gizmo::ObstacleGizmo,
     origin_gizmo: origin_gizmo::OriginGizmo,
     stock_gizmo: stock_gizmo::StockGizmo,
+    workspace_gizmo: workspace_gizmo::WorkspaceGizmo,
     navigation_bindings: NavigationBindings,
     panels: panel_layout::PanelLayout,
     options: options::Options,
@@ -342,6 +344,7 @@ impl App {
             obstacle_gizmo: obstacle_gizmo::ObstacleGizmo::default(),
             origin_gizmo: origin_gizmo::OriginGizmo::default(),
             stock_gizmo: stock_gizmo::StockGizmo::default(),
+            workspace_gizmo: workspace_gizmo::WorkspaceGizmo::default(),
             navigation_bindings: NavigationBindings::default(),
             panels: panel_layout::PanelLayout::load(),
             options: options::Options::load(&cc.egui_ctx),
@@ -679,6 +682,7 @@ impl App {
 
     fn request_action(&mut self, action: FileAction, ctx: egui::Context) {
         self.stock_gizmo.cancel(&mut self.project);
+        self.workspace_gizmo.cancel(&mut self.project);
         self.origin_gizmo.cancel(&mut self.project);
         self.obstacle_gizmo.cancel(&mut self.project);
         if self.busy() {
@@ -726,6 +730,7 @@ impl App {
 
     fn save_project(&mut self, save_as: bool) -> bool {
         self.stock_gizmo.cancel(&mut self.project);
+        self.workspace_gizmo.cancel(&mut self.project);
         self.origin_gizmo.cancel(&mut self.project);
         self.obstacle_gizmo.cancel(&mut self.project);
         if self.busy() {
@@ -1662,6 +1667,7 @@ impl App {
             self.operation_editor.cancel_area_drag();
             self.operation_editor.cancel_height_drag();
             self.stock_gizmo.cancel(&mut self.project);
+            self.workspace_gizmo.cancel(&mut self.project);
             self.origin_gizmo.cancel(&mut self.project);
             self.obstacle_gizmo.cancel(&mut self.project);
             return;
@@ -1795,10 +1801,27 @@ impl App {
             self.options.gizmo_snap(),
             &area_reserved,
         );
+        let workspace_blocks_navigation = self.workspace_gizmo.update(
+            ui,
+            &mut self.project,
+            rect,
+            gizmo_mvp,
+            response.hovered()
+                && !over_projection_control
+                && !over_nav_cube
+                && !area_blocks_navigation
+                && !height_blocks_navigation
+                && !origin_blocks_navigation
+                && !stock_blocks_navigation,
+            area_gizmo_enabled,
+            self.options.gizmo_snap(),
+            &area_reserved,
+        );
         if area_blocks_navigation
             || height_blocks_navigation
             || origin_blocks_navigation
             || stock_blocks_navigation
+            || workspace_blocks_navigation
         {
             self.pending_pick = None;
             *self.pick_result.lock() = None;
@@ -1816,7 +1839,8 @@ impl App {
                 && !area_blocks_navigation
                 && !height_blocks_navigation
                 && !origin_blocks_navigation
-                && !stock_blocks_navigation,
+                && !stock_blocks_navigation
+                && !workspace_blocks_navigation,
             gizmo_enabled,
             self.options.gizmo_snap(),
         );
@@ -1824,7 +1848,8 @@ impl App {
             || area_blocks_navigation
             || height_blocks_navigation
             || origin_blocks_navigation
-            || stock_blocks_navigation;
+            || stock_blocks_navigation
+            || workspace_blocks_navigation;
         let cube_input = self.cube_gesture.update(
             cube_start,
             cube_position,
@@ -2294,6 +2319,26 @@ impl App {
             area_gizmo_enabled,
             &area_reserved,
         );
+        self.workspace_gizmo.paint(
+            ui,
+            &self.project,
+            rect,
+            mount_mvp,
+            if over_projection_control
+                || over_nav_cube
+                || obstacle_blocks_navigation
+                || area_blocks_navigation
+                || height_blocks_navigation
+                || origin_blocks_navigation
+                || stock_blocks_navigation
+            {
+                None
+            } else {
+                response.hover_pos()
+            },
+            area_gizmo_enabled,
+            &area_reserved,
+        );
         if !gizmo_blocks_navigation
             && self.pivot_press.marker_visible()
             && let Some(pivot) = self.orbit_pivot
@@ -2561,6 +2606,7 @@ impl eframe::App for App {
         self.panels.save_if_needed(ui.ctx());
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             self.stock_gizmo.cancel(&mut self.project);
+            self.workspace_gizmo.cancel(&mut self.project);
             self.origin_gizmo.cancel(&mut self.project);
             self.obstacle_gizmo.cancel(&mut self.project);
         }
