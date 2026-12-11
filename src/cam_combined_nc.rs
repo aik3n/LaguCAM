@@ -445,6 +445,7 @@ impl NcBatchExportUi {
     }
     fn save_prepared(
         &mut self,
+        ctx: &egui::Context,
         current: CombinedPreview,
         profile: &PostProcessorProfile,
     ) -> Result<(), String> {
@@ -460,10 +461,7 @@ impl NcBatchExportUi {
             );
         }
         let filename = format!("lagucam_conjunto.{}", profile.extension);
-        let path = rfd::FileDialog::new()
-            .add_filter("Programa CNC", &[profile.extension.as_str()])
-            .set_file_name(&filename)
-            .save_file();
+        let path = crate::local_nc_files::export_path(ctx, &filename, &profile.extension)?;
         let Some(path) = path else {
             return Ok(());
         };
@@ -543,7 +541,7 @@ impl NcBatchExportUi {
                         .iter()
                         .find(|p| p.id == self.selected_profile)
                         .ok_or("El perfil ha desaparecido")?;
-                    self.save_prepared(preview, profile)
+                    self.save_prepared(ui.ctx(), preview, profile)
                 } else {
                     self.preview = Some(preview);
                     self.message.clear();
@@ -662,6 +660,7 @@ impl NcBatchExportUi {
                         });
                     });
                     ui.separator();
+                    crate::local_nc_files::destination(ui, "combined");
                     let profile = profiles.iter().find(|p| p.id == self.selected_profile);
                     if ui.add_enabled(profile.is_some() && self.job.is_none(), egui::Button::new("Exportar NC conjunto")).clicked()
                         && let Some(profile) = profile

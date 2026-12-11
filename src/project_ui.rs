@@ -239,6 +239,7 @@ fn duplicate_operation(project: &mut Project, index: usize) -> Option<usize> {
 }
 
 pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
+    let files_ctx = ui.ctx().clone();
     let mut actions = OperationTreeActions::default();
     let mut information_target = None;
     ui.separator();
@@ -269,6 +270,7 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                 TreeIcon::Model,
             );
             if response.clicked() {
+                crate::local_nc_files::clear_selection(&files_ctx);
                 project.selection = Selection::Model;
             }
             response.context_menu(|ui| {
@@ -284,6 +286,7 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                 TreeIcon::Stock,
             );
             if response.clicked() {
+                crate::local_nc_files::clear_selection(&files_ctx);
                 project.selection = Selection::Stock;
             }
             response.context_menu(|ui| {
@@ -299,6 +302,7 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                 TreeIcon::Origin,
             );
             if response.clicked() {
+                crate::local_nc_files::clear_selection(&files_ctx);
                 project.selection = Selection::Origin;
             }
             response.context_menu(|ui| {
@@ -319,6 +323,7 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                     TreeIcon::Workspace,
                 );
                 if response.clicked() {
+                    crate::local_nc_files::clear_selection(&files_ctx);
                     project.selection = Selection::Workspace;
                 }
                 response.context_menu(|ui| {
@@ -354,10 +359,12 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                 TreeIcon::Obstacle,
                             );
                             if response.clicked() {
+                                crate::local_nc_files::clear_selection(&files_ctx);
                                 project.selection = Selection::Obstacle(i);
                             }
                             response.context_menu(|ui| {
                                 if ui.button("Propiedades").clicked() {
+                                    crate::local_nc_files::clear_selection(&files_ctx);
                                     project.selection = Selection::Obstacle(i);
                                     ui.close();
                                 }
@@ -380,6 +387,7 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                 }
                 if let Some(i) = delete {
                     project.obstacles.remove(i);
+                    crate::local_nc_files::clear_selection(&files_ctx);
                     project.selection = match project.selection {
                         Selection::Obstacle(j) if j == i => Selection::Workspace,
                         Selection::Obstacle(j) if j > i => Selection::Obstacle(j - 1),
@@ -388,6 +396,7 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                 } else if let Some(i) = duplicate {
                     let copy = project.obstacles[i].duplicate();
                     project.obstacles.push(copy);
+                    crate::local_nc_files::clear_selection(&files_ctx);
                     project.selection = Selection::Obstacle(project.obstacles.len() - 1);
                 }
             });
@@ -413,12 +422,14 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                 project.model.is_some() && project.operations.items.len() < 32,
                                 egui::Button::new("Crear operación"),
                             ).clicked() && let Ok(index) = project.operations.add_new() {
+                                crate::local_nc_files::clear_selection(&files_ctx);
                                 project.selection = Selection::Operation(index);
                                 actions.edit = Some(OperationEditorRequest::Edit(index));
                                 ui.close();
                             }
                             ui.separator();
                             if ui.button("Simulador").clicked() {
+                                crate::local_nc_files::clear_selection(&files_ctx);
                                 project.selection = Selection::Operations;
                                 actions.open_simulator = true;
                                 ui.close();
@@ -430,6 +441,7 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                         });
                     });
                 if group_selected {
+                    crate::local_nc_files::clear_selection(&files_ctx);
                     project.selection = Selection::Operations;
                 }
                 group_header.body(|ui| {
@@ -478,6 +490,7 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                     &display_name,
                                 );
                                 if response.clicked() {
+                                    crate::local_nc_files::clear_selection(&files_ctx);
                                     project.selection = Selection::Operation(i);
                                 }
                                 if response.double_clicked() {
@@ -485,6 +498,7 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                 }
                                 response.context_menu(|ui| {
                                     if ui.button("Propiedades").clicked() {
+                                        crate::local_nc_files::clear_selection(&files_ctx);
                                         project.selection = Selection::Operation(i);
                                         actions.edit = Some(OperationEditorRequest::Edit(i));
                                         ui.close();
@@ -499,6 +513,7 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                     }
                                     ui.separator();
                                     if ui.button("Simulador").clicked() {
+                                        crate::local_nc_files::clear_selection(&files_ctx);
                                         project.selection = Selection::Operation(i);
                                         actions.open_simulator = true;
                                         ui.close();
@@ -544,10 +559,12 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                     if let Some(source) = duplicate
                         && let Some(index) = duplicate_operation(project, source)
                     {
+                        crate::local_nc_files::clear_selection(&files_ctx);
                         project.selection = Selection::Operation(index);
                     }
                 });
             });
+            crate::local_nc_files::tree(ui);
         });
     });
     if let Some(target) = information_target {

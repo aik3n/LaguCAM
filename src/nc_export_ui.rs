@@ -514,6 +514,7 @@ impl NcExportUi {
 
     fn save_prepared(
         &mut self,
+        ctx: &egui::Context,
         current: NcPreview,
         profile: &PostProcessorProfile,
         index: usize,
@@ -533,10 +534,7 @@ impl NcExportUi {
             return Err("El NC ha cambiado desde la vista previa (origen, CAM o perfil). Regenera la vista previa antes de exportar".into());
         }
         let suggestion = suggested_filename(&current.operation_name, &profile.extension);
-        let path = rfd::FileDialog::new()
-            .add_filter("Programa CNC", &[profile.extension.as_str()])
-            .set_file_name(&suggestion)
-            .save_file();
+        let path = crate::local_nc_files::export_path(ctx, &suggestion, &profile.extension)?;
         let Some(path) = path else {
             return Ok(());
         };
@@ -632,7 +630,7 @@ impl NcExportUi {
                         .iter()
                         .find(|p| p.id == self.selected_profile)
                         .ok_or("El perfil ha desaparecido")?;
-                    self.save_prepared(preview, profile, index)
+                    self.save_prepared(ui.ctx(), preview, profile, index)
                 } else {
                     self.focus_issue = None;
                     self.preview = Some(preview);
@@ -856,6 +854,7 @@ impl NcExportUi {
                 }
             }
             ui.separator();
+            crate::local_nc_files::destination(ui, "individual");
             if ui
                 .add_enabled(
                     self.job.is_none(),

@@ -59,6 +59,8 @@ mod tools_profile;
 mod tools_ui;
 mod work_units;
 mod workspace_gizmo;
+mod local_nc_files;
+mod cnc_files_ui;
 mod workspace_render;
 
 use eframe::{egui, egui_glow, glow};
@@ -1041,6 +1043,11 @@ impl App {
                 }
             });
             ui.menu_button("Herramientas", |ui| {
+                if ui.button("Gestor de archivos CNC...").clicked() {
+                    crate::cnc_files_ui::open_from_menu(ui.ctx());
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Biblioteca de herramientas...").clicked() {
                     self.tool_ui.open = true;
                     ui.close();
@@ -2496,7 +2503,9 @@ impl eframe::App for App {
             &self.tool_library,
             self.current_stl_path.as_deref(),
         );
+        crate::local_nc_files::publish_project(ui.ctx(), self.project_path.as_deref());
         egui::Panel::top("main_menu").show(ui, |ui| self.menu(ui));
+        crate::local_nc_files::publish_project(ui.ctx(), self.project_path.as_deref());
         egui::Panel::bottom("lagucam_status").show(ui, |ui| self.status_bar(ui));
         let enabled = !self.busy();
         let before_transform = self.project.model_transform;
@@ -2600,6 +2609,7 @@ impl eframe::App for App {
             &self.tool_library,
         );
         information_ui::show(ui.ctx());
+        crate::cnc_files_ui::show(ui.ctx());
         if open_docked || open_floating {
             self.file_dialog(ui.ctx().clone());
         }

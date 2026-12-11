@@ -339,6 +339,7 @@ impl PanelLayout {
                         }
                     }
                     Pane::Properties => {
+                        if crate::local_nc_files::properties(ui) { return; }
                         open_model = project_ui::properties(ui, project, error);
                         if let Some(command) =
                             project_ui::operation_commands(ui, project, view.simulation_open)

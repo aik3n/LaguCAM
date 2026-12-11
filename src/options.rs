@@ -190,7 +190,7 @@ impl GizmoSnap {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
     version: u32,
@@ -203,6 +203,7 @@ struct Settings {
     show_grid: bool,
     show_planner_links: bool,
     show_cam_report: bool,
+    nc_output_dir: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -218,6 +219,7 @@ impl Default for Settings {
             show_grid: true,
             show_planner_links: true,
             show_cam_report: false,
+            nc_output_dir: None,
         }
     }
 }
@@ -256,6 +258,7 @@ impl Options {
         }
         apply_theme(ctx, settings.theme);
         crate::work_units::publish(ctx, settings.work_units);
+        crate::local_nc_files::publish_output(ctx, settings.nc_output_dir.clone());
         Self {
             open: false,
             path,
@@ -446,6 +449,34 @@ impl Options {
                         Ok(()) => { self.settings.memory = memory; self.save(); }
                         Err(error) => self.error = Some(error),
                     }
+                }
+                ui.separator();
+                ui.heading("Archivos NC");
+                let mut custom = self.settings.nc_output_dir.is_some();
+                ui.radio_value(&mut custom, false, "Carpeta de LaguCAM (portable)");
+                ui.radio_value(&mut custom, true, "Carpeta personalizada");
+                if custom && self.settings.nc_output_dir.is_none() {
+                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                        self.settings.nc_output_dir = Some(path);
+                        self.save();
+                    }
+                } else if !custom && self.settings.nc_output_dir.is_some() {
+                    self.settings.nc_output_dir = None;
+                    self.save();
+                }
+                if let Some(path) = &self.settings.nc_output_dir {
+                    ui.small(crate::local_nc_files::absolute_label(path));
+                    if ui.button("Elegir carpeta...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().set_directory(path).pick_folder() {
+                            self.settings.nc_output_dir = Some(path);
+                            self.save();
+                        }
+                    }
+                }
+                crate::local_nc_files::publish_output(ctx, self.settings.nc_output_dir.clone());
+                match crate::local_nc_files::output_root(ctx) {
+                    Ok(path) => { ui.small(format!("Ubicacion: {}", crate::local_nc_files::directory_label(ctx, &path))).on_hover_text(crate::local_nc_files::absolute_label(&path)); }
+                    Err(error) => { ui.colored_label(ui.visuals().error_fg_color, error); }
                 }
                 ui.separator();
                 ui.label("Configuración portable");
@@ -659,6 +690,7 @@ mod tests {
                 show_grid: true,
                 show_planner_links: true,
                 show_cam_report: false,
+            nc_output_dir: None,
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();
@@ -760,6 +792,7 @@ mod tests {
                 show_grid: true,
                 show_planner_links: true,
                 show_cam_report: false,
+            nc_output_dir: None,
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();
