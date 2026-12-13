@@ -6,9 +6,13 @@ Este documento describe las decisiones vigentes del proyecto. Verificar el HEAD 
 
 LaguCAM es una aplicación **CAM libre (licencia MIT)** para preparar mecanizados CNC. El primer producto útil es un flujo de **fresado de 3 ejes sobre modelos STL grandes**, empezando por el **acabado paralelo**, con herramientas de biblioteca, trayectorias, G-code y una vista orientativa del resultado. El caso fundador incluye relieves/topografía en madera, pero LaguCAM **no debe limitarse a madera ni topografía**.
 
-Se priorizan **simplicidad de uso, rendimiento, robustez, mantenimiento y portabilidad**. Otras estrategias, formatos como STEP y 4/5 ejes son posibilidades futuras, **no objetivos actuales**. El montaje admite un área XY y cajas de amarre descriptivas; las restricciones de colisión y planificación siguen pendientes.
+Se priorizan **simplicidad de uso, rendimiento, robustez, mantenimiento y portabilidad**. El alcance geométrico vigente es exclusivamente STL y fresado de tres ejes. STEP, IGES, FreeCAD, núcleos CAD y 4/5 ejes quedan fuera del alcance actual; no introducir refactorizaciones para anticiparlos. Ampliar las estrategias dentro de este alcance es un objetivo del producto. El montaje admite un área XY y cajas de amarre descriptivas; las restricciones de colisión y planificación siguen pendientes.
 
 ## 2. Flujo funcional y arquitectura
+
+**Decisión arquitectónica vigente:** estrategias de mecanizado totalmente independientes entre sí y simulador NC independiente de las estrategias. La independencia prevalece sobre la reutilización de código; se admite duplicar lógica específica para evitar acoplamiento. Compartir infraestructura, geometría, datos físicos y contratos comunes, no políticas de mecanizado. El núcleo de simulación consume los movimientos del NC definitivo interpretado, nunca la trayectoria neutral ni el material interno de una estrategia. El material CAM necesario para planificar operaciones se mantiene separado del estado de simulación, aunque ambos puedan reutilizar matemáticas de barrido.
+
+**Prioridad previa a integrar el nuevo desbaste del laboratorio:** auditar los límites y dependencias reales, identificar únicamente las refactorizaciones necesarias y acordar sus criterios de aceptación. Revisar representación de movimientos y validación, restricciones de montaje, procedencia e invalidación, publicación de resultados y aislamiento de los núcleos. Mantener las estrategias existentes y la simulación sin cambios funcionales no justificados. El desbaste del laboratorio aún no se declara integrado; los cambios de código y contratos adicionales requieren alcance aprobado y regresiones. No es requisito implementar ahora rest machining, arcos NC nativos ni un sistema de plugins de estrategias. Las reglas normativas y criterios de aceptación están en C0, C1, C6 y C6a de [`RESPONSABILIDADES_CAM_NC.md`](RESPONSABILIDADES_CAM_NC.md).
 
 ```text
 STL externo -> proyecto (.lagucam) -> bruto / origen de trabajo
