@@ -432,10 +432,9 @@ dependencies = [
 
 [[package]]
 name = "cam-libre-visor"
-version = "0.1.259"
+version = "0.1.260"
 dependencies = [
  "bytemuck",
- "clipper2-rust",
  "eframe",
  "egui",
  "glam",
@@ -486,15 +485,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "052af7878466feccda12ba7a6a67d019d712f296809559b47c12c8cc196d3a9a"
 dependencies = [
  "error-code",
-]
-
-[[package]]
-name = "clipper2-rust"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "210e9ea90a5f6c731c23bf642383ad7c006d8b24803c5c33afd5aaeae5a33f66"
-dependencies = [
- "num-traits",
 ]
 
 [[package]]

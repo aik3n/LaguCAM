@@ -1,5 +1,4 @@
-//! Parametros propios del desbaste por niveles; sin herramienta duplicada.
-use super::geometry::RoughingBvhParams;
+//! Datos legados de desbaste para leer y conservar proyectos anteriores.
 use cam_libre_visor::toolpath::RasterPattern;
 use serde::{Deserialize, Serialize};
 
@@ -171,54 +170,6 @@ impl RoughingParameters {
         }
         Ok(())
     }
-
-    pub(crate) fn to_geometry(
-        self,
-        depth_mm: f64,
-        stock_min: [f64; 3],
-        stock_max: [f64; 3],
-        model_top: f64,
-        diameter: f64,
-        clearance_mm: f64,
-    ) -> Result<RoughingBvhParams, String> {
-        self.validate()?;
-        crate::project::validate_clearance_mm(clearance_mm)?;
-        if stock_min
-            .iter()
-            .zip(stock_max)
-            .any(|(a, b)| !a.is_finite() || !b.is_finite() || *a >= b)
-            || !model_top.is_finite()
-            || !diameter.is_finite()
-            || diameter <= 0.0
-            || self.stepover > diameter
-            || self.approach_mm >= clearance_mm
-        {
-            return Err("Bruto, herramienta o alturas de desbaste invalidos".into());
-        }
-        if !depth_mm.is_finite() || depth_mm <= 0.0 || depth_mm > 1_000_000.0 {
-            return Err("Profundidad total invalida".into());
-        }
-        let bottom_z = stock_max[2] - depth_mm;
-        if !bottom_z.is_finite() || bottom_z < stock_min[2] || bottom_z >= stock_max[2] {
-            return Err("Profundidad fuera del bruto".into());
-        }
-        Ok(RoughingBvhParams {
-            stock_min,
-            stock_max,
-            model_top,
-            bottom_z,
-            diameter,
-            allowance: self.allowance_mm,
-            longitudinal_step: self.longitudinal,
-            lateral_step: self.stepover,
-            stepdown: self.stepdown,
-            gap: self.lateral_gap_mm,
-            approach_mm: self.approach_mm,
-            clearance_mm,
-            along_x: self.along_x,
-            zigzag: self.pass_pattern == RasterPattern::Zigzag,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -233,28 +184,6 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<RoughingParameters>(json).unwrap(),
             p
-        );
-    }
-    #[test]
-    fn maps_depth_and_effective_tool() {
-        let p = RoughingParameters::default();
-        let g = p
-            .to_geometry(5., [0., 0., -10.], [10., 10., 10.], 10., 6., 5.)
-            .unwrap();
-        assert_eq!(g.bottom_z, 5.);
-        assert_eq!(g.diameter, 6.);
-        assert!(g.zigzag);
-        assert!(
-            p.to_geometry(5., [0., 0., 8.], [10., 10., 10.], 10., 6., 5.)
-                .is_err()
-        );
-        assert!(
-            p.to_geometry(5., [0., 0., -10.], [10., 10., 10.], 10., 0.5, 5.)
-                .is_err()
-        );
-        assert!(
-            p.to_geometry(5., [0., 0., -10.], [10., 10., 10.], 10., 6., 2.)
-                .is_err()
         );
     }
     #[test]

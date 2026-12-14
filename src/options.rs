@@ -690,7 +690,7 @@ mod tests {
                 show_grid: true,
                 show_planner_links: true,
                 show_cam_report: false,
-            nc_output_dir: None,
+                nc_output_dir: None,
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();
@@ -792,7 +792,7 @@ mod tests {
                 show_grid: true,
                 show_planner_links: true,
                 show_cam_report: false,
-            nc_output_dir: None,
+                nc_output_dir: None,
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();

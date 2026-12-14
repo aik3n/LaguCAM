@@ -28,25 +28,17 @@ pub(crate) fn calculate_operation(
         .items
         .get(index)
         .ok_or("La operacion ya no existe")?;
+    let params = match &operation.kind {
+        OperationKind::ParallelTest(params) => *params,
+        OperationKind::Placeholder => return Err("Selecciona primero una estrategia".into()),
+        OperationKind::Roughing(_) => {
+            return Err("La estrategia de desbaste anterior no esta disponible".into());
+        }
+    };
     let area = operation.area;
     operation
         .kind
         .validate_area_for_calculation(area, project)?;
-    let params = match &operation.kind {
-        OperationKind::ParallelTest(params) => *params,
-        OperationKind::Placeholder => return Err("Selecciona primero una estrategia".into()),
-        OperationKind::Roughing(params) => {
-            return crate::strategies::roughing::job::start(
-                cam,
-                index,
-                project,
-                stl_path,
-                tool_library,
-                ctx,
-                *params,
-            );
-        }
-    };
     crate::strategies::parallel::job::start(
         cam,
         index,
@@ -132,6 +124,36 @@ impl StrategyCalculationInputs {
 #[cfg(test)]
 mod material_requirement_tests {
     use super::*;
+
+    #[test]
+    fn retired_roughing_cannot_start_a_calculation() {
+        use super::roughing::params::{RoughingAlgorithm, RoughingParameters};
+
+        for algorithm in [RoughingAlgorithm::Legacy, RoughingAlgorithm::Contours] {
+            let mut project = Project::default();
+            let index = project.operations.add_new().unwrap();
+            project.operations.items[index].kind = OperationKind::Roughing(RoughingParameters {
+                algorithm,
+                ..Default::default()
+            });
+            let mut cam = CamSession::default();
+            let error = calculate_operation(
+                &mut cam,
+                index,
+                &mut project,
+                None,
+                &ToolLibrary::default(),
+                &egui::Context::default(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                "La estrategia de desbaste anterior no esta disponible"
+            );
+            assert!(!cam.calculation_running());
+            assert!(cam.results().get(&index).is_none());
+        }
+    }
 
     #[test]
     fn roughing_identity_changes_with_stepdown() {
