@@ -389,7 +389,7 @@ impl Audit {
     }
 }
 fn audit(plan: &ComplementedLevel, c: Case, model: &[Polygon], obs: &[Polygon]) -> Audit {
-    use super::contours::ComplementKind;
+    use super::contours::{ComplementAccess, ComplementKind};
     let mut a = Audit::default();
     let mut previous_pass: Option<[XY; 2]> = None;
     for p in &plan.main.passes {
@@ -445,8 +445,47 @@ fn audit(plan: &ComplementedLevel, c: Case, model: &[Polygon], obs: &[Polygon]) 
                 },
             ),
         };
-        a.entry(&p.entry, p.points[0], rc, model, obs);
+        match &p.access {
+            ComplementAccess::Entry(e) => a.entry(e, p.points[0], rc, model, obs),
+            ComplementAccess::Link {
+                link,
+                nominal_clear,
+            } => {
+                if link.points.is_empty()
+                    || link.points.first().copied() != a.previous
+                    || link.points.last() != Some(&p.points[0])
+                {
+                    a.error("Enlace complementario discontinuo");
+                }
+                if let Some(r) = link.radius_mm {
+                    a.min_link_radius = Some(a.min_link_radius.map_or(r, |v| v.min(r)));
+                    if r < 0.5 - EPS {
+                        a.error("Radio nominal de enlace complementario inferior a minimo");
+                    }
+                }
+                let mut pts = Vec::new();
+                if let Some(pp) = previous_pass {
+                    pts.push(pp[0]);
+                }
+                pts.extend_from_slice(&link.points);
+                pts.push(p.points[1]);
+                a.angles(&pts);
+                a.path(
+                    &link.points,
+                    if *nominal_clear {
+                        "void_link"
+                    } else {
+                        "attack_link"
+                    },
+                    rc,
+                    model,
+                    obs,
+                );
+            }
+        }
         a.path(&p.points, kind, rc, model, obs);
+        a.previous = p.points.last().copied();
+        previous_pass = Some([p.points[p.points.len() - 2], p.points[p.points.len() - 1]]);
         a.angles(&p.points);
         a.stops += p.stop_at.len();
         a.metric(p.metrics);
@@ -570,6 +609,8 @@ fn svg(a: &Audit, residual: &[XY], model: &[Polygon], obs: &[Polygon]) -> String
         let col = match k {
             "entry" => "#d65d31",
             "link" => "#277bc0",
+            "void_link" => "#159eaa",
+            "attack_link" => "#d09a28",
             "recovery" => "#9363b7",
             "contour" => "#111827",
             _ => "#198858",
@@ -762,6 +803,13 @@ fn run(f: &Fixture, c: Case, dir: &Path, index: usize) -> Result<(Value, String)
     let counts = &plan.counts;
     let mut report = json!({"index":index,"fixture":&f.name,"fixture_angle":f.angle,"axis":format!("{:?}",c.axis),"sense":format!("{:?}",c.sense),"z":c.z,"fallback":format!("{:?}",c.fallback),"step_pct":c.step,"reserve_mm":c.reserve,"allowance_mm":c.allowance,"contour":c.contour,"time_ms":elapsed,"audit_time_ms":ms_audit,"peak_process_working_set_mib":peak_mem,"violations":&a.violations,"main_passes":plan.main.passes.len(),"deferred":plan.main.deferred.iter().map(|p|json!({"id":p.pass.id,"reverse":p.pass.reverse,"reason":format!("{:?}",p.reason)})).collect::<Vec<_>>(),"complements":plan.complementary.len(),"entry_count":a.entries,"stops_marked":a.stops,"peak_load_ratio":a.peak,"length_above_target_mm":a.above,"level_path_mm":a.level_length,"entry_path_mm":a.entry_length,"min_model_clearance_mm":a.min_clearance,"geometry_queries":plan.geometry_queries,"entry_candidates":plan.entry_candidates,"uncertified_leaves_main":plan.main.uncertified_intervals,"uncertified_leaves_recovery":plan.recovery_uncertified_intervals,"remaining_estimate_mm2":plan.remaining.estimate_mm2,"remaining_possible_mm2":plan.remaining.possible_mm2,"residual_internal":{"protected":r.protected_estimate_mm2,"reserve_band":r.reserve_band_estimate_mm2,"outside":r.outside_operation_estimate_mm2,"blocked":r.blocked_estimate_mm2,"unresolved":r.unresolved_estimate_mm2},"complement_counts":{"attempted":counts.attempted,"previews":counts.previews,"no_new_material":counts.no_new_material,"not_certified":counts.not_certified,"entry_not_found":counts.entry_not_found,"grid_cells":counts.grid_cells,"contour_layers":counts.contour_layers},"independent_sample":cov,"historical_reference_not_equivalent":&f.reference,"segments":&a.segments});
     report["entry_modes"] = json!(&a.entry_modes);
+    report["complement_counts"]["marginal_recovery"] = json!(counts.marginal_recovery);
+    report["complement_counts"]["link_previews"] = json!(counts.link_previews);
+    report["complement_counts"]["void_links"] = json!(counts.void_links);
+    report["complement_counts"]["attack_links"] = json!(counts.attack_links);
+    report["marginal_recovery_area_mm2"] = json!(0.25_f64 * 0.25);
+    report["link_attack_area_limit_mm2"] = json!(2.0 * R * 0.25);
+    report["marginal_filter_enabled"] = json!(c.contour);
     report["max_xy_corner_deg"] = json!(a.max_corner_deg);
     report["xy_corners_over_10_deg"] = json!(a.corners_over_10);
     report["min_nominal_link_radius_mm"] = json!(a.min_link_radius);
@@ -888,7 +936,7 @@ fn rough_z_lab_integral() {
         .join(uuid::Uuid::new_v4().to_string());
     fs::create_dir_all(&dir).unwrap();
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>LaguCAM — validacion Z</title><style>body{font:15px system-ui;margin:24px;color:#16212f;background:#f8fafc}section{margin:24px 0;padding:16px;border:1px solid #d5dce3;background:white}pre{white-space:pre-wrap}svg{display:block}</style><h1>Banco integral de un nivel Z</h1><p>Verde: pasadas; azul: enlaces; naranja: entradas; violeta: recuperacion; negro: contorno; ocre: residual muestreado. No se dibujan traslados entre cadenas. Cobertura sobre area nominal fuera de modelo y montaje, no sobre dominio accesible certificado. Caso 07 adaptado de 30 grados a X/Y. Terraza: secciones independientes. Memoria: pico acumulado del proceso. Sin umbral de cobertura aprobado.</p>",
+        "<!doctype html><meta charset='utf-8'><title>LaguCAM — validacion Z</title><style>body{font:15px system-ui;margin:24px;color:#16212f;background:#f8fafc}section{margin:24px 0;padding:16px;border:1px solid #d5dce3;background:white}pre{white-space:pre-wrap}svg{display:block}</style><h1>Banco integral de un nivel Z</h1><p>Verde: pasadas; azul: enlaces principales; turquesa: enlace complementario en vacio nominal certificado; amarillo oscuro: ataque complementario (corte); naranja: entradas; violeta: recuperacion; negro: contorno; ocre: residual muestreado. Los candidatos marginales omitidos conservan su residual. No se dibujan traslados entre cadenas. Cobertura sobre area nominal fuera de modelo y montaje, no sobre dominio accesible certificado. Caso 07 adaptado de 30 grados a X/Y. Terraza: secciones independientes. Memoria: pico acumulado del proceso. Sin umbral de cobertura aprobado.</p>",
     );
     println!("RESULTADOS: {}", dir.display());
     let mut summaries = Vec::new();

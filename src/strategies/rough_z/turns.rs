@@ -273,6 +273,7 @@ fn csc(
     r: f64,
     s0: f64,
     s1: f64,
+    max_sweep: f64,
     params: TurnParameters,
     limits: TurnLimits,
     cancel: &AtomicBool,
@@ -288,7 +289,10 @@ fn csc(
         let Some(a) = arc(c0, start, end, r, s0) else {
             return Ok(None);
         };
-        if a.sweep == 0.0 || a.sweep.abs() * r > params.max_link_length_mm {
+        if a.sweep == 0.0
+            || a.sweep.abs() > max_sweep + 1e-8
+            || a.sweep.abs() * r > params.max_link_length_mm
+        {
             return Ok(None);
         }
         let mut points = Vec::new();
@@ -310,6 +314,9 @@ fn csc(
     let (Some(first), Some(last)) = (arc(c0, start, a, r, s0), arc(c1, b, end, r, s1)) else {
         return Ok(None);
     };
+    if first.sweep.abs() > max_sweep + 1e-8 || last.sweep.abs() > max_sweep + 1e-8 {
+        return Ok(None);
+    }
     let length = (first.sweep.abs() + last.sweep.abs()) * r + d * l;
     if !length.is_finite() || length > params.max_link_length_mm {
         return Ok(None);
@@ -360,6 +367,131 @@ fn headings_match(points: &[Point], h0: Point, h1: Point) -> bool {
     cross(previous, h1).atan2(dot(previous, h1)).abs() <= PI / 18.0 + 1e-8
 }
 
+// Enlace entre movimientos con orientaciones generales, como tangentLink del
+// laboratorio. No se usa para elegir giros de las pasadas principales.
+pub(super) fn complement_link_candidates(
+    previous: [Point; 2],
+    next: [Point; 2],
+    preferred_radius: f64,
+    params: TurnParameters,
+    limits: TurnLimits,
+    cancel: &AtomicBool,
+) -> Result<Vec<TangentLink>, String> {
+    validate(params, limits)?;
+    check_cancel(cancel)?;
+    let start = previous[1];
+    let end = next[0];
+    let a = sub(start, previous[0]);
+    let b = sub(next[1], end);
+    let la = norm(a);
+    let lb = norm(b);
+    if !finite(start)
+        || !finite(end)
+        || !la.is_finite()
+        || !lb.is_finite()
+        || la <= guard(start, previous[0])
+        || lb <= guard(end, next[1])
+    {
+        return Ok(Vec::new());
+    }
+    let h0 = mul(a, 1.0 / la);
+    let h1 = mul(b, 1.0 / lb);
+    let d = sub(end, start);
+    let distance = norm(d);
+    let mut out = Vec::new();
+    if !distance.is_finite() || distance > params.max_link_length_mm {
+        return Ok(out);
+    }
+    if start == end {
+        if headings_match(&[start], h0, h1) {
+            push(
+                &mut out,
+                TangentLink {
+                    points: vec![start],
+                    radius_mm: None,
+                    arc_count: 0,
+                    length_mm: 0.0,
+                },
+            )?;
+        }
+        return Ok(out);
+    }
+    if cross(h0, h1).abs() <= 1e-10
+        && dot(h0, h1) > 0.0
+        && cross(h0, d).abs() <= guard(start, end)
+        && dot(h0, d) > 0.0
+    {
+        if let Some(link) = finish(vec![start, end], None, 0, params)? {
+            push(&mut out, link)?;
+        }
+    }
+    let radii = [
+        preferred_radius.max(params.min_radius_mm),
+        params.min_radius_mm,
+    ];
+    for (i, r) in radii.into_iter().enumerate() {
+        if !r.is_finite() || radii[..i].contains(&r) {
+            continue;
+        }
+        for s0 in [1.0, -1.0] {
+            for s1 in [1.0, -1.0] {
+                check_cancel(cancel)?;
+                if let Some(link) = csc(start, end, h0, h1, r, s0, s1, PI, params, limits, cancel)?
+                {
+                    if link.length_mm <= distance + 1.6 * PI * r
+                        && headings_match(&link.points, h0, h1)
+                    {
+                        push(&mut out, link)?;
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.length_mm.total_cmp(&b.length_mm));
+    Ok(out)
+}
+
+#[test]
+fn rough_z_turns_complement_arbitrary_headings() {
+    let c = AtomicBool::new(false);
+    let p = TurnParameters {
+        min_radius_mm: 0.5,
+        chord_error_mm: 0.01,
+        max_link_length_mm: 50.0,
+    };
+    let l = TurnLimits {
+        max_points_per_link: 2000,
+        max_geometry_queries: 10000,
+        max_previews: 1000,
+    };
+    let links = complement_link_candidates(
+        [[0.0, 0.0], [1.0, 0.0]],
+        [[6.0, 4.0], [6.0, 5.0]],
+        1.2,
+        p,
+        l,
+        &c,
+    )
+    .unwrap();
+    assert!(!links.is_empty());
+    for link in &links {
+        assert_eq!(link.points.first(), Some(&[1.0, 0.0]));
+        assert_eq!(link.points.last(), Some(&[6.0, 4.0]));
+        assert!(headings_match(&link.points, [1.0, 0.0], [0.0, 1.0]));
+        assert!(link.radius_mm.is_none_or(|r| r >= p.min_radius_mm));
+    }
+    let direct = complement_link_candidates(
+        [[0.0, 0.0], [1.0, 0.0]],
+        [[3.0, 0.0], [4.0, 0.0]],
+        1.2,
+        p,
+        l,
+        &c,
+    )
+    .unwrap();
+    assert_eq!(direct[0].points, vec![[1.0, 0.0], [3.0, 0.0]]);
+}
+
 fn candidates(
     previous: [Point; 2],
     next: [Point; 2],
@@ -402,7 +534,8 @@ fn candidates(
         for s0 in [1.0, -1.0] {
             for s1 in [1.0, -1.0] {
                 check_cancel(cancel)?;
-                if let Some(link) = csc(start, end, h0, h1, r, s0, s1, params, limits, cancel)? {
+                if let Some(link) = csc(start, end, h0, h1, r, s0, s1, TAU, params, limits, cancel)?
+                {
                     if headings_match(&link.points, h0, h1) {
                         push(&mut out, link)?;
                     }

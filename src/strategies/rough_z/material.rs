@@ -856,6 +856,11 @@ impl LevelMaterial<'_, '_> {
         self.residual_impl(max_samples, Some(&mut points), cancel)?;
         Ok(points)
     }
+    /// Ultimo segmento confirmado, no una posicion hipotetica de entrada.
+    pub(super) fn last_confirmed_motion(&self) -> Option<[[f64; 2]; 2]> {
+        let &(a, b) = self.grid.sweeps.last()?;
+        (a != b && self.grid.position == Some(b)).then_some([a, b])
+    }
     pub(super) fn nominal_radius_mm(&self) -> f64 {
         self.grid.radius
     }

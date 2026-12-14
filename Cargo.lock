@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "cam-libre-visor"
-version = "0.1.277"
+version = "0.1.278"
 dependencies = [
  "bytemuck",
  "eframe",
