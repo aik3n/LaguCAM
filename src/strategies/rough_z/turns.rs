@@ -109,7 +109,7 @@ fn heading(p: [Point; 2]) -> Result<Point, String> {
     ])
 }
 
-fn validate(params: TurnParameters, limits: TurnLimits) -> Result<(), String> {
+pub(super) fn validate(params: TurnParameters, limits: TurnLimits) -> Result<(), String> {
     if ![
         params.min_radius_mm,
         params.chord_error_mm,
@@ -411,6 +411,117 @@ fn candidates(
         }
     }
     Ok(out)
+}
+
+/// Giro del laboratorio entre dos pasadas de sentido contrario, en la misma
+/// abscisa. Solo semicírculo o dos cuartos de círculo y recta; nunca bucles.
+/// La certificacion de las cuerdas y el material corresponde al planificador.
+pub(super) fn compact_aligned(
+    start: Point,
+    end: Point,
+    heading: Point,
+    radius: f64,
+    params: TurnParameters,
+    limits: TurnLimits,
+    cancel: &AtomicBool,
+) -> Result<Option<TangentLink>, String> {
+    validate(params, limits)?;
+    check_cancel(cancel)?;
+    let delta = sub(end, start);
+    let pitch = norm(delta);
+    if !finite(start)
+        || !finite(end)
+        || !finite(heading)
+        || dot(delta, heading) != 0.0
+        || norm(heading) != 1.0
+        || !radius.is_finite()
+        || radius < params.min_radius_mm
+        || radius > pitch * 0.5
+        || radius <= 16.0 * guard(start, end)
+    {
+        return Ok(None);
+    }
+    let side = mul(delta, 1.0 / pitch);
+    let sign = cross(heading, side).signum();
+    let mut points = Vec::new();
+    let arcs = if radius == pitch * 0.5 {
+        let center = add(start, mul(delta, 0.5));
+        let a = Arc {
+            center,
+            from: start,
+            to: end,
+            radius,
+            sweep: sign * PI,
+        };
+        if !append_arc(&mut points, a, params, limits, cancel)? {
+            return Ok(None);
+        }
+        1
+    } else {
+        let c0 = add(start, mul(side, radius));
+        let c1 = add(end, mul(side, -radius));
+        let b = add(c0, mul(heading, radius));
+        let c = add(c1, mul(heading, radius));
+        let a = Arc {
+            center: c0,
+            from: start,
+            to: b,
+            radius,
+            sweep: sign * PI * 0.5,
+        };
+        let z = Arc {
+            center: c1,
+            from: c,
+            to: end,
+            radius,
+            sweep: sign * PI * 0.5,
+        };
+        if !append_arc(&mut points, a, params, limits, cancel)?
+            || !append_arc(&mut points, z, params, limits, cancel)?
+        {
+            return Ok(None);
+        }
+        2
+    };
+    if !headings_match(&points, heading, mul(heading, -1.0)) {
+        return Ok(None);
+    }
+    finish(points, Some(radius), arcs, params)
+}
+
+#[cfg(test)]
+#[test]
+fn rough_z_turns_lab_compact_no_loops() {
+    let c = AtomicBool::new(false);
+    let p = TurnParameters {
+        min_radius_mm: 0.5,
+        chord_error_mm: 0.005,
+        max_link_length_mm: 50.0,
+    };
+    let l = TurnLimits {
+        max_points_per_link: 1000,
+        max_geometry_queries: 1000,
+        max_previews: 100,
+    };
+    for (a, b, h) in [
+        ([5.0, 0.0], [5.0, 2.4], [1.0, 0.0]),
+        ([0.0, 5.0], [2.4, 5.0], [0.0, 1.0]),
+        ([5.0, 2.4], [5.0, 0.0], [-1.0, 0.0]),
+    ] {
+        for (r, arcs) in [(1.2, 1), (0.6, 2)] {
+            let t = compact_aligned(a, b, h, r, p, l, &c).unwrap().unwrap();
+            assert_eq!(t.points.first(), Some(&a));
+            assert_eq!(t.points.last(), Some(&b));
+            assert_eq!(t.arc_count, arcs);
+            assert!(headings_match(&t.points, h, mul(h, -1.0)));
+            assert!(t.points.iter().all(|&q| {
+                let v = dot(sub(q, a), h);
+                v >= -1e-8 && v <= r + 1e-8
+            }));
+            assert!(t.length_mm <= PI * r + 2.4 - 2.0 * r + 1e-8);
+        }
+        assert!(compact_aligned(a, b, h, 0.3, p, l, &c).unwrap().is_none());
+    }
 }
 
 // Igual criterio y resolucion que la certificacion de material. Una hoja

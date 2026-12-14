@@ -202,6 +202,10 @@ pub(super) trait Domain {
         cut_top: f64,
         cancel: &AtomicBool,
     ) -> Result<(CenterClass, bool), String>;
+    /// Evidencia de disco nominal ya barrido. Nunca omite dominio o cota axial.
+    fn nominal_clear(&self, _p: XY, _cancel: &AtomicBool) -> Result<bool, String> {
+        Ok(false)
+    }
     fn areas(&self) -> MaterialAreas;
     fn commit(
         &mut self,
@@ -219,6 +223,9 @@ impl Domain for LevelMaterial<'_, '_> {
         cancel: &AtomicBool,
     ) -> Result<(CenterClass, bool), String> {
         self.classify_access_segment(a, b, cut_top, cancel)
+    }
+    fn nominal_clear(&self, p: XY, cancel: &AtomicBool) -> Result<bool, String> {
+        self.nominal_material_clear(p, p, cancel)
     }
     fn areas(&self) -> MaterialAreas {
         LevelMaterial::areas(self)
@@ -492,6 +499,25 @@ fn entry_certified(
     }
     Ok(true)
 }
+/// Consultar primero la geometria y el limite axial inicial. Solo entonces
+/// admitir la ausencia nominal certificada por material ya confirmado.
+fn empty_at(
+    domain: &mut impl Domain,
+    p: XY,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    let (class, axial) = query(domain, p, p, s, budget, cancel)?;
+    if !axial {
+        return Ok(false);
+    }
+    match class {
+        CenterClass::Transit => Ok(true),
+        CenterClass::PossibleCut => domain.nominal_clear(p, cancel),
+        _ => Ok(false),
+    }
+}
 pub(super) fn choose_entry(
     p: [XY; 2],
     domain: &mut impl Domain,
@@ -502,7 +528,7 @@ pub(super) fn choose_entry(
     let end = p[0];
     let h = heading(p)?;
     candidate(s, budget, cancel)?;
-    if query(domain, end, end, s, budget, cancel)? == (CenterClass::Transit, true) {
+    if empty_at(domain, end, s, budget, cancel)? {
         return Ok(Some(vertical(end, s, EntryKind::Air)?));
     }
     if s.params.prefer_lateral {
@@ -521,7 +547,7 @@ pub(super) fn choose_entry(
             if start == end {
                 continue;
             }
-            if query(domain, start, start, s, budget, cancel)? != (CenterClass::Transit, true) {
+            if !empty_at(domain, start, s, budget, cancel)? {
                 continue;
             }
             if !certify(domain, start, end, s, budget, cancel)? {
@@ -682,6 +708,549 @@ pub(super) fn replay(
     out.remaining_at_level = domain.areas();
     Ok(out)
 }
+// Migracion incremental de chooseStart/lookahead/runRoughing del laboratorio.
+// Cada cadena comienza con una entrada certificada en el material vigente.
+// Se escoge el giro antes de comprometer la recta; los extremos recortados
+// quedan en material dinamico para la recuperacion. No concatenar cadenas XYZ.
+struct ChainNode {
+    id: [usize; 2],
+    along: [f64; 2],
+    across: f64,
+    pending: bool,
+    neighbors: Vec<usize>,
+}
+impl ChainNode {
+    fn full(&self, axis: super::passes::PassAxis, reverse: bool) -> [XY; 2] {
+        let [lo, hi] = self.along;
+        let p = [axis.point(lo, self.across), axis.point(hi, self.across)];
+        if reverse { [p[1], p[0]] } else { p }
+    }
+}
+enum ChainArrival {
+    Entry(EntryPath),
+    Link(TangentLink),
+}
+impl ChainArrival {
+    fn start(&self) -> PathStart {
+        match self {
+            Self::Entry(_) => PathStart::AssumeEntry,
+            Self::Link(_) => PathStart::Continue,
+        }
+    }
+    fn prefix(&self) -> Result<Vec<XY>, String> {
+        let mut points = Vec::new();
+        match self {
+            Self::Entry(e) => {
+                for &p in &e.points[e.level_start..] {
+                    push(&mut points, xy(p))?;
+                }
+            }
+            Self::Link(l) => {
+                for &p in &l.points {
+                    push(&mut points, p)?;
+                }
+            }
+        }
+        Ok(points)
+    }
+}
+struct ChainStart {
+    node: usize,
+    reverse: bool,
+    entry: EntryPath,
+    rank: [f64; 6],
+}
+struct ChainTurn {
+    node: usize,
+    end: XY,
+    link: TangentLink,
+    dy: f64,
+    loss: f64,
+}
+fn chain_rank(a: &[f64], b: &[f64]) -> bool {
+    a.iter()
+        .zip(b)
+        .find_map(|(a, b)| {
+            if (a - b).abs() <= 1e-7 {
+                None
+            } else {
+                Some(a < b)
+            }
+        })
+        .unwrap_or(false)
+}
+struct ChainPreview {
+    over: f64,
+    excess: f64,
+    high: f64,
+    length: f64,
+    removed: f64,
+}
+fn chain_preview(
+    domain: &mut LevelMaterial<'_, '_>,
+    points: &[XY],
+    start: PathStart,
+    target: f64,
+    used: &mut usize,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<ChainPreview, String> {
+    if *used >= limit {
+        return Err("Presupuesto de anticipaciones de cadena agotado".into());
+    }
+    *used += 1;
+    let report = domain.preview_path(points, start, cancel)?;
+    let mut m = ChainPreview {
+        over: 0.0,
+        excess: 0.0,
+        high: 0.0,
+        length: 0.0,
+        removed: report.removed_estimate_mm2,
+    };
+    for sample in report.samples {
+        check_cancel(cancel)?;
+        let dl = sample.length_mm;
+        if sample.load_ratio > target + 0.05 {
+            m.over += dl;
+        }
+        if sample.load_ratio > 0.95 {
+            m.high += dl;
+        }
+        m.excess += (sample.load_ratio - target).max(0.0) * dl;
+        m.length += dl;
+    }
+    if ![m.over, m.excess, m.high, m.length, m.removed]
+        .into_iter()
+        .all(f64::is_finite)
+    {
+        return Err("Prevision de cadena no finita".into());
+    }
+    Ok(m)
+}
+fn chain_choose_start(
+    nodes: &[ChainNode],
+    axis: super::passes::PassAxis,
+    sense: PassSense,
+    previous: Option<XY>,
+    domain: &mut LevelMaterial<'_, '_>,
+    s: Settings,
+    target: f64,
+    budget: &mut Budget,
+    used: &mut usize,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<ChainStart>, String> {
+    let mut best: Option<ChainStart> = None;
+    for (i, n) in nodes.iter().enumerate() {
+        check_cancel(cancel)?;
+        if !n.pending {
+            continue;
+        }
+        for &reverse in match sense {
+            PassSense::Unidirectional => &[false][..],
+            PassSense::Bidirectional => &[false, true][..],
+        } {
+            let p = n.full(axis, reverse);
+            let Some(entry) = choose_entry(p, domain, s, budget, cancel)? else {
+                continue;
+            };
+            let mut points = Vec::new();
+            for &q in &entry.points[entry.level_start..] {
+                push(&mut points, xy(q))?;
+            }
+            push(&mut points, p[1])?;
+            let m = chain_preview(
+                domain,
+                &points,
+                PathStart::AssumeEntry,
+                target,
+                used,
+                limit,
+                cancel,
+            )?;
+            let plunge = matches!(
+                entry.kind,
+                EntryKind::Vertical | EntryKind::Ramp | EntryKind::Helix
+            );
+            let degree = n.neighbors.iter().filter(|&&j| nodes[j].pending).count();
+            let cost = distance(xy(entry.points[0]), p[0])
+                + previous.map_or(0.0, |q| distance(q, xy(entry.points[0])));
+            // Como chooseStart del laboratorio: evitar penetraciones, penalizar
+            // sobrecarga, preferir continuidad topologica y coste de acceso.
+            let rank = if previous.is_some() {
+                [
+                    if plunge { 1.0 } else { 0.0 },
+                    m.over,
+                    m.excess,
+                    cost,
+                    -(degree as f64),
+                    -m.removed,
+                ]
+            } else {
+                [
+                    if plunge { 1.0 } else { 0.0 },
+                    m.over,
+                    m.excess,
+                    -(degree as f64),
+                    cost,
+                    -m.removed,
+                ]
+            };
+            if best.as_ref().is_none_or(|b| chain_rank(&rank, &b.rank)) {
+                best = Some(ChainStart {
+                    node: i,
+                    reverse,
+                    entry,
+                    rank,
+                });
+            }
+        }
+    }
+    Ok(best)
+}
+fn chain_lookahead(
+    current: &ChainNode,
+    next: &ChainNode,
+    axis: super::passes::PassAxis,
+    reverse: bool,
+    start: XY,
+    domain: &mut LevelMaterial<'_, '_>,
+    s: Settings,
+    turn: TurnParameters,
+    limits: TurnLimits,
+    budget: &mut Budget,
+    turn_queries: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<Option<(XY, TangentLink, f64)>, String> {
+    let along = match axis {
+        super::passes::PassAxis::X => 0,
+        super::passes::PassAxis::Y => 1,
+    };
+    let mut lo = current.along[0].max(next.along[0]);
+    let mut hi = current.along[1].min(next.along[1]);
+    let eps = 1e-4;
+    // Dejar una recta no degenerada a ambos lados del giro.
+    if reverse {
+        hi = hi.min(start[along] - eps).min(next.along[1] - eps);
+    } else {
+        lo = lo.max(start[along] + eps).max(next.along[0] + eps);
+    }
+    if hi < lo {
+        return Ok(None);
+    }
+    let direction = heading(current.full(axis, reverse))?;
+    let pitch = (current.across - next.across).abs();
+    let n = ((hi - lo) / 0.15).ceil().max(1.0);
+    if !n.is_finite() || n >= usize::MAX as f64 || n > limits.max_geometry_queries as f64 {
+        return Err("Presupuesto de retroceso de giro agotado".into());
+    }
+    let n = n as usize;
+    // Orden del laboratorio: semicirculo, compacto R=pitch/4, R=pitch/8.
+    for ratio in [0.5, 0.25, 0.125] {
+        let radius = pitch * ratio;
+        if radius < turn.min_radius_mm {
+            continue;
+        }
+        for j in 0..=n {
+            check_cancel(cancel)?;
+            if *turn_queries >= limits.max_geometry_queries {
+                return Err("Presupuesto geometrico de giros de cadena agotado".into());
+            }
+            *turn_queries += 1;
+            let x = if reverse {
+                lo + (hi - lo) * j as f64 / n as f64
+            } else {
+                hi - (hi - lo) * j as f64 / n as f64
+            };
+            let a = axis.point(x, current.across);
+            let b = axis.point(x, next.across);
+            let Some(link) =
+                super::turns::compact_aligned(a, b, direction, radius, turn, limits, cancel)?
+            else {
+                continue;
+            };
+            let before = budget.queries;
+            let mut ok = true;
+            for pair in link.points.windows(2) {
+                if !certify(domain, pair[0], pair[1], s, budget, cancel)? {
+                    ok = false;
+                    break;
+                }
+            }
+            let ok = ok
+                && certify(domain, start, a, s, budget, cancel)?
+                && certify(domain, b, next.full(axis, !reverse)[1], s, budget, cancel)?;
+            *turn_queries = (*turn_queries)
+                .checked_add(budget.queries - before)
+                .ok_or("Contador geometrico fuera de rango")?;
+            if *turn_queries > limits.max_geometry_queries {
+                return Err("Presupuesto geometrico de giros de cadena agotado".into());
+            }
+            if ok {
+                let a_full = current.full(axis, reverse)[1];
+                let b_full = next.full(axis, !reverse)[0];
+                let loss = distance(a_full, a) + distance(b_full, b);
+                return Ok(Some((a, link, loss)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Reemplazo del encadenamiento provisional en el camino integral, no de
+/// los servicios geometricos. Mantener el plan antiguo para regresiones A/B.
+pub(super) fn plan_chains(
+    graph: &super::passes::PassGraph,
+    sense: PassSense,
+    domain: &mut LevelMaterial<'_, '_>,
+    s: Settings,
+    target: f64,
+    planning: PlanningLimits,
+    turn: TurnParameters,
+    turn_limits: TurnLimits,
+    cancel: &AtomicBool,
+) -> Result<AccessiblePlan, String> {
+    if !positive(target)
+        || target > 1.0
+        || planning.max_intervals == 0
+        || planning.max_previews == 0
+    {
+        return Err("Parametros de cadenas invalidos".into());
+    }
+    super::turns::validate(turn, turn_limits)?;
+    let initial = domain.areas();
+    let mut out = AccessiblePlan {
+        passes: Vec::new(),
+        deferred: Vec::new(),
+        initial_material: initial,
+        remaining_at_level: initial,
+        uncertified_intervals: 0,
+        initial_transit_intervals: 0,
+        geometry_queries: 0,
+        entry_candidates: 0,
+    };
+    let mut budget = Budget::default();
+    let mut nodes = Vec::new();
+    let mut rows = Vec::new();
+    for (i, row) in graph.rows.iter().enumerate() {
+        check_cancel(cancel)?;
+        push(&mut rows, nodes.len())?;
+        out.uncertified_intervals = out
+            .uncertified_intervals
+            .checked_add(row.uncertified.len())
+            .ok_or("Contador fuera de rango")?;
+        for (j, p) in row.intervals.iter().enumerate() {
+            if nodes.len() >= planning.max_intervals {
+                return Err("Presupuesto de intervalos de cadenas agotado".into());
+            }
+            let id = [i, j];
+            let mut pending = p.possible_cut;
+            if !pending {
+                out.initial_transit_intervals += 1;
+            }
+            if pending
+                && !certify(
+                    domain,
+                    graph.axis.point(p.along_mm[0], row.across_mm),
+                    graph.axis.point(p.along_mm[1], row.across_mm),
+                    s,
+                    &mut budget,
+                    cancel,
+                )?
+            {
+                pending = false;
+                push(
+                    &mut out.deferred,
+                    DeferredPass {
+                        pass: DirectedPass { id, reverse: false },
+                        reason: DeferredReason::PassNotCertified,
+                    },
+                )?;
+            }
+            push(
+                &mut nodes,
+                ChainNode {
+                    id,
+                    along: p.along_mm,
+                    across: row.across_mm,
+                    pending,
+                    neighbors: Vec::new(),
+                },
+            )?;
+        }
+    }
+    for edge in &graph.edges {
+        check_cancel(cancel)?;
+        let a = rows[edge.from[0]] + edge.from[1];
+        let b = rows[edge.to[0]] + edge.to[1];
+        push(&mut nodes[a].neighbors, b)?;
+        push(&mut nodes[b].neighbors, a)?;
+    }
+    let mut previous = None;
+    let mut start_previews = 0;
+    let mut turn_previews = 0;
+    let mut turn_queries = 0;
+    while nodes.iter().any(|n| n.pending) {
+        let Some(seed) = chain_choose_start(
+            &nodes,
+            graph.axis,
+            sense,
+            previous,
+            domain,
+            s,
+            target,
+            &mut budget,
+            &mut start_previews,
+            planning.max_previews,
+            cancel,
+        )?
+        else {
+            break;
+        };
+        let mut node = seed.node;
+        let mut reverse = seed.reverse;
+        let mut arrival = ChainArrival::Entry(seed.entry);
+        let mut dy = 0.0;
+        loop {
+            check_cancel(cancel)?;
+            let mut prefix = arrival.prefix()?;
+            let start = *prefix.last().ok_or("Llegada sin puntos")?;
+            let full = nodes[node].full(graph.axis, reverse);
+            let mut choices = Vec::new();
+            if sense == PassSense::Bidirectional {
+                for &j in &nodes[node].neighbors {
+                    if !nodes[j].pending {
+                        continue;
+                    }
+                    if let Some((end, link, loss)) = chain_lookahead(
+                        &nodes[node],
+                        &nodes[j],
+                        graph.axis,
+                        reverse,
+                        start,
+                        domain,
+                        s,
+                        turn,
+                        turn_limits,
+                        &mut budget,
+                        &mut turn_queries,
+                        cancel,
+                    )? {
+                        push(
+                            &mut choices,
+                            ChainTurn {
+                                node: j,
+                                end,
+                                link,
+                                dy: (nodes[j].across - nodes[node].across).signum(),
+                                loss,
+                            },
+                        )?;
+                    }
+                }
+            }
+            // Prioridad de desplazamiento transversal, luego perdida de tramo.
+            // En una bifurcacion, prever el prefijo continuo real (sin discos
+            // independientes ni puentes ficticios). El horizonte de 3 pasadas
+            // del laboratorio se incorporara tras la primera comparacion A/B.
+            let preferred = choices.iter().any(|c| dy == 0.0 || c.dy == dy);
+            let min_loss = choices
+                .iter()
+                .filter(|c| !preferred || dy == 0.0 || c.dy == dy)
+                .map(|c| c.loss)
+                .fold(f64::INFINITY, f64::min);
+            let mut selected: Option<(ChainTurn, [f64; 4])> = None;
+            let branch = choices.len() > 1;
+            for c in choices {
+                if preferred && dy != 0.0 && c.dy != dy {
+                    continue;
+                }
+                let mut rank = [
+                    if c.loss > min_loss + graph.pitch_mm.unwrap_or(0.0) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    0.0,
+                    0.0,
+                    c.loss,
+                ];
+                if branch {
+                    let mut trial = arrival.prefix()?;
+                    push(&mut trial, c.end)?;
+                    for &p in &c.link.points[1..] {
+                        push(&mut trial, p)?;
+                    }
+                    push(&mut trial, nodes[c.node].full(graph.axis, !reverse)[1])?;
+                    let m = chain_preview(
+                        domain,
+                        &trial,
+                        arrival.start(),
+                        target,
+                        &mut turn_previews,
+                        turn_limits.max_previews,
+                        cancel,
+                    )?;
+                    rank[1] = m.high / m.length.max(1e-9);
+                    rank[2] = m.excess / m.length.max(1e-9);
+                }
+                if selected.as_ref().is_none_or(|(_, r)| chain_rank(&rank, r)) {
+                    selected = Some((c, rank));
+                }
+            }
+            let end = selected.as_ref().map_or(full[1], |(c, _)| c.end);
+            if distance(start, end) <= 2e-6 {
+                return Err("Pasada de cadena degenerada".into());
+            }
+            push(&mut prefix, end)?;
+            let report = domain.commit_path(&prefix, arrival.start(), cancel)?;
+            let (entry, link_from_previous) = match arrival {
+                ChainArrival::Entry(e) => (Some(e), None),
+                ChainArrival::Link(l) => (None, Some(l)),
+            };
+            push(
+                &mut out.passes,
+                AccessiblePass {
+                    pass: DirectedPass {
+                        id: nodes[node].id,
+                        reverse,
+                    },
+                    points: [start, end],
+                    entry,
+                    link_from_previous,
+                    metrics: metrics(&report, target, cancel)?,
+                },
+            )?;
+            nodes[node].pending = false;
+            previous = Some(end);
+            let Some((next, _)) = selected else {
+                break;
+            };
+            node = next.node;
+            reverse = !reverse;
+            dy = next.dy;
+            arrival = ChainArrival::Link(next.link);
+        }
+    }
+    for n in nodes.iter().filter(|n| n.pending) {
+        push(
+            &mut out.deferred,
+            DeferredPass {
+                pass: DirectedPass {
+                    id: n.id,
+                    reverse: false,
+                },
+                reason: DeferredReason::EntryNotFound,
+            },
+        )?;
+    }
+    out.remaining_at_level = domain.areas();
+    out.geometry_queries = budget.queries;
+    out.entry_candidates = budget.candidates;
+    check_cancel(cancel)?;
+    Ok(out)
+}
+
 impl LevelGeometry<'_> {
     /// Repite el orden y enlaces candidatos desde material inicial fresco. Las
     /// entradas aceptadas son locales; falta planificar traslados entre cadenas.
@@ -1181,4 +1750,95 @@ pub(super) fn check_with_real_geometry(g: &mut LevelGeometry<'_>, cancel: &Atomi
     assert!(before.estimate_mm2 > 0.0);
     assert!(!certify(&mut m, [5.0, 10.0], [17.0, 10.0], s, &mut budget, cancel).unwrap());
     assert_eq!(m.areas(), before);
+    // La entrada en espacio previamente mecanizado requiere tambien dominio
+    // geometrico y axial vigente. Un barrido hipotetico no basta.
+    let p = [5.0, 3.0];
+    assert!(!empty_at(&mut m, p, s, &mut budget, cancel).unwrap());
+    m.commit_path(&[[-2.0, 3.0], [22.0, 3.0]], PathStart::AssumeEntry, cancel)
+        .unwrap();
+    assert!(empty_at(&mut m, p, s, &mut budget, cancel).unwrap());
+    assert!(!empty_at(&mut m, p, lower, &mut budget, cancel).unwrap());
+    let e = choose_entry([p, [6.0, 3.0]], &mut m, s, &mut budget, cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.kind, EntryKind::Air);
+    drop(m);
+    // Integracion real: el nuevo plan no presupone entradas ni enlaces.
+    let graph = g
+        .build_pass_graph(
+            super::passes::PassParameters {
+                axis: super::passes::PassAxis::X,
+                max_step_percent: 50.0,
+                boundary_resolution_mm: 0.025,
+            },
+            PassLimits {
+                max_rows: 100,
+                max_queries: 100_000,
+                max_edges: 1000,
+            },
+            cancel,
+        )
+        .unwrap();
+    let mut m = g
+        .level_material(
+            MaterialParameters {
+                cell_mm: 0.25,
+                load_sample_mm: 0.5,
+                boundary_resolution_mm: 0.005,
+            },
+            MaterialLimits {
+                max_cells: 100_000,
+                max_cell_visits: 1_000_000,
+                max_samples: 5000,
+                max_geometry_queries: 100_000,
+                max_saved_segments: 5000,
+            },
+            cancel,
+        )
+        .unwrap();
+    let s = Settings {
+        limits: EntryLimits {
+            max_candidates: 20_000,
+            max_geometry_queries: 500_000,
+            ..s.limits
+        },
+        ..s
+    };
+    let plan = plan_chains(
+        &graph,
+        PassSense::Bidirectional,
+        &mut m,
+        s,
+        0.5,
+        PlanningLimits {
+            max_intervals: 1000,
+            max_previews: 10_000,
+        },
+        TurnParameters {
+            min_radius_mm: 0.25,
+            chord_error_mm: 0.005,
+            max_link_length_mm: 50.0,
+        },
+        TurnLimits {
+            max_points_per_link: 1000,
+            max_geometry_queries: 400_000,
+            max_previews: 10_000,
+        },
+        cancel,
+    )
+    .unwrap();
+    assert!(plan.passes.iter().any(|p| p.link_from_previous.is_some()));
+    assert!(plan.remaining_at_level.estimate_mm2 < plan.initial_material.estimate_mm2);
+    let mut prev = None;
+    for p in &plan.passes {
+        match (&p.entry, &p.link_from_previous) {
+            (Some(e), None) => assert_eq!(e.points.last().copied(), Some(xyz(p.points[0], z))),
+            (None, Some(l)) => {
+                assert_eq!(l.points.first().copied(), prev);
+                assert_eq!(l.points.last().copied(), Some(p.points[0]));
+            }
+            _ => panic!("Acceso de cadena ambiguo"),
+        }
+        prev = Some(p.points[1]);
+    }
 }

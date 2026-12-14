@@ -4,7 +4,7 @@
 use super::check_cancel;
 use super::entries::{
     AccessiblePlan, Budget, Context, Domain, EntryLimits, EntryParameters, EntryPath, Settings,
-    certify, choose_entry, query_cell, replay,
+    certify, choose_entry, plan_chains, query_cell,
 };
 use super::material::{
     LevelMaterial, MaterialAreas, MaterialLimits, MaterialParameters, PathStart, ResidualBreakdown,
@@ -841,17 +841,7 @@ impl LevelGeometry<'_> {
             entry_limits,
         )?;
         let target = pass_params.max_step_percent / 100.0;
-        let plan = self.plan_linked_passes(
-            pass_params,
-            pass_limits,
-            material_params,
-            material_limits,
-            sense,
-            planning_limits,
-            turn_params,
-            turn_limits,
-            cancel,
-        )?;
+        let graph = self.build_pass_graph(pass_params, pass_limits, cancel)?;
         let recovery = self.build_pass_graph(
             PassParameters {
                 max_step_percent: params.recovery_step_percent,
@@ -868,7 +858,17 @@ impl LevelGeometry<'_> {
                 .ok_or("Contador de residual fuera de rango")?;
         }
         let mut domain = self.level_material(material_params, material_limits, cancel)?;
-        let main = replay(plan, &mut domain, s, target, cancel)?;
+        let main = plan_chains(
+            &graph,
+            sense,
+            &mut domain,
+            s,
+            target,
+            planning_limits,
+            turn_params,
+            turn_limits,
+            cancel,
+        )?;
         let mut budget = Budget {
             queries: main.geometry_queries,
             candidates: main.entry_candidates,
