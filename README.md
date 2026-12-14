@@ -12,6 +12,8 @@ Leer, en este orden:
 2. **[docs/RESPONSABILIDADES_CAM_NC.md](docs/RESPONSABILIDADES_CAM_NC.md)** — contratos entre estrategia, planificador, post, simulación, UI y operador.
 3. **[AGENTS.md](AGENTS.md)** — reglas de trabajo y entrega de cambios.
 
+4. **[docs/PLAN_DESBASTE_Z.md](docs/PLAN_DESBASTE_Z.md)** — requisitos y hoja de ruta del desbaste por niveles Z.
+
 Después, consultar el **código del commit o de la copia local** antes de modificarlo. La documentación no sustituye a la inspección del código ni acredita pruebas ejecutadas.
 
 ## Estado funcional resumido
