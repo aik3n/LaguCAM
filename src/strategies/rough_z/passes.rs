@@ -77,7 +77,7 @@ pub struct PassGraph {
     pub queries: usize,
 }
 
-fn segment_envelope(a: [f64; 2], b: [f64; 2]) -> Result<([f64; 2], f64), String> {
+pub(super) fn segment_envelope(a: [f64; 2], b: [f64; 2]) -> Result<([f64; 2], f64), String> {
     if !a.into_iter().chain(b).all(f64::is_finite) {
         return Err("Extremo de segmento no finito".into());
     }

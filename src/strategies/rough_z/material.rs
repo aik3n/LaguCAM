@@ -746,6 +746,28 @@ impl LevelMaterial<'_, '_> {
         self.geometry.classify_segment_envelope(a, b, cancel)
     }
 
+    /// La proyeccion se comprueba a la Z final: el cilindro superior de
+    /// cualquier punto de descenso es subconjunto del de esa Z. Ademas,
+    /// no permitir material inicial por encima de la cota axial autorizada.
+    pub(super) fn classify_access_segment(
+        &mut self,
+        a: [f64; 2],
+        b: [f64; 2],
+        cut_top: f64,
+        cancel: &AtomicBool,
+    ) -> Result<(CenterClass, bool), String> {
+        let (p, extra) = super::passes::segment_envelope(a, b)?;
+        let class = self.geometry.classify_region(p, extra, cancel)?;
+        if !matches!(class, CenterClass::PossibleCut | CenterClass::Transit) {
+            return Ok((class, false));
+        }
+        let axial_clear = self
+            .geometry
+            .level
+            .axial_clear_region(p, extra, cut_top, cancel)?;
+        Ok((class, axial_clear))
+    }
+
     /// Confirma exclusivamente material interno de planificacion. El acceso
     /// inicial y los movimientos XYZ deben validarse en etapas posteriores.
     pub fn commit_path(

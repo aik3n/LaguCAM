@@ -55,6 +55,7 @@ const CORES: &[(&str, &[&str])] = &[
             "material.rs",
             "planning.rs",
             "turns.rs",
+            "entries.rs",
         ],
     ),
 ];

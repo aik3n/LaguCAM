@@ -22,6 +22,9 @@ pub mod planning;
 #[path = "turns.rs"]
 pub mod turns;
 
+#[path = "entries.rs"]
+pub mod entries;
+
 // Margen horizontal numerico adicional, no tolerancia de mecanizado.
 const XY_GUARD_MM: f64 = 1e-6;
 
@@ -357,6 +360,26 @@ impl<'a> Level<'a> {
         Ok(r)
     }
 
+    /// Evidencia de ausencia de columnas iniciales por encima del limite
+    /// axial en toda la envolvente; no se descuentan barridos hipoteticos.
+    fn axial_clear_region(
+        &self,
+        p: [f64; 2],
+        extra: f64,
+        cut_top: f64,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        if !cut_top.is_finite() || cut_top < self.inputs.z_mm {
+            return Err("Cota axial de acceso invalida".into());
+        }
+        let r = self.footprint(p, extra)?;
+        let (inside, outside) =
+            self.material
+                .flags(p, r, cut_top, self.inputs.operation, cancel)?;
+        check_cancel(cancel)?;
+        Ok(!inside && !outside)
+    }
+
     fn material_presence(
         &self,
         p: [f64; 2],
@@ -459,6 +482,25 @@ impl<'a> LevelGeometry<'a> {
             .map_err(|e| e.to_string())?;
         check_cancel(cancel)?;
         Ok(Self { level, solver })
+    }
+
+    /// Cotas de acceso derivadas del mismo material de entrada del nivel.
+    fn access_context(&self, cancel: &AtomicBool) -> Result<(f64, f64, f64), String> {
+        let i = self.level.inputs;
+        let mut top = i.z_mm;
+        match i.material {
+            MaterialInput::Original => top = top.max(i.stock.max[2]),
+            MaterialInput::UpperHeightCells { upper_z, .. } => {
+                for (index, &h) in upper_z.iter().enumerate() {
+                    if index % 4096 == 0 {
+                        check_cancel(cancel)?;
+                    }
+                    top = top.max(h);
+                }
+            }
+        }
+        check_cancel(cancel)?;
+        Ok((i.z_mm, top, self.level.radius))
     }
 
     /// Consulta de material sin descontar el modelo, ni sobrematerial ni reserva.
@@ -1144,6 +1186,7 @@ mod tests {
             assert_eq!(p.points, points);
         }
         turns::check_with_real_geometry(&mut g, &cancel);
+        entries::check_with_real_geometry(&mut g, &cancel);
         cancel.store(true, Ordering::Relaxed);
         assert!(g.classify_center([10.0; 2], &cancel).is_err());
     }

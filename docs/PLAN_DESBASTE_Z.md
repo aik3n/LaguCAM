@@ -4,7 +4,7 @@
 
 Incorporar a LaguCAM una operación completa de desbaste de tres ejes sobre STL, desde el material de entrada hasta una trayectoria XYZ validada y su NC. Retirar material accesible respetando el modelo, sobrematerial, montaje, área y profundidad axial; favorecer continuidad, controlar la carga geométrica y reducir desplazamientos improductivos. La continuidad no es obligatoria cuando perjudica la validez o la cobertura. La carga estimada no equivale a fuerza, potencia ni garantía de carga constante.
 
-Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de desarrollo: 0.1.272. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
+Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de desarrollo: 0.1.273. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
 
 ## Requisitos acordados
 
@@ -34,7 +34,7 @@ Reutilizar los datos existentes del proyecto: STL, herramienta, bruto, origen, �
 
 ## Hoja de ruta
 
-La fase 1 y los núcleos de intervalos de pasada, grafo candidato, material dinámico, planificación provisional y enlaces tangentes XY de la fase 2 están implementados. La validación local de 0.1.272 ha sido comunicada como correcta por el usuario; no se conservan aquí los registros detallados de Cargo. El resto de la fase 2 y las fases 3 a 6 están pendientes. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
+La fase 1 y los núcleos de intervalos de pasada, grafo candidato, material dinámico, planificación provisional, enlaces tangentes XY y accesos locales de la fase 2 están implementados. La validación local de 0.1.273 ha sido comunicada como correcta por el usuario; no se conservan aquí los registros detallados de Cargo. El resto de la fase 2 y las fases 3 a 6 están pendientes. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
 
 | Fase | Entregable | Criterio de aceptación |
 | --- | --- | --- |
@@ -59,7 +59,9 @@ El núcleo `src/strategies/rough_z/geometry.rs` trabaja en mm del modelo transfo
 
 `src/strategies/rough_z/turns.rs` genera candidatos de enlace tangente entre extremos de pasadas completas, con arcos y rectas, radio nominal mínimo, tolerancia de flecha y límite de longitud. Discretiza los arcos en segmentos rectos, comprueba los segmentos frente al dominio geométrico y compara longitud por encima de la carga objetivo, pico de carga y longitud de enlace. Repite el orden provisional sobre material inicial fresco y confirma los barridos nominales de enlaces y pasadas; si no hay enlace admisible, conserva una entrada independiente pendiente. No acredita la accesibilidad XYZ ni optimiza conjuntamente el orden de las pasadas y los giros. No concatenar los grupos separados por entradas pendientes.
 
-Siguiente tarea: entradas y accesibilidad, con validación de los accesos y sus barridos XYZ antes de aceptar las cadenas de pasadas. Después, contorneado y residual accesible; contrastar el nivel completo con los casos del laboratorio. No integrar UI, persistencia ni NC en esta fase.
+`src/strategies/rough_z/entries.rs` reproduce el plan enlazado desde material inicial fresco y valida accesos locales con descenso en vacío, aproximación lateral preferente y alternativa explícita vertical, rampa o hélice discretizada. Certifica conservadoramente la proyección XY a la Z final y comprueba la profundidad axial frente a las alturas superiores del material inicial. Solo confirma material del nivel desde los puntos a Z final; no estima la carga del descenso ni proyecta su barrido completo a esa cota. Las pasadas no certificadas quedan pendientes y no aportan material retirado ni continuidad. La búsqueda de candidatos es acotada; un rechazo no acredita inaccesibilidad física. Los accesos comienzan de forma independiente a una cota de aproximación; quedan pendientes los traslados entre cadenas, las transiciones multinivel y la aptitud física de la herramienta para penetración.
+
+Siguiente tarea: contorneado complementario y material residual, distinguiendo reserva intencional, residual accesible y zonas sin certificación; después, validación integral del nivel con los casos del laboratorio. No integrar UI, persistencia ni NC en esta fase.
 
 ### Decisiones técnicas y condiciones de avance
 
