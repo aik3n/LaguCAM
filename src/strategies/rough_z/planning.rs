@@ -36,6 +36,10 @@ pub struct PassMetrics {
     pub peak_load_ratio: f64,
     pub above_target_mm: f64,
     pub length_mm: f64,
+    // Histéresis del laboratorio, para los dos estados de avance iniciales.
+    pub(super) slow_mm: [f64; 2],
+    pub(super) reduced_after: [bool; 2],
+    pub(super) high_mm: f64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -200,6 +204,9 @@ pub(super) fn metrics(
         peak_load_ratio: 0.0,
         above_target_mm: 0.0,
         length_mm: 0.0,
+        slow_mm: [0.0; 2],
+        reduced_after: [false, true],
+        high_mm: 0.0,
     };
     for s in &report.samples {
         check_cancel(cancel)?;
@@ -215,12 +222,28 @@ pub(super) fn metrics(
         if s.load_ratio > target {
             m.above_target_mm += s.length_mm;
         }
+        if s.load_ratio > 0.95 {
+            m.high_mm += s.length_mm;
+        }
+        for k in 0..2 {
+            if s.load_ratio > target + 0.05 {
+                m.reduced_after[k] = true;
+            } else if s.load_ratio <= target {
+                m.reduced_after[k] = false;
+            }
+            if m.reduced_after[k] {
+                m.slow_mm[k] += s.length_mm;
+            }
+        }
     }
     if ![
         m.removed_estimate_mm2,
         m.entry_estimate_mm2,
         m.length_mm,
         m.above_target_mm,
+        m.slow_mm[0],
+        m.slow_mm[1],
+        m.high_mm,
     ]
     .into_iter()
     .all(|v| v.is_finite() && v >= 0.0)
@@ -595,6 +618,32 @@ mod tests {
             max_intervals: 100,
             max_previews: 1000,
         }
+    }
+
+    #[test]
+    fn rough_z_planning_lab_load_hysteresis() {
+        let cancel = AtomicBool::new(false);
+        let report = SweepReport {
+            entry_estimate_mm2: 0.0,
+            samples: [0.42, 0.46, 0.43, 0.40, 0.96]
+                .into_iter()
+                .map(|load_ratio| super::super::material::LoadSample {
+                    length_mm: 1.0,
+                    removed_estimate_mm2: load_ratio * 6.0,
+                    load_ratio,
+                })
+                .collect(),
+            removed_estimate_mm2: 16.02,
+            remaining_estimate_mm2: 0.0,
+            remaining_possible_mm2: 0.0,
+            geometry_queries: 0,
+            cell_visits: 0,
+        };
+        let m = metrics(&report, 0.4, &cancel).unwrap();
+        assert_eq!(m.slow_mm, [3.0, 4.0]);
+        assert_eq!(m.reduced_after, [true, true]);
+        assert_eq!(m.high_mm, 1.0);
+        assert_eq!(m.above_target_mm, 4.0);
     }
 
     #[test]

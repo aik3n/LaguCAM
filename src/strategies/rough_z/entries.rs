@@ -142,6 +142,9 @@ impl Settings {
     pub(super) fn boundary_resolution_mm(&self) -> f64 {
         self.params.boundary_resolution_mm
     }
+    pub(super) fn cut_top_mm(&self) -> f64 {
+        self.cut_top
+    }
     pub(super) fn new(
         context: Context,
         params: EntryParameters,
@@ -814,6 +817,11 @@ pub(super) fn replay(
 // Cada cadena comienza con una entrada certificada en el material vigente.
 // Se escoge el giro antes de comprometer la recta; los extremos recortados
 // quedan en material dinamico para la recuperacion. No concatenar cadenas XYZ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ChainPolicy {
+    pub(super) distance_first: bool,
+    pub(super) compact: bool,
+}
 struct ChainNode {
     id: [usize; 2],
     along: [f64; 2],
@@ -937,6 +945,7 @@ fn chain_choose_start(
     domain: &mut LevelMaterial<'_, '_>,
     s: Settings,
     target: f64,
+    policy: ChainPolicy,
     budget: &mut Budget,
     used: &mut usize,
     limit: usize,
@@ -979,7 +988,18 @@ fn chain_choose_start(
                 + previous.map_or(0.0, |q| distance(q, xy(entry.points[0])));
             // Como chooseStart del laboratorio: evitar penetraciones, penalizar
             // sobrecarga, preferir continuidad topologica y coste de acceso.
-            let rank = if previous.is_some() {
+            let rank = if previous.is_some() && policy.distance_first {
+                // Variante distance del HTML. Las cadenas siguen requiriendo
+                // entrada certificada: no inventar traslados al nivel final.
+                [
+                    if plunge { 1.0 } else { 0.0 },
+                    cost,
+                    m.over,
+                    m.excess,
+                    -(degree as f64),
+                    -m.removed,
+                ]
+            } else if previous.is_some() {
                 [
                     if plunge { 1.0 } else { 0.0 },
                     m.over,
@@ -1020,6 +1040,7 @@ fn chain_lookahead(
     s: Settings,
     turn: TurnParameters,
     limits: TurnLimits,
+    compact: bool,
     budget: &mut Budget,
     turn_queries: &mut usize,
     cancel: &AtomicBool,
@@ -1048,7 +1069,8 @@ fn chain_lookahead(
     }
     let n = n as usize;
     // Orden del laboratorio: semicirculo, compacto R=pitch/4, R=pitch/8.
-    for ratio in [0.5, 0.25, 0.125] {
+    let ratios: &[f64] = if compact { &[0.5, 0.25, 0.125] } else { &[0.5] };
+    for &ratio in ratios {
         let radius = pitch * ratio;
         if radius < turn.min_radius_mm {
             continue;
@@ -1099,8 +1121,202 @@ fn chain_lookahead(
     Ok(None)
 }
 
-/// Reemplazo del encadenamiento provisional en el camino integral, no de
-/// los servicios geometricos. Mantener el plan antiguo para regresiones A/B.
+// candidateLinks y anticipated del HTML. La anticipacion usa un prefijo
+// continuo sobre el material dinamico real, sin comprometerlo ni simular
+// entradas ficticias. Cada giro y cada tramo se certifican antes del preview.
+fn chain_candidates(
+    nodes: &[ChainNode],
+    node: usize,
+    axis: super::passes::PassAxis,
+    reverse: bool,
+    start: XY,
+    dy: f64,
+    excluded: &[usize],
+    domain: &mut LevelMaterial<'_, '_>,
+    s: Settings,
+    turn: TurnParameters,
+    limits: TurnLimits,
+    policy: ChainPolicy,
+    budget: &mut Budget,
+    turn_queries: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<ChainTurn>, String> {
+    let mut list = Vec::new();
+    for &j in &nodes[node].neighbors {
+        check_cancel(cancel)?;
+        if !nodes[j].pending || excluded.contains(&j) || j == node {
+            continue;
+        }
+        if let Some((end, link, loss)) = chain_lookahead(
+            &nodes[node],
+            &nodes[j],
+            axis,
+            reverse,
+            start,
+            domain,
+            s,
+            turn,
+            limits,
+            policy.compact,
+            budget,
+            turn_queries,
+            cancel,
+        )? {
+            push(
+                &mut list,
+                ChainTurn {
+                    node: j,
+                    end,
+                    link,
+                    dy: (nodes[j].across - nodes[node].across).signum(),
+                    loss,
+                },
+            )?;
+        }
+    }
+    let degree = |c: &ChainTurn| {
+        nodes[c.node]
+            .neighbors
+            .iter()
+            .filter(|&&j| nodes[j].pending && j != node && !excluded.contains(&j))
+            .count()
+    };
+    list.sort_by(|a, b| {
+        (dy != 0.0 && a.dy != dy)
+            .cmp(&(dy != 0.0 && b.dy != dy))
+            .then_with(|| a.loss.total_cmp(&b.loss))
+            .then_with(|| degree(b).cmp(&degree(a)))
+    });
+    Ok(list)
+}
+fn directional_degree(nodes: &[ChainNode], n: usize, dy: f64) -> usize {
+    nodes[n]
+        .neighbors
+        .iter()
+        .filter(|&&j| (nodes[j].across - nodes[n].across).signum() == dy)
+        .count()
+}
+fn chain_event(nodes: &[ChainNode], node: usize, c: &ChainTurn) -> bool {
+    directional_degree(nodes, node, c.dy) > 1
+        || directional_degree(nodes, c.node, -c.dy) > 1
+        || directional_degree(nodes, c.node, c.dy) > 1
+}
+fn append_turn(points: &mut Vec<XY>, c: &ChainTurn) -> Result<(), String> {
+    push(points, c.end)?;
+    for &p in &c.link.points[1..] {
+        push(points, p)?;
+    }
+    Ok(())
+}
+fn chain_anticipated(
+    choices: Vec<ChainTurn>,
+    nodes: &[ChainNode],
+    node: usize,
+    axis: super::passes::PassAxis,
+    reverse: bool,
+    dy: f64,
+    arrival: &ChainArrival,
+    pitch: f64,
+    domain: &mut LevelMaterial<'_, '_>,
+    s: Settings,
+    target: f64,
+    turn: TurnParameters,
+    limits: TurnLimits,
+    policy: ChainPolicy,
+    budget: &mut Budget,
+    turn_queries: &mut usize,
+    previews: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<Option<ChainTurn>, String> {
+    let Some(baseline) = choices.first() else {
+        return Ok(None);
+    };
+    let baseline_loss = baseline.loss;
+    let preferred = dy != 0.0 && choices.iter().any(|c| c.dy == dy);
+    if !choices
+        .iter()
+        .any(|c| (!preferred || c.dy == dy) && chain_event(nodes, node, c))
+    {
+        return Ok(choices.into_iter().next());
+    }
+    let mut best: Option<(ChainTurn, [f64; 5])> = None;
+    for c in choices {
+        check_cancel(cancel)?;
+        if preferred && c.dy != dy {
+            continue;
+        }
+        let next_start = *c.link.points.last().ok_or("Giro sin extremo")?;
+        let follow = chain_candidates(
+            nodes,
+            c.node,
+            axis,
+            !reverse,
+            next_start,
+            c.dy,
+            &[node, c.node],
+            domain,
+            s,
+            turn,
+            limits,
+            policy,
+            budget,
+            turn_queries,
+            cancel,
+        )?;
+        let mut rank: Option<[f64; 5]> = None;
+        // Mismo horizonte de tres pasadas que anticipated(): segundo giro
+        // cuando existe, de otro modo terminar la segunda pasada completa.
+        for z in follow
+            .iter()
+            .filter(|z| z.dy == c.dy)
+            .map(Some)
+            .chain((!follow.iter().any(|z| z.dy == c.dy)).then_some(None))
+        {
+            check_cancel(cancel)?;
+            let mut trial = arrival.prefix()?;
+            append_turn(&mut trial, &c)?;
+            let loss = if let Some(z) = z {
+                append_turn(&mut trial, z)?;
+                push(&mut trial, nodes[z.node].full(axis, reverse)[1])?;
+                c.loss + z.loss
+            } else {
+                push(&mut trial, nodes[c.node].full(axis, !reverse)[1])?;
+                c.loss
+            };
+            let m = chain_preview(
+                domain,
+                &trial,
+                arrival.start(),
+                target,
+                previews,
+                limits.max_previews,
+                cancel,
+            )?;
+            let r = [
+                if c.loss > baseline_loss + pitch + 1e-6 {
+                    1.0
+                } else {
+                    0.0
+                },
+                if z.is_some() { 0.0 } else { 1.0 },
+                m.high / m.length.max(1e-9),
+                m.excess / m.length.max(1e-9),
+                loss,
+            ];
+            if rank.as_ref().is_none_or(|old| chain_rank(&r, old)) {
+                rank = Some(r);
+            }
+        }
+        if let Some(r) = rank {
+            if best.as_ref().is_none_or(|(_, old)| chain_rank(&r, old)) {
+                best = Some((c, r));
+            }
+        }
+    }
+    Ok(best.map(|(c, _)| c))
+}
+
+/// Encadenamiento del laboratorio sobre los servicios geometricos de Rust.
 pub(super) fn plan_chains(
     graph: &super::passes::PassGraph,
     sense: PassSense,
@@ -1110,6 +1326,7 @@ pub(super) fn plan_chains(
     planning: PlanningLimits,
     turn: TurnParameters,
     turn_limits: TurnLimits,
+    policy: ChainPolicy,
     cancel: &AtomicBool,
 ) -> Result<AccessiblePlan, String> {
     if !positive(target)
@@ -1201,6 +1418,7 @@ pub(super) fn plan_chains(
             domain,
             s,
             target,
+            policy,
             &mut budget,
             &mut start_previews,
             planning.max_previews,
@@ -1218,89 +1436,48 @@ pub(super) fn plan_chains(
             let mut prefix = arrival.prefix()?;
             let start = *prefix.last().ok_or("Llegada sin puntos")?;
             let full = nodes[node].full(graph.axis, reverse);
-            let mut choices = Vec::new();
-            if sense == PassSense::Bidirectional {
-                for &j in &nodes[node].neighbors {
-                    if !nodes[j].pending {
-                        continue;
-                    }
-                    if let Some((end, link, loss)) = chain_lookahead(
-                        &nodes[node],
-                        &nodes[j],
-                        graph.axis,
-                        reverse,
-                        start,
-                        domain,
-                        s,
-                        turn,
-                        turn_limits,
-                        &mut budget,
-                        &mut turn_queries,
-                        cancel,
-                    )? {
-                        push(
-                            &mut choices,
-                            ChainTurn {
-                                node: j,
-                                end,
-                                link,
-                                dy: (nodes[j].across - nodes[node].across).signum(),
-                                loss,
-                            },
-                        )?;
-                    }
-                }
-            }
-            // Prioridad de desplazamiento transversal, luego perdida de tramo.
-            // En una bifurcacion, prever el prefijo continuo real (sin discos
-            // independientes ni puentes ficticios). El horizonte de 3 pasadas
-            // del laboratorio se incorporara tras la primera comparacion A/B.
-            let preferred = choices.iter().any(|c| dy == 0.0 || c.dy == dy);
-            let min_loss = choices
-                .iter()
-                .filter(|c| !preferred || dy == 0.0 || c.dy == dy)
-                .map(|c| c.loss)
-                .fold(f64::INFINITY, f64::min);
-            let mut selected: Option<(ChainTurn, [f64; 4])> = None;
-            let branch = choices.len() > 1;
-            for c in choices {
-                if preferred && dy != 0.0 && c.dy != dy {
-                    continue;
-                }
-                let mut rank = [
-                    if c.loss > min_loss + graph.pitch_mm.unwrap_or(0.0) {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    0.0,
-                    0.0,
-                    c.loss,
-                ];
-                if branch {
-                    let mut trial = arrival.prefix()?;
-                    push(&mut trial, c.end)?;
-                    for &p in &c.link.points[1..] {
-                        push(&mut trial, p)?;
-                    }
-                    push(&mut trial, nodes[c.node].full(graph.axis, !reverse)[1])?;
-                    let m = chain_preview(
-                        domain,
-                        &trial,
-                        arrival.start(),
-                        target,
-                        &mut turn_previews,
-                        turn_limits.max_previews,
-                        cancel,
-                    )?;
-                    rank[1] = m.high / m.length.max(1e-9);
-                    rank[2] = m.excess / m.length.max(1e-9);
-                }
-                if selected.as_ref().is_none_or(|(_, r)| chain_rank(&rank, r)) {
-                    selected = Some((c, rank));
-                }
-            }
-            let end = selected.as_ref().map_or(full[1], |(c, _)| c.end);
+            let selected = if sense == PassSense::Bidirectional {
+                let choices = chain_candidates(
+                    &nodes,
+                    node,
+                    graph.axis,
+                    reverse,
+                    start,
+                    dy,
+                    &[node],
+                    domain,
+                    s,
+                    turn,
+                    turn_limits,
+                    policy,
+                    &mut budget,
+                    &mut turn_queries,
+                    cancel,
+                )?;
+                chain_anticipated(
+                    choices,
+                    &nodes,
+                    node,
+                    graph.axis,
+                    reverse,
+                    dy,
+                    &arrival,
+                    graph.pitch_mm.unwrap_or(0.0),
+                    domain,
+                    s,
+                    target,
+                    turn,
+                    turn_limits,
+                    policy,
+                    &mut budget,
+                    &mut turn_queries,
+                    &mut turn_previews,
+                    cancel,
+                )?
+            } else {
+                None
+            };
+            let end = selected.as_ref().map_or(full[1], |c| c.end);
             if distance(start, end) <= 2e-6 {
                 return Err("Pasada de cadena degenerada".into());
             }
@@ -1325,7 +1502,7 @@ pub(super) fn plan_chains(
             )?;
             nodes[node].pending = false;
             previous = Some(end);
-            let Some((next, _)) = selected else {
+            let Some(next) = selected else {
                 break;
             };
             node = next.node;
@@ -1505,6 +1682,9 @@ mod tests {
             peak_load_ratio: 0.0,
             above_target_mm: 0.0,
             length_mm: 0.0,
+            slow_mm: [0.0; 2],
+            reduced_after: [false, true],
+            high_mm: 0.0,
         }
     }
     fn linked(p: Vec<([XY; 2], Option<TangentLink>)>) -> LinkedPlan {
@@ -1535,6 +1715,56 @@ mod tests {
             link_geometry_queries: 0,
         }
     }
+    #[test]
+    fn rough_z_entries_lab_detects_split_merge_and_next_split() {
+        let nodes = [
+            ChainNode {
+                id: [0, 0],
+                along: [0.0, 10.0],
+                across: 0.0,
+                pending: true,
+                neighbors: vec![1],
+            },
+            ChainNode {
+                id: [1, 0],
+                along: [0.0, 10.0],
+                across: 1.0,
+                pending: true,
+                neighbors: vec![0, 2, 3],
+            },
+            ChainNode {
+                id: [2, 0],
+                along: [0.0, 4.0],
+                across: 2.0,
+                pending: true,
+                neighbors: vec![1],
+            },
+            ChainNode {
+                id: [2, 1],
+                along: [6.0, 10.0],
+                across: 2.0,
+                pending: true,
+                neighbors: vec![1],
+            },
+        ];
+        let make = |node, dy| ChainTurn {
+            node,
+            dy,
+            end: [0.0, 0.0],
+            loss: 0.0,
+            link: TangentLink {
+                points: vec![],
+                radius_mm: None,
+                arc_count: 0,
+                length_mm: 0.0,
+            },
+        };
+        assert!(chain_event(&nodes, 0, &make(1, 1.0)));
+        assert!(chain_event(&nodes, 1, &make(2, 1.0)));
+        assert!(chain_event(&nodes, 2, &make(1, -1.0)));
+        assert_eq!(directional_degree(&nodes, 1, 1.0), 2);
+    }
+
     #[test]
     fn rough_z_entries_lateral_preferred_and_free_start() {
         let mut o = Oracle::new();
@@ -2002,6 +2232,10 @@ pub(super) fn check_with_real_geometry(g: &mut LevelGeometry<'_>, cancel: &Atomi
             max_points_per_link: 1000,
             max_geometry_queries: 400_000,
             max_previews: 10_000,
+        },
+        ChainPolicy {
+            distance_first: false,
+            compact: true,
         },
         cancel,
     )

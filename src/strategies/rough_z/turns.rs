@@ -1074,6 +1074,9 @@ mod tests {
             peak_load_ratio: 0.0,
             above_target_mm: 0.0,
             length_mm: 0.0,
+            slow_mm: [0.0; 2],
+            reduced_after: [false, true],
+            high_mm: 0.0,
         };
         let area = MaterialAreas {
             estimate_mm2: 400.0,

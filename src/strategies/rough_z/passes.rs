@@ -140,6 +140,52 @@ impl LevelGeometry<'_> {
             self.classify_segment_envelope(a, b, cancel)
         })
     }
+
+    /// Grafo del nivel ejecutable: subdividir tambien las envolventes que
+    /// intersecten columnas iniciales por encima de cut_top. Mantener el
+    /// grafo puramente geometrico disponible para sus pruebas aisladas.
+    pub(super) fn build_axial_pass_graph(
+        &mut self,
+        params: PassParameters,
+        limits: PassLimits,
+        cut_top: f64,
+        cancel: &AtomicBool,
+    ) -> Result<PassGraph, String> {
+        let (z, top, radius) = self.access_context(cancel)?;
+        if !cut_top.is_finite() || cut_top < z {
+            return Err("Cota axial de pasadas invalida".into());
+        }
+        // Si todo el material inicial cumple el limite, conservar exactamente
+        // el grafo y la secuencia de consultas anteriores.
+        if cut_top >= top {
+            return self.build_pass_graph(params, limits, cancel);
+        }
+        let bounds = scan_bounds(&self.level)?;
+        build_graph_filtered(bounds, radius, params, limits, cancel, |a, b| {
+            let (p, extra) = segment_envelope(a, b)?;
+            let class = self.classify_region(p, extra, cancel)?;
+            axial_class(&self.level, p, extra, class, cut_top, cancel)
+        })
+    }
+}
+
+// None rechaza la envolvente por limite axial, sin cambiar la clasificacion
+// geometrica ni afirmar que toda la hoja sea fisicamente inaccesible.
+fn axial_class(
+    level: &Level<'_>,
+    p: [f64; 2],
+    extra: f64,
+    class: CenterClass,
+    cut_top: f64,
+    cancel: &AtomicBool,
+) -> Result<Option<CenterClass>, String> {
+    if matches!(class, CenterClass::PossibleCut | CenterClass::Transit)
+        && !level.axial_clear_region(p, extra, cut_top, cancel)?
+    {
+        Ok(None)
+    } else {
+        Ok(Some(class))
+    }
 }
 
 fn push<T>(v: &mut Vec<T>, value: T) -> Result<(), String> {
@@ -176,7 +222,7 @@ fn scan_row(
     limits: PassLimits,
     queries: &mut usize,
     cancel: &AtomicBool,
-    classify: &mut impl FnMut([f64; 2], [f64; 2]) -> Result<CenterClass, String>,
+    classify: &mut impl FnMut([f64; 2], [f64; 2]) -> Result<Option<CenterClass>, String>,
 ) -> Result<(), String> {
     let mut pending = Vec::new();
     push(&mut pending, range)?;
@@ -189,8 +235,8 @@ fn scan_row(
         let a = params.axis.point(lo, row.across_mm);
         let b = params.axis.point(hi, row.across_mm);
         match classify(a, b)? {
-            CenterClass::PossibleCut => accept(row, [lo, hi], true)?,
-            CenterClass::Transit => accept(row, [lo, hi], false)?,
+            Some(CenterClass::PossibleCut) => accept(row, [lo, hi], true)?,
+            Some(CenterClass::Transit) => accept(row, [lo, hi], false)?,
             _ if hi - lo <= params.boundary_resolution_mm => {
                 push(&mut row.uncertified, [lo, hi])?;
             }
@@ -253,6 +299,19 @@ fn build_graph(
     limits: PassLimits,
     cancel: &AtomicBool,
     mut classify: impl FnMut([f64; 2], [f64; 2]) -> Result<CenterClass, String>,
+) -> Result<PassGraph, String> {
+    build_graph_filtered(bounds, radius, params, limits, cancel, |a, b| {
+        classify(a, b).map(Some)
+    })
+}
+
+fn build_graph_filtered(
+    bounds: Option<Rect>,
+    radius: f64,
+    params: PassParameters,
+    limits: PassLimits,
+    cancel: &AtomicBool,
+    mut classify: impl FnMut([f64; 2], [f64; 2]) -> Result<Option<CenterClass>, String>,
 ) -> Result<PassGraph, String> {
     check_cancel(cancel)?;
     if !params.max_step_percent.is_finite()
@@ -567,6 +626,86 @@ mod tests {
         assert!(!empty.intervals[0].possible_cut);
         let occupied = g.rows.iter().find(|r| r.across_mm == 5.5).unwrap();
         assert!(occupied.intervals.iter().any(|i| i.possible_cut));
+    }
+
+    // Bruto irregular: una celda alta y tres celdas admisibles. La
+    // clasificacion usa Level real y su prueba axial, sin simular alturas.
+    fn axial_graph(input: LevelInputs<'_>, axis: PassAxis, cut_top: f64) -> PassGraph {
+        let cancel = AtomicBool::new(false);
+        let level = Level::new(input, &cancel).unwrap();
+        build_graph_filtered(
+            scan_bounds(&level).unwrap(),
+            level.radius,
+            params(axis),
+            limits(),
+            &cancel,
+            |a, b| {
+                let (p, extra) = segment_envelope(a, b)?;
+                let class = level.classify(p, extra, &cancel, |_| Ok(None))?;
+                axial_class(&level, p, extra, class, cut_top, &cancel)
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rough_z_passes_axial_clips_partial_rows_in_both_axes() {
+        let heights = [6.0, 5.0, 5.0, 5.0];
+        let input = LevelInputs {
+            material: MaterialInput::UpperHeightCells {
+                cells: [2, 2],
+                upper_z: &heights,
+            },
+            ..inputs()
+        };
+        for axis in [PassAxis::X, PassAxis::Y] {
+            let ordinary = graph(input, None, axis);
+            let limited = axial_graph(input, axis, 5.0);
+            let original_row = ordinary.rows.iter().find(|r| r.across_mm == 5.5).unwrap();
+            assert_eq!(original_row.intervals.len(), 1);
+            let row = limited.rows.iter().find(|r| r.across_mm == 5.5).unwrap();
+            assert_eq!(row.intervals.len(), 1);
+            assert!(row.intervals[0].possible_cut);
+            assert!(row.intervals[0].along_mm[0] > 11.0);
+            assert!(row.intervals[0].along_mm[0] < 11.1);
+            assert_eq!(row.intervals[0].along_mm[1], 21.0);
+            assert!(!row.uncertified.is_empty());
+            let clear_row = limited.rows.iter().find(|r| r.across_mm == 17.5).unwrap();
+            assert_eq!(clear_row.intervals.len(), 1);
+            assert_eq!(clear_row.intervals[0].along_mm, [-1.0, 21.0]);
+            // Comprobar todos los intervalos (incluidas las uniones de hojas)
+            // contra la distancia analitica al rectangulo alto.
+            let high = Rect {
+                min: [0.0, 0.0],
+                max: [10.0, 10.0],
+            };
+            for row in &limited.rows {
+                for interval in &row.intervals {
+                    let a = axis.point(interval.along_mm[0], row.across_mm);
+                    let b = axis.point(interval.along_mm[1], row.across_mm);
+                    let nearest =
+                        std::array::from_fn(|i| 5.0_f64.clamp(a[i].min(b[i]), a[i].max(b[i])));
+                    assert!(!high.touches(nearest, 1.0));
+                }
+            }
+            assert_eq!(axial_graph(input, axis, 6.0), ordinary);
+        }
+    }
+
+    #[test]
+    fn rough_z_passes_axial_blocks_all_high_stock_but_preserves_air() {
+        let limited = axial_graph(inputs(), PassAxis::X, 5.0);
+        assert!(
+            limited
+                .rows
+                .iter()
+                .all(|r| r.intervals.iter().all(|i| !i.possible_cut))
+        );
+        assert!(limited.rows.iter().any(|r| !r.uncertified.is_empty()));
+        assert_eq!(
+            axial_graph(inputs(), PassAxis::X, 10.0),
+            graph(inputs(), None, PassAxis::X)
+        );
     }
 
     #[test]

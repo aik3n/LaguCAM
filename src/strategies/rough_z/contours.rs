@@ -4,8 +4,8 @@
 
 use super::check_cancel;
 use super::entries::{
-    AccessiblePlan, Budget, Context, Domain, EntryLimits, EntryParameters, EntryPath, Settings,
-    certify, choose_complement_entry, plan_chains, query_cell,
+    AccessiblePlan, Budget, ChainPolicy, Context, Domain, EntryLimits, EntryParameters, EntryPath,
+    Settings, certify, choose_complement_entry, plan_chains, query_cell,
 };
 use super::material::{
     LevelMaterial, MaterialAreas, MaterialLimits, MaterialParameters, PathStart, ResidualBreakdown,
@@ -101,6 +101,8 @@ pub struct ComplementedLevel {
     pub entry_candidates: usize,
     pub contour_enabled: bool,
     pub recovery_uncertified_intervals: usize,
+    /// Indice 0..5 de chooseSlice; seis candidatos calculados desde bruto inicial.
+    pub selected_lab_candidate: usize,
 }
 
 fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), String> {
@@ -1813,6 +1815,116 @@ fn localized_graph(
     })
 }
 
+// Orden y parametros de chooseSlice() del laboratorio. El paso nominal
+// sigue siendo el objetivo de carga aunque se use una densidad de 0.8.
+const LAB_CANDIDATES: [(bool, f64, bool); 6] = [
+    (false, 1.0, false),
+    (true, 1.0, false),
+    (false, 1.0, true),
+    (true, 1.0, true),
+    (false, 0.8, true),
+    (true, 0.8, true),
+];
+#[derive(Default)]
+struct LabScore {
+    last: Option<[XY; 2]>,
+    corners: usize,
+    entries: usize,
+    travel: f64,
+    cut: f64,
+    slow: f64,
+    high: f64,
+    reduced: bool,
+}
+impl LabScore {
+    fn entry(&mut self, e: &EntryPath) {
+        if let (Some(last), Some(first)) = (self.last, e.points.first()) {
+            self.travel += (last[1][0] - first[0]).hypot(last[1][1] - first[1]);
+        }
+        self.last = None;
+        self.entries += 1;
+        self.reduced = false;
+    }
+    fn path(&mut self, points: &[XY], cancel: &AtomicBool) -> Result<(), String> {
+        for w in points.windows(2) {
+            check_cancel(cancel)?;
+            if w[0] == w[1] {
+                continue;
+            }
+            if let Some(last) = self.last {
+                if last[1] == w[0] {
+                    let u = unit(last[0], last[1]);
+                    let v = unit(w[0], w[1]);
+                    let angle = (u[0] * v[1] - u[1] * v[0])
+                        .atan2(u[0] * v[0] + u[1] * v[1])
+                        .abs()
+                        .to_degrees();
+                    if angle >= 60.0 - 1e-5 {
+                        self.corners += 1;
+                    }
+                }
+            }
+            self.last = Some([w[0], w[1]]);
+        }
+        Ok(())
+    }
+    fn metric(&mut self, m: PassMetrics) {
+        let k = if self.reduced { 1 } else { 0 };
+        self.cut += m.length_mm;
+        self.slow += m.slow_mm[k];
+        self.high += m.high_mm;
+        self.reduced = m.reduced_after[k];
+    }
+}
+fn lab_rank(plan: &ComplementedLevel, axial: f64, cancel: &AtomicBool) -> Result<[f64; 4], String> {
+    let mut score = LabScore::default();
+    for p in &plan.main.passes {
+        check_cancel(cancel)?;
+        if let Some(e) = &p.entry {
+            score.entry(e);
+        }
+        if let Some(l) = &p.link_from_previous {
+            score.path(&l.points, cancel)?;
+        }
+        score.path(&p.points, cancel)?;
+        score.metric(p.metrics);
+    }
+    for p in &plan.complementary {
+        check_cancel(cancel)?;
+        match &p.access {
+            ComplementAccess::Entry(e) => score.entry(e),
+            ComplementAccess::Link { link, .. } => score.path(&link.points, cancel)?,
+            ComplementAccess::StoppedLink { points, .. } => score.path(points, cancel)?,
+        }
+        score.path(&p.points, cancel)?;
+        score.metric(p.metrics);
+    }
+    // comparePlan: primero cobertura, luego esquinas >=60 y coste equivalente.
+    // Los avances de referencia (1000/50%/2500/200) son los del HTML; solo
+    // ordenan candidatos, no son parametros CNC ni crean movimientos elevados.
+    // La zona axial alta se mantiene en residual; no se autoriza su retirada.
+    let pending = !plan.main.deferred.is_empty() || plan.counts.entry_not_found != 0;
+    let cost = (score.cut + score.slow + 2.0 * score.high) / 1000.0
+        + score.travel / 2500.0
+        + score.entries as f64 * axial / 200.0;
+    let r = [
+        if pending { 1.0 } else { 0.0 },
+        plan.residual.unresolved_estimate_mm2,
+        score.corners as f64,
+        cost,
+    ];
+    if !r.into_iter().all(|v| v.is_finite() && v >= 0.0) {
+        return Err("Clasificacion de candidato Z invalida".into());
+    }
+    Ok(r)
+}
+fn lab_better(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    a.iter()
+        .zip(b)
+        .find_map(|(a, b)| ((a - b).abs() > 1e-7).then_some(a < b))
+        .unwrap_or(false)
+}
+
 impl LevelGeometry<'_> {
     /// Nivel con pasadas principales, recuperacion y contornos opcionales.
     /// El estado de material es privado y se descarta entero si hay error.
@@ -1831,6 +1943,63 @@ impl LevelGeometry<'_> {
         entry_limits: EntryLimits,
         params: ComplementParameters,
         limits: ComplementLimits,
+        cancel: &AtomicBool,
+    ) -> Result<ComplementedLevel, String> {
+        validate(params, limits, pass_params.max_step_percent)?;
+        let mut best: Option<(ComplementedLevel, [f64; 4])> = None;
+        // Seis intentos acotados, sin compartir material confirmado entre ellos.
+        // El presupuesto de cada candidato es el existente; nunca se ignoran
+        // errores de certificacion, cancelacion o agotamiento de recursos.
+        for (index, &(distance_first, density, compact)) in LAB_CANDIDATES.iter().enumerate() {
+            check_cancel(cancel)?;
+            let candidate = self.plan_lab_candidate(
+                pass_params,
+                pass_limits,
+                material_params,
+                material_limits,
+                sense,
+                planning_limits,
+                turn_params,
+                turn_limits,
+                entry_params,
+                entry_limits,
+                params,
+                limits,
+                ChainPolicy {
+                    distance_first,
+                    compact,
+                },
+                density,
+                index,
+                cancel,
+            )?;
+            let rank = lab_rank(&candidate, entry_params.max_axial_mm, cancel)?;
+            if best.as_ref().is_none_or(|(_, old)| lab_better(&rank, old)) {
+                best = Some((candidate, rank));
+            }
+        }
+        check_cancel(cancel)?;
+        best.map(|(p, _)| p)
+            .ok_or_else(|| "No hay candidato Z".to_string())
+    }
+
+    fn plan_lab_candidate(
+        &mut self,
+        pass_params: PassParameters,
+        pass_limits: PassLimits,
+        material_params: MaterialParameters,
+        material_limits: MaterialLimits,
+        sense: PassSense,
+        planning_limits: PlanningLimits,
+        turn_params: TurnParameters,
+        turn_limits: TurnLimits,
+        entry_params: EntryParameters,
+        entry_limits: EntryLimits,
+        params: ComplementParameters,
+        limits: ComplementLimits,
+        policy: ChainPolicy,
+        density: f64,
+        index: usize,
         cancel: &AtomicBool,
     ) -> Result<ComplementedLevel, String> {
         validate(params, limits, pass_params.max_step_percent)?;
@@ -1864,13 +2033,24 @@ impl LevelGeometry<'_> {
             entry_limits,
         )?;
         let target = pass_params.max_step_percent / 100.0;
-        let graph = self.build_pass_graph(pass_params, pass_limits, cancel)?;
-        let recovery = self.build_pass_graph(
+        // El limite axial participa en la topologia ANTES de planificar.
+        // Mantener la certificacion posterior de pasadas, enlaces y accesos.
+        let graph = self.build_axial_pass_graph(
+            PassParameters {
+                max_step_percent: pass_params.max_step_percent * density,
+                ..pass_params
+            },
+            pass_limits,
+            s.cut_top_mm(),
+            cancel,
+        )?;
+        let recovery = self.build_axial_pass_graph(
             PassParameters {
                 max_step_percent: params.recovery_step_percent,
                 ..pass_params
             },
             pass_limits,
+            s.cut_top_mm(),
             cancel,
         )?;
         let mut recovery_uncertified_intervals = 0_usize;
@@ -1890,6 +2070,7 @@ impl LevelGeometry<'_> {
             planning_limits,
             turn_params,
             turn_limits,
+            policy,
             cancel,
         )?;
         let mut budget = Budget {
@@ -1987,6 +2168,7 @@ impl LevelGeometry<'_> {
             entry_candidates: budget.candidates,
             contour_enabled: params.contour,
             recovery_uncertified_intervals,
+            selected_lab_candidate: index,
         })
     }
 }
@@ -2038,6 +2220,24 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn rough_z_contours_lab_choice_order_and_corner_threshold() {
+        let cancel = AtomicBool::new(false);
+        assert_eq!(LAB_CANDIDATES.len(), 6);
+        assert_eq!(LAB_CANDIDATES[4], (false, 0.8, true));
+        assert!(lab_better(&[0.0, 1.0, 20.0, 500.0], &[0.0, 2.0, 0.0, 1.0]));
+        assert!(lab_better(&[0.0, 0.0, 1.0, 500.0], &[0.0, 0.0, 2.0, 1.0]));
+        assert!(!lab_better(
+            &[0.0, 0.0, 1.0, 500.0],
+            &[0.0, 0.0, 1.0, 500.0]
+        ));
+        let mut score = LabScore::default();
+        score.path(&[[0.0, 0.0], [1.0, 0.0]], &cancel).unwrap();
+        score.path(&[[1.0, 0.0], [1.0, 1.0]], &cancel).unwrap();
+        score.path(&[[1.0, 1.0], [1.0, 2.0]], &cancel).unwrap();
+        assert_eq!(score.corners, 1);
+    }
+
     #[test]
     fn rough_z_contours_island_closed_loop_and_no_spurious_external_boundary() {
         let c = AtomicBool::new(false);
