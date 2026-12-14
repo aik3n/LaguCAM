@@ -35,5 +35,9 @@ mod parallel_kernel_test;
 mod validation;
 
 #[cfg(test)]
+#[path = "strategies/rough_z/geometry.rs"]
+mod rough_z_geometry;
+
+#[cfg(test)]
 #[path = "../tests/diagnostics/diagnostico_envolvente_monotona.rs"]
 mod diagnostico_envolvente_monotona;

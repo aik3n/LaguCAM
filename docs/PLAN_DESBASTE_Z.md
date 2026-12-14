@@ -4,7 +4,7 @@
 
 Incorporar a LaguCAM una operación completa de desbaste de tres ejes sobre STL, desde el material de entrada hasta una trayectoria XYZ validada y su NC. Retirar material accesible respetando el modelo, sobrematerial, montaje, área y profundidad axial; favorecer continuidad, controlar la carga geométrica y reducir desplazamientos improductivos. La continuidad no es obligatoria cuando perjudica la validez o la cobertura. La carga estimada no equivale a fuerza, potencia ni garantía de carga constante.
 
-Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de aplicación: 0.1.267. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
+Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de desarrollo: 0.1.268. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
 
 ## Requisitos acordados
 
@@ -34,7 +34,7 @@ Reutilizar los datos existentes del proyecto: STL, herramienta, bruto, origen, �
 
 ## Hoja de ruta
 
-Todas las fases están pendientes de implementación en LaguCAM. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
+La fase 1 dispone de un núcleo aislado en 0.1.268; la compilación, el arranque y la carga de proyecto han sido comunicados como correctos. Las fases 2 a 6 están pendientes. La fase 2 exige superar las pruebas geométricas, arquitectónicas y las regresiones generales de la fase 1. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
 
 | Fase | Entregable | Criterio de aceptación |
 | --- | --- | --- |
@@ -45,9 +45,13 @@ Todas las fases están pendientes de implementación en LaguCAM. Cada fase puede
 | 5. Material restante | Selector por operación y servicio de material CAM acumulado | Desbastes sucesivos con herramientas distintas; respetar perfil físico real, orden y activación; invalidar resultados dependientes y rechazar prefijos ausentes o inválidos; sin sustitución silenciosa por bruto original |
 | 6. NC y aceptación final | Conversión de curvas, validación final, simulación y optimización | Comparar recorrido neutral con NC interpretado, avances y redondeos; comprobar errores de discretización, cobertura, recursos y regresiones; evaluar elegibilidad de exportación |
 
-### Fase 1 — primera tarea
+### Fase 1 — núcleo implementado
 
-Definir entradas geométricas efectivas y sistema de coordenadas. Obtener la protección conservadora de la herramienta a la cota elegida, teniendo en cuenta la geometría superior, no solo la intersección horizontal del STL. Distinguir dominio de centros, material real y obstáculos. Probar con geometrías sintéticas y transformaciones del proyecto; registrar tolerancias y límites de la representación. No generar todavía una trayectoria completa ni modificar la UI. Proponer representación de alturas para intercambio de material, contrastándola con dominios poligonales; no fijar una resolución de 0,25 mm por herencia del laboratorio.
+El núcleo `src/strategies/rough_z/geometry.rs` trabaja en mm del modelo transformado, protege la geometría superior mediante consultas de contacto continuo y separa el dominio de centros del material potencialmente presente. Admite bruto original exacto y alturas superiores conservadoras por celda, sin imponer resolución ni consumir estados de simulación NC. Incluye restricciones de montaje, área, sobrematerial y reserva radial. Véase [DESBASTE_Z_GEOMETRIA.md](DESBASTE_Z_GEOMETRIA.md) para las entradas, resultados, tolerancias, límites y pruebas de aceptación. No hay todavía trayectoria, UI ni adaptador CAM de material previo.
+
+### Fase 2 — siguiente tarea
+
+Tras superar las regresiones de la fase 1, construir intervalos de pasada y conectividad X/Y utilizando la protección geométrica del núcleo. Separar las pruebas conservadoras de espacio libre de la estimación de carga y cobertura. Desarrollar y contrastar el mecanizado de un único nivel con los casos del laboratorio, incluidos material irregular, entradas imposibles y residual accesible. Mantener el aislamiento de la estrategia y no integrar UI, persistencia ni NC en esta fase.
 
 ### Decisiones técnicas y condiciones de avance
 

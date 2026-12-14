@@ -12,7 +12,7 @@ Se priorizan **simplicidad de uso, rendimiento, robustez, mantenimiento y portab
 
 **Decisión arquitectónica vigente:** estrategias de mecanizado totalmente independientes entre sí y simulador NC independiente de las estrategias. La independencia prevalece sobre la reutilización de código; se admite duplicar lógica específica para evitar acoplamiento. Compartir infraestructura, geometría, datos físicos y contratos comunes, no políticas de mecanizado. El núcleo de simulación consume los movimientos del NC definitivo interpretado, nunca la trayectoria neutral ni el material interno de una estrategia. El material CAM necesario para planificar operaciones se mantiene separado del estado de simulación, aunque ambos puedan reutilizar matemáticas de barrido.
 
-**Prioridad vigente:** implementar el desbaste por niveles Z conforme a [PLAN_DESBASTE_Z.md](PLAN_DESBASTE_Z.md). Alcance funcional acordado; primera tarea: preparación geométrica desde STL y material inicial. La estrategia todavía no está integrada.
+**Prioridad vigente:** implementar el desbaste por niveles Z conforme a [PLAN_DESBASTE_Z.md](PLAN_DESBASTE_Z.md). La revisión 0.1.268 incorpora el núcleo aislado de preparación geométrica y material inicial de la fase 1. Siguiente tarea tras superar sus regresiones: núcleo de mecanizado de un nivel Z (fase 2). La estrategia todavía no está integrada.
 
 ```text
 STL externo -> proyecto (.lagucam) -> bruto / origen de trabajo
@@ -131,9 +131,9 @@ La simulación NC y su optimización de memoria quedan cerradas funcionalmente s
 
 **Validación reproducible:** registrar versión, parámetros efectivos, STL, herramienta, resolución geométrica y de material, trabajadores, consultas y tiempos. Mantener pruebas de los contratos CAM/NC y de la estrategia de referencia. Los resultados parciales o cancelados no son resultados vigentes. La simulación y las verificaciones estructurales no certifican seguridad de máquina.
 
-**Prioridad inmediata:** fase 1 de [PLAN_DESBASTE_Z.md](PLAN_DESBASTE_Z.md). Las regresiones de autoridad NC y barreras arquitectónicas han superado la validación local comunicada por el usuario en la base 0.1.267. La sesión CAM verifica procedencia y vigencia; los avances que afecten a planificación deben invalidar el resultado correspondiente. No se requieren refactorizaciones preventivas.
+**Prioridad inmediata:** validar las regresiones de la fase 1 de [PLAN_DESBASTE_Z.md](PLAN_DESBASTE_Z.md) antes de iniciar la fase 2. El usuario ha comunicado compilación, arranque y carga de proyecto correctos en 0.1.268; estas comprobaciones no acreditan por sí solas las pruebas geométricas ni las regresiones. La sesión CAM verifica procedencia y vigencia; los avances que afecten a planificación deben invalidar el resultado correspondiente. No se requieren refactorizaciones preventivas.
 
-El desbaste por niveles Z toma como referencia el laboratorio HTML. Sus requisitos incluyen fresas planas y toroidales (aproximación plana para planificación), dirección X/Y, ambos sentidos y material original o restante seleccionable por operación. La implementación de material previo, dominios STL y validación de recorridos queda pendiente según la hoja de ruta. No se declara integrada ni certificada para máquina.
+El desbaste por niveles Z toma como referencia el laboratorio HTML. El núcleo `strategies/rough_z/geometry.rs` consulta el STL original transformado mediante `ContactSolver`, distingue centros admisibles, material potencialmente mecanizable y tránsito, y admite bruto rectangular o alturas superiores conservadoras suministradas por el llamante. Fresas planas y toroidales se planifican como cilindros planos. Ver [DESBASTE_Z_GEOMETRIA.md](DESBASTE_Z_GEOMETRIA.md) para contratos, representación y tolerancias. Quedan pendientes las pasadas X/Y, ambos sentidos, barridos y validación de recorridos, el adaptador de operación y el servicio de material previo con procedencia. No se declara integrada ni certificada para máquina.
 
 **Regla de documentación:** actualizar este archivo al cambiar decisiones, capacidades comprobadas o prioridad inmediata; no registrar un historial de conversación. Git conserva la historia.
 

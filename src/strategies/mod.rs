@@ -1,6 +1,28 @@
 //! Estrategias CAM incorporadas.
 pub(crate) mod parallel;
 
+// Regresion de la preparacion geometrica con la transformacion real del proyecto.
+// La operacion de desbaste todavia no se registra en el despachador.
+#[cfg(all(test, windows))]
+#[path = "rough_z/geometry.rs"]
+mod rough_z_geometry;
+
+#[cfg(all(test, windows))]
+#[test]
+fn rough_z_project_transform_matches_effective_domain() {
+    let transform = crate::project::model_transform::ModelTransform {
+        scale_xyz: [2.0, 2.0, 1.0],
+        rotation_degrees: [0.0, 0.0, 90.0],
+        translation_mm: [14.0, 6.0, 2.0],
+        ..Default::default()
+    };
+    let raw = crate::stl::Bounds {
+        min: [0.0; 3],
+        max: [4.0, 3.0, 3.0],
+    };
+    rough_z_geometry::check_transformed_stl(transform.affine(&raw).unwrap());
+}
+
 use crate::{
     cam_session::CamSession,
     project::{Project, operations::OperationKind},

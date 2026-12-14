@@ -42,10 +42,13 @@ fn forbid(path: &str, body: &str, forbidden: &[&str]) {
 }
 
 // Registro explicito de nucleos: ampliar al integrar cada estrategia.
-const CORES: &[(&str, &[&str])] = &[(
-    "parallel",
-    &["kernel.rs", "core_params.rs", "links.rs", "validation.rs"],
-)];
+const CORES: &[(&str, &[&str])] = &[
+    (
+        "parallel",
+        &["kernel.rs", "core_params.rs", "links.rs", "validation.rs"],
+    ),
+    ("rough_z", &["geometry.rs"]),
+];
 
 #[test]
 fn strategy_cores_do_not_depend_on_application_nc_or_other_strategies() {
