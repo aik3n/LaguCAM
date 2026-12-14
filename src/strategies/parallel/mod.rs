@@ -5,6 +5,7 @@ pub(crate) mod job;
 pub(crate) mod links;
 pub mod params;
 pub(crate) mod result;
+pub(crate) mod validation;
 
 use self::params::ParallelTestParameters as Parameters;
 use self::result::{ParallelCalculationReport, ParallelResultDetails, ParallelTimings};
@@ -31,7 +32,6 @@ use cam_libre_visor::cam_geometry::{
 #[cfg(test)]
 use cam_libre_visor::toolpath::RasterPattern;
 use cam_libre_visor::toolpath::{ContactRasterBuilder, Toolpath};
-use cam_libre_visor::toolpath_validation::validate_planned_toolpath_cancelable;
 use std::{
     fs,
     path::Path,
@@ -786,7 +786,7 @@ fn finish_contact_path(
         phases.advance(4);
     }
     let validation_start = std::time::Instant::now();
-    let validation = validate_planned_toolpath_cancelable(&linked, || {
+    let validation = validation::validate_cancelable(&linked, || {
         if cancelled.load(Ordering::Relaxed) {
             Err("Calculo cancelado".to_owned())
         } else {

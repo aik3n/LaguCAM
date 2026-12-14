@@ -26,6 +26,8 @@ use crate::project::{
 #[cfg(test)]
 use crate::stl::Bounds;
 #[cfg(test)]
+use crate::strategies::parallel::validation::validate as validate_parallel_toolpath;
+#[cfg(test)]
 use crate::{project::operations::OperationKind, tools::model::ToolLibrary};
 #[cfg(test)]
 use cam_libre_visor::cam_contract::CuttingConditions;
@@ -36,8 +38,6 @@ use cam_libre_visor::toolpath::Toolpath;
 use cam_libre_visor::toolpath_links::{PlannedMoveKind, PlannedToolpath};
 #[cfg(test)]
 use cam_libre_visor::toolpath_validation::ValidationReport;
-#[cfg(test)]
-use cam_libre_visor::toolpath_validation::validate_planned_toolpath;
 use eframe::egui;
 use glam::Vec3;
 #[cfg(test)]
@@ -904,7 +904,7 @@ mod validation_integration_tests {
     fn test_outcome(with_cuts: bool) -> CamResult {
         let toolpath = make_raster(with_cuts);
         let linked = crate::strategies::parallel::links::build(&toolpath, 4.0, 2.0, 10.0).unwrap();
-        let validation = validate_planned_toolpath(&linked);
+        let validation = validate_parallel_toolpath(&linked);
         CamResult {
             linked,
             validation,
@@ -941,7 +941,7 @@ mod validation_integration_tests {
         let mut result = test_outcome(true);
         let untouched = result.linked.clone();
         result.linked.moves[0].to[0] += 1.0; // aproximacion oblicua, invalida
-        result.validation = validate_planned_toolpath(&result.linked);
+        result.validation = validate_parallel_toolpath(&result.linked);
         assert_eq!(
             validation_operation_status(&result.validation),
             OperationStatus::Error
@@ -1153,7 +1153,7 @@ mod validation_integration_tests {
         assert!(results.nc_result(index).is_none());
         let mut invalid = experimental(true);
         invalid.linked.moves[0].to[0] += 1.0;
-        invalid.validation = validate_planned_toolpath(&invalid.linked);
+        invalid.validation = validate_parallel_toolpath(&invalid.linked);
         results.publish(index, invalid, provenance.clone());
         assert!(results.simulation_result(index).is_none());
         assert!(results.nc_result(index).is_none());
@@ -1248,7 +1248,7 @@ mod validation_integration_tests {
         assert_ne!(cam.results().nc_result_id(0).unwrap(), id);
         let mut invalid = test_outcome(true);
         invalid.linked.moves[0].to[0] += 1.0;
-        invalid.validation = validate_planned_toolpath(&invalid.linked);
+        invalid.validation = validate_parallel_toolpath(&invalid.linked);
         cam.results_mut().publish(0, invalid, second_provenance);
         assert!(cam.results().get(&0).is_some());
         assert!(cam.results().nc_result(0).is_none());
