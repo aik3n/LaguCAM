@@ -1706,7 +1706,6 @@ impl NcPlaybackUi {
                     matches!(
                         op.kind,
                         crate::project::operations::OperationKind::ParallelTest(_)
-                            | crate::project::operations::OperationKind::Roughing(_)
                     )
                 }) =>
             {

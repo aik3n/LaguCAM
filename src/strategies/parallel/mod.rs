@@ -13,7 +13,7 @@ use crate::{
         CachedSource, GeometryCache, grid_cache_fits, prepare_bvh, prepare_zgrid,
         take_matching_source,
     },
-    cam_results::CamResult,
+    cam_results::{CamResult, NcExportPolicy},
     project::cam_provenance::CamProvenance,
     stl::Bounds,
     strategies::StrategyResultDetails,
@@ -804,6 +804,7 @@ fn finish_contact_path(
             linked,
             validation,
             conditions,
+            export_policy: NcExportPolicy::Allowed,
             details: StrategyResultDetails::Parallel(ParallelResultDetails {
                 calculation_report: None,
                 toolpath,
@@ -1450,12 +1451,12 @@ mod operation_to_solver_tests {
             )
             .unwrap();
             params.allowance_mm = 2.0;
-            let roughing_plan = SamplingPlan::new(bounds, params).unwrap();
-            let roughing = compute(
+            let allowance_plan = SamplingPlan::new(bounds, params).unwrap();
+            let with_allowance = compute(
                 &file,
                 bytes.len() as u64,
                 1,
-                &roughing_plan,
+                &allowance_plan,
                 cutter,
                 None,
                 &cancel,
@@ -1470,7 +1471,7 @@ mod operation_to_solver_tests {
                 .toolpath
                 .segments[0]
                 .points[0][2];
-            let roughing_z = roughing
+            let allowance_z = with_allowance
                 .details
                 .parallel()
                 .expect("Resultado de acabado paralelo")
@@ -1478,26 +1479,26 @@ mod operation_to_solver_tests {
                 .segments[0]
                 .points[0][2];
             assert_eq!(
-                roughing
+                with_allowance
                     .details
                     .parallel()
                     .expect("Resultado de acabado paralelo")
                     .toolpath
                     .raster_passes,
-                roughing
+                with_allowance
                     .details
                     .parallel()
                     .expect("Resultado de acabado paralelo")
                     .lines_count
             );
             assert_eq!(
-                roughing
+                with_allowance
                     .details
                     .parallel()
                     .expect("Resultado de acabado paralelo")
                     .toolpath
                     .samples_per_pass,
-                roughing
+                with_allowance
                     .details
                     .parallel()
                     .expect("Resultado de acabado paralelo")
@@ -1505,8 +1506,8 @@ mod operation_to_solver_tests {
             );
             assert!((nominal_z - 5.0).abs() <= 1.0e-6, "{cutter:?}: {nominal_z}");
             assert!(
-                (roughing_z - 7.0).abs() <= 1.0e-6,
-                "{cutter:?}: {roughing_z}"
+                (allowance_z - 7.0).abs() <= 1.0e-6,
+                "{cutter:?}: {allowance_z}"
             );
         }
     }

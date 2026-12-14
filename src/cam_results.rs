@@ -21,7 +21,21 @@ pub(crate) struct CamResult {
     pub(crate) linked: PlannedToolpath,
     pub(crate) validation: ValidationReport,
     pub(crate) conditions: CuttingConditions,
+    /// Politica explicita del productor, independiente de sus diagnosticos.
+    pub(crate) export_policy: NcExportPolicy,
     pub(crate) details: StrategyResultDetails,
+}
+
+/// Permiso CAM para exportar; no es una certificacion de seguridad CNC.
+/// No hay valor por defecto: cada productor debe elegir explicitamente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NcExportPolicy {
+    Allowed,
+    #[allow(
+        dead_code,
+        reason = "Reservado a estrategias experimentales; cubierto por pruebas"
+    )]
+    SimulationOnly,
 }
 
 /// Finalidad explicita del consumidor NC. Simular no concede permiso de exportar.
@@ -37,7 +51,7 @@ impl CamResult {
     }
 
     pub(crate) fn is_experimental(&self) -> bool {
-        matches!(&self.details, StrategyResultDetails::Roughing(r) if r.contour_preview.is_some())
+        self.export_policy == NcExportPolicy::SimulationOnly
     }
 
     pub(crate) fn is_nc_eligible(&self) -> bool {

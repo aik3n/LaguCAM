@@ -11,12 +11,12 @@ use crate::cam_session::validation_operation_status;
 #[cfg(test)]
 use crate::operation_editor::OperationEditor;
 use crate::operation_editor::validation_label;
+use crate::strategies::StrategyResultDetails;
 #[cfg(test)]
 use crate::strategies::parallel::params::ParallelTestParameters as Parameters;
 use crate::strategies::parallel::result::ParallelCalculationReport;
 #[cfg(test)]
 use crate::strategies::parallel::result::ParallelResultDetails;
-use crate::strategies::{StrategyResultDetails, roughing::result::RoughingResultDetails};
 #[cfg(test)]
 use crate::{project::cam_provenance::CamProvenance, tools::cam_adapter::resolve_cutter};
 
@@ -54,14 +54,12 @@ const CAM_PREVIEW_MOVE_BUDGET: usize = 50_000;
 
 enum CamReportDetails {
     Parallel(ParallelCalculationReport),
-    Roughing(RoughingResultDetails),
 }
 
 impl CamReportDetails {
     fn full_text(&self) -> String {
         match self {
             Self::Parallel(report) => report.full_text(),
-            Self::Roughing(report) => report.full_text(),
         }
     }
 }
@@ -125,51 +123,10 @@ impl CamPanel {
             .first()
             .map(|issue| format!(" Detalle: {}", issue.detail))
             .unwrap_or_default();
-        let Some(details) = outcome.details.parallel() else {
-            let StrategyResultDetails::Roughing(details) = &outcome.details else {
-                unreachable!()
-            };
-            let message = if let Some(r) = &details.contour_preview {
-                format!(
-                    "Contornos (experimental): {} cortes, {} grupos aceptados, {} rechazados, {} contornos sin resolver, {} interiores omitidos. Simulacion orientativa habilitada; exportacion NC bloqueada. {}{}",
-                    outcome.validation.cutting_moves,
-                    r.accepted_batches,
-                    r.rejected_batches,
-                    r.unresolved_nodes,
-                    details.skipped_interior,
-                    validation_label(&outcome.validation),
-                    first_issue
-                )
-            } else {
-                format!(
-                    "Desbaste: {} movimientos de corte, {} tramos interiores omitidos. Validacion: {}.{}",
-                    outcome.validation.cutting_moves,
-                    details.skipped_interior,
-                    validation_label(&outcome.validation),
-                    first_issue
-                )
-            };
-            let report = CamReportDetails::Roughing(details.clone());
-            if self.report_group_pending {
-                self.last_reports.clear();
-                self.report_group_pending = false;
-            }
-            let operation = project
-                .operations
-                .items
-                .get(index)
-                .map_or_else(|| format!("Operación {}", index + 1), |op| op.name.clone());
-            self.last_reports.push(NamedCamReport {
-                operation,
-                validation: format!("{}{}", validation_label(&outcome.validation), first_issue),
-                report,
-            });
-            self.operation_report = None;
-            self.report_open = show_report;
-            self.report_copied = false;
-            cam.set_message(message);
-            return;
-        };
+        let details = outcome
+            .details
+            .parallel()
+            .expect("Resultado de estrategia soportada");
         let message = format!(
             "{} pasadas, {} puntos por pasada, {} contactos. {}. Aproximacion Z={:.3}, despeje Z={:.3}. Validacion: {}.{}",
             details.lines_count,
@@ -241,7 +198,6 @@ impl CamPanel {
                     .cloned()
                     .ok_or("No hay resumen para esta operacion")?,
             ),
-            StrategyResultDetails::Roughing(details) => CamReportDetails::Roughing(details.clone()),
         };
         let first_issue = outcome
             .validation
@@ -291,37 +247,6 @@ impl CamPanel {
                             ui.push_id(i, |ui| {
                                 let r = match &entry.report {
                                     CamReportDetails::Parallel(r) => r,
-                                    CamReportDetails::Roughing(r) => {
-                                        ui.strong(entry.operation.as_str());
-                                        ui.heading(format!("{:.2} s", r.elapsed_seconds));
-                                        ui.label(format!(
-                                            "Motor: {}",
-                                            if r.geometry_step_mm.is_some() {
-                                                "Z-grid"
-                                            } else {
-                                                "BVH"
-                                            }
-                                        ));
-                                        ui.label(format!(
-                                            "Tramos interiores omitidos: {}",
-                                            r.skipped_interior
-                                        ));
-                                        if let Some(d) = &r.contour_preview {
-                                            ui.colored_label(ui.visuals().warn_fg_color, "Contornos experimental: NC y simulacion no habilitados");
-                                            ui.label(format!("Grupos aceptados: {} · rechazados: {}", d.accepted_batches, d.rejected_batches));
-                                            ui.label(format!("Contornos sin resolver: {}", d.unresolved_nodes));
-                                            ui.collapsing("Material pendiente estimado por nivel (mm²)", |ui| {
-                                                for &(z, area) in &d.pending_by_z {
-                                                    ui.label(format!("Z={z:.3} mm: {area:.3} mm²"));
-                                                }
-                                            });
-                                        }
-                                        ui.label(entry.validation.as_str());
-                                        ui.collapsing("Detalles técnicos", |ui| {
-                                            ui.monospace(entry.full_text());
-                                        });
-                                        return;
-                                    }
                                 };
                                 let t = &r.timings;
                                 ui.strong(entry.operation.as_str());
@@ -902,6 +827,7 @@ mod library_sync_tests {
                 linked: PlannedToolpath::default(),
                 validation: ValidationReport::default(),
                 conditions: CuttingConditions::default(),
+                export_policy: crate::cam_results::NcExportPolicy::Allowed,
                 details: StrategyResultDetails::Parallel(ParallelResultDetails {
                     calculation_report: None,
                     toolpath: Toolpath::default(),
@@ -983,6 +909,7 @@ mod validation_integration_tests {
             linked,
             validation,
             conditions: CuttingConditions::default(),
+            export_policy: crate::cam_results::NcExportPolicy::Allowed,
             details: StrategyResultDetails::Parallel(ParallelResultDetails {
                 calculation_report: None,
                 toolpath,
@@ -1197,21 +1124,13 @@ mod validation_integration_tests {
 
     #[test]
     fn experimental_result_can_simulate_but_cannot_export() {
+        use crate::cam_results::NcExportPolicy;
         use crate::cam_results::NcPurpose;
-        use crate::strategies::roughing::result::{ContourPreviewReport, RoughingResultDetails};
         let (_project, _library, _tool_id, index, stl_path, provenance) =
             super::library_sync_tests::fixture();
         let experimental = |with_cuts| {
             let mut result = test_outcome(with_cuts);
-            result.details = StrategyResultDetails::Roughing(RoughingResultDetails {
-                geometry_step_mm: None,
-                skipped_interior: 0,
-                elapsed_seconds: 0.0,
-                phase_seconds: [0.0; 5],
-                queries: 0,
-                row_levels: 0,
-                contour_preview: Some(ContourPreviewReport::default()),
-            });
+            result.export_policy = NcExportPolicy::SimulationOnly;
             result
         };
         let mut results = CamResults::default();

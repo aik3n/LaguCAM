@@ -1,6 +1,5 @@
 //! Operaciones CAM: definiciones persistentes, independientes del visor y de OpenGL.
 pub use crate::strategies::parallel::params::ParallelTestParameters;
-use crate::strategies::roughing::params::RoughingParameters;
 use crate::tools::model::ToolId;
 use cam_libre_visor::cam_contract::CuttingConditions;
 #[cfg(test)]
@@ -274,28 +273,11 @@ impl OperationArea {
         xy.validate()?;
         Ok(Some(xy))
     }
-    pub(crate) fn roughing_depth(self, project: &super::Project) -> Result<f64, String> {
-        if matches!(self, Self::Legacy { z: None, .. }) {
-            return Err("Define el area Z del desbaste".into());
-        }
-        let b = self.model_bounds(project)?;
-        let (stock, _) = Self::references(project)?;
-        let max = stock.max().ok_or("Bruto invalido")?;
-        // Las entradas siguen usando el bruto real, no un bruto ficticio recortado.
-        if b.min[..2] != stock.min[..2] || b.max[..2] != max[..2] {
-            return Err("El desbaste actual requiere el bruto completo en XY".into());
-        }
-        if b.max[2] != max[2] || b.min[2] < stock.min[2] || b.min[2] >= max[2] {
-            return Err("El desbaste actual debe comenzar en la cara superior del bruto y terminar dentro de el".into());
-        }
-        Ok(max[2] - b.min[2])
-    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum OperationKind {
     Placeholder,
     ParallelTest(ParallelTestParameters),
-    Roughing(RoughingParameters),
 }
 
 impl OperationKind {
@@ -303,7 +285,6 @@ impl OperationKind {
         match self {
             Self::Placeholder => Ok(()),
             Self::ParallelTest(params) => params.validate(),
-            Self::Roughing(params) => params.validate(),
         }
     }
 
@@ -311,7 +292,6 @@ impl OperationKind {
         match self {
             Self::Placeholder => Ok(()),
             Self::ParallelTest(params) => params.validate_with_clearance(clearance_mm),
-            Self::Roughing(params) => params.validate_with_clearance(clearance_mm),
         }
     }
     /// Los limites no soportados pueden guardarse, pero no calcularse.
@@ -324,7 +304,6 @@ impl OperationKind {
         match self {
             Self::Placeholder => Ok(()),
             Self::ParallelTest(_) => area.parallel_xy(project).map(|_| ()),
-            Self::Roughing(_) => area.roughing_depth(project).map(|_| ()),
         }
     }
 }
@@ -600,18 +579,12 @@ mod operation_area_tests {
                 .get("area_xy")
                 .is_none()
         );
-        assert!(
-            serde_json::to_value(RoughingParameters::default())
-                .unwrap()
-                .get("depth_mm")
-                .is_none()
-        );
         let mut ops = Operations::default();
         let i = ops.add_new().unwrap();
         assert_eq!(ops.items[i].area, OperationArea::Stock);
         ops.items[i].area = area;
         ops.items[i].kind = OperationKind::ParallelTest(Default::default());
-        ops.items[i].kind = OperationKind::Roughing(Default::default());
+        ops.items[i].kind = OperationKind::Placeholder;
         assert_eq!(ops.items[i].area, area);
     }
 
@@ -670,25 +643,17 @@ mod operation_area_tests {
         let project = fixture();
         let stock = OperationArea::Stock;
         let parallel = OperationKind::ParallelTest(Default::default());
-        let roughing = OperationKind::Roughing(Default::default());
         assert!(
             parallel
                 .validate_area_for_calculation(stock, &project)
                 .is_ok()
         );
-        assert!(
-            roughing
-                .validate_area_for_calculation(stock, &project)
-                .is_ok()
-        );
-        assert_eq!(stock.roughing_depth(&project).unwrap(), 20.);
         let area = OperationArea::Custom {
             bounds: AreaBounds {
                 min: [0., 0., -6.],
                 max: [100., 50., 0.],
             },
         };
-        assert_eq!(area.roughing_depth(&project).unwrap(), 6.);
         assert!(
             parallel
                 .validate_area_for_calculation(area, &project)
@@ -705,30 +670,6 @@ mod operation_area_tests {
                 .validate_area_for_calculation(partial, &project)
                 .is_ok()
         );
-        assert!(
-            roughing
-                .validate_area_for_calculation(partial, &project)
-                .is_err()
-        );
-        let lower_start = OperationArea::Custom {
-            bounds: AreaBounds {
-                min: [0., 0., -20.],
-                max: [100., 50., -1.],
-            },
-        };
-        assert!(
-            roughing
-                .validate_area_for_calculation(lower_start, &project)
-                .is_err()
-        );
-        let legacy = OperationArea::Legacy {
-            xy: None,
-            z: Some(AreaZ {
-                top_depth_mm: 0.,
-                bottom_depth_mm: 7.,
-            }),
-        };
-        assert_eq!(legacy.roughing_depth(&project).unwrap(), 7.);
     }
 }
 
@@ -775,16 +716,16 @@ mod allowance_tests {
 
     #[test]
     fn allowance_is_independent_and_survives_serialization() {
-        let mut roughing = ParallelTestParameters::default();
+        let mut with_allowance = ParallelTestParameters::default();
         let finishing = ParallelTestParameters::default();
-        roughing.allowance_mm = 3.25;
-        let json = serde_json::to_string(&roughing).unwrap();
+        with_allowance.allowance_mm = 3.25;
+        let json = serde_json::to_string(&with_allowance).unwrap();
         assert_eq!(
             serde_json::from_str::<ParallelTestParameters>(&json).unwrap(),
-            roughing
+            with_allowance
         );
         assert_eq!(finishing.allowance_mm, 0.0);
-        assert_eq!(roughing.validate(), Ok(()));
+        assert_eq!(with_allowance.validate(), Ok(()));
     }
 
     #[test]
@@ -964,7 +905,7 @@ impl Operations {
 impl Operation {
     pub(crate) fn information(
         &self,
-        project: &super::Project,
+        _project: &super::Project,
         length: &dyn Fn(f64) -> String,
     ) -> String {
         use std::fmt::Write as _;
@@ -1003,25 +944,6 @@ impl Operation {
                     length(p.longitudinal),
                     if p.along_x { "X" } else { "Y" }
                 );
-            }
-            OperationKind::Roughing(p) => {
-                let _ = writeln!(
-                    text,
-                    "Estrategia: Desbaste por niveles Z\nPaso lateral: {}\nPaso longitudinal: {}\nProfundidad por capa: {}",
-                    length(p.stepover),
-                    length(p.longitudinal),
-                    length(p.stepdown)
-                );
-                if let Ok(b) = self.area.work_bounds(project) {
-                    let _ = writeln!(
-                        text,
-                        "Profundidad total del área: {}",
-                        length(b.max[2] - b.min[2])
-                    );
-                }
-                if p.algorithm.is_legacy() {
-                    let _ = writeln!(text, "Dirección: {}", if p.along_x { "X" } else { "Y" });
-                }
             }
         }
         text

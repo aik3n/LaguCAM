@@ -4,78 +4,9 @@ use super::operations::{
     AreaXY, AreaZ, Operation, OperationArea, OperationKind, OperationStatus, nc_tool_number_valid,
 };
 use crate::strategies::parallel::params::SavedParallelParameters;
-use crate::strategies::roughing::params::{
-    ContourParameters, RoughingAlgorithm, RoughingParameters,
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SavedRoughing {
-    parameters: SavedRoughingParameters,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cutting_feed_mm_min: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    spindle_rpm: Option<f64>,
-}
 use crate::tools::model::{ToolId, validate_tool_id};
 use cam_libre_visor::cam_contract::CuttingConditions;
-use cam_libre_visor::toolpath::RasterPattern;
 use serde::{Deserialize, Serialize};
-
-/// Adaptador de disco: depth_mm anterior se lee, pero nunca pertenece a la estrategia viva.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SavedRoughingParameters {
-    stepover: f64,
-    longitudinal: f64,
-    stepdown: f64,
-    allowance_mm: f64,
-    lateral_gap_mm: f64,
-    approach_mm: f64,
-    along_x: bool,
-    pass_pattern: RasterPattern,
-    #[serde(default, skip_serializing_if = "RoughingAlgorithm::is_legacy")]
-    algorithm: RoughingAlgorithm,
-    #[serde(default, skip_serializing_if = "ContourParameters::is_default")]
-    contours: ContourParameters,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    depth_mm: Option<f64>,
-}
-
-impl From<RoughingParameters> for SavedRoughingParameters {
-    fn from(p: RoughingParameters) -> Self {
-        Self {
-            stepover: p.stepover,
-            longitudinal: p.longitudinal,
-            stepdown: p.stepdown,
-            allowance_mm: p.allowance_mm,
-            lateral_gap_mm: p.lateral_gap_mm,
-            approach_mm: p.approach_mm,
-            along_x: p.along_x,
-            pass_pattern: p.pass_pattern,
-            algorithm: p.algorithm,
-            contours: p.contours,
-            depth_mm: None,
-        }
-    }
-}
-
-impl SavedRoughingParameters {
-    fn parameters(self) -> RoughingParameters {
-        RoughingParameters {
-            stepover: self.stepover,
-            longitudinal: self.longitudinal,
-            stepdown: self.stepdown,
-            allowance_mm: self.allowance_mm,
-            lateral_gap_mm: self.lateral_gap_mm,
-            approach_mm: self.approach_mm,
-            along_x: self.along_x,
-            pass_pattern: self.pass_pattern,
-            algorithm: self.algorithm,
-            contours: self.contours,
-        }
-    }
-}
 
 fn operation_active_default() -> bool {
     true
@@ -127,27 +58,15 @@ pub struct SavedOperation {
     pub toolpath_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_test: Option<SavedParallelParameters>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub roughing: Option<SavedRoughing>,
 }
 
 impl SavedOperation {
     pub(super) fn capture(op: &Operation) -> Self {
-        let (kind, parallel_test, roughing) = match &op.kind {
-            OperationKind::Placeholder => ("placeholder", None, None),
+        let (kind, parallel_test) = match &op.kind {
+            OperationKind::Placeholder => ("placeholder", None),
             OperationKind::ParallelTest(params) => (
                 "parallel_test",
                 Some(SavedParallelParameters::from_parts(*params, op.conditions)),
-                None,
-            ),
-            OperationKind::Roughing(params) => (
-                "roughing",
-                None,
-                Some(SavedRoughing {
-                    parameters: (*params).into(),
-                    cutting_feed_mm_min: op.conditions.feed_mm_min,
-                    spindle_rpm: op.conditions.spindle_rpm,
-                }),
             ),
         };
         let status = if matches!(&op.kind, OperationKind::Placeholder) {
@@ -174,20 +93,14 @@ impl SavedOperation {
             tool_number: op.tool_number,
             toolpath_id: op.toolpath_id,
             parallel_test,
-            roughing,
         }
     }
 
     // No deducir la estrategia por la mera presencia de un bloque de parametros.
     fn decoded_kind(&self) -> Result<OperationKind, String> {
-        match (self.kind.as_str(), self.parallel_test, self.roughing) {
-            ("placeholder", None, None) => Ok(OperationKind::Placeholder),
-            ("parallel_test", Some(params), None) => {
-                Ok(OperationKind::ParallelTest(params.parameters()))
-            }
-            ("roughing", None, Some(params)) => {
-                Ok(OperationKind::Roughing(params.parameters.parameters()))
-            }
+        match (self.kind.as_str(), self.parallel_test) {
+            ("placeholder", None) => Ok(OperationKind::Placeholder),
+            ("parallel_test", Some(params)) => Ok(OperationKind::ParallelTest(params.parameters())),
             _ => Err("Tipo o parametros de operacion incompatibles".into()),
         }
     }
@@ -195,15 +108,8 @@ impl SavedOperation {
     /// Migracion de proyectos v3 y del area comun anterior. No pierde cotas ni mezcla formatos contradictorios.
     fn decoded_area(&self) -> Result<OperationArea, String> {
         let xy = self.parallel_test.and_then(|p| p.area_xy);
-        let z = self
-            .roughing
-            .and_then(|p| p.parameters.depth_mm)
-            .map(|d| AreaZ {
-                top_depth_mm: 0.,
-                bottom_depth_mm: d,
-            });
         let legacy = |xy: Option<AreaXY>, z: Option<AreaZ>| {
-            if xy.is_some() || z.is_some() || self.kind == "roughing" {
+            if xy.is_some() || z.is_some() {
                 OperationArea::Legacy { xy, z }
             } else if self.kind == "parallel_test" {
                 OperationArea::Model
@@ -212,15 +118,15 @@ impl SavedOperation {
             }
         };
         let area = match self.area {
-            None => legacy(xy, z),
+            None => legacy(xy, None),
             Some(SavedArea::Legacy(old)) => {
-                if (xy.is_some() && old.xy != xy) || (z.is_some() && old.z != z) {
+                if xy.is_some() && old.xy != xy {
                     return Err("Area comun y limites legados contradictorios".into());
                 }
                 legacy(old.xy, old.z)
             }
             Some(SavedArea::Current(area)) => {
-                if xy.is_some() || z.is_some() {
+                if xy.is_some() {
                     return Err("Area comun y limites legados simultaneos".into());
                 }
                 area
@@ -231,12 +137,6 @@ impl SavedOperation {
     }
 
     fn decoded_conditions(&self) -> CuttingConditions {
-        if let Some(p) = self.roughing {
-            return CuttingConditions {
-                feed_mm_min: p.cutting_feed_mm_min,
-                spindle_rpm: p.spindle_rpm,
-            };
-        }
         self.parallel_test.map_or_else(
             CuttingConditions::default,
             SavedParallelParameters::conditions,
@@ -306,7 +206,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn migrates_legacy_xy_and_roughing_depth_to_common_area() {
+    fn migrates_legacy_parallel_xy_to_common_area() {
         let mut ops = crate::project::operations::Operations::default();
         let i = ops.add_new().unwrap();
         let op = &mut ops.items[i];
@@ -326,36 +226,13 @@ mod tests {
         let new_wire = serde_json::to_value(SavedOperation::capture(&restored)).unwrap();
         assert!(new_wire["parallel_test"].get("area_xy").is_none());
         assert_eq!(new_wire["area"]["xy"]["x_max"], json!(9.));
-        op.kind = OperationKind::Roughing(Default::default());
-        let mut wire = serde_json::to_value(SavedOperation::capture(op)).unwrap();
-        wire.as_object_mut().unwrap().remove("area");
-        wire["roughing"]["parameters"]["depth_mm"] = json!(17.5);
-        let saved: SavedOperation = serde_json::from_value(wire.clone()).unwrap();
-        let restored = saved.restore().unwrap();
-        assert_eq!(
-            restored.area,
-            OperationArea::Legacy {
-                xy: None,
-                z: Some(AreaZ {
-                    top_depth_mm: 0.,
-                    bottom_depth_mm: 17.5
-                })
-            }
-        );
-        let new_wire = serde_json::to_value(SavedOperation::capture(&restored)).unwrap();
-        assert!(new_wire["roughing"]["parameters"].get("depth_mm").is_none());
-        assert_eq!(new_wire["area"]["z"]["bottom_depth_mm"], json!(17.5));
-        wire["area"] = json!({"z":{"top_depth_mm":0.,"bottom_depth_mm":5.}});
-        let conflicting: SavedOperation = serde_json::from_value(wire).unwrap();
-        assert!(conflicting.validate(10.).is_err());
-        assert!(conflicting.restore().is_err());
     }
 
     #[test]
     fn common_area_from_previous_version_keeps_both_z_limits() {
         let mut ops = crate::project::operations::Operations::default();
         let i = ops.add_new().unwrap();
-        ops.items[i].kind = OperationKind::Roughing(Default::default());
+        ops.items[i].kind = OperationKind::Placeholder;
         let mut wire = serde_json::to_value(SavedOperation::capture(&ops.items[i])).unwrap();
         wire["area"] = json!({"z":{"top_depth_mm":2.,"bottom_depth_mm":15.}});
         let saved: SavedOperation = serde_json::from_value(wire).unwrap();
@@ -380,58 +257,22 @@ mod tests {
     }
 
     #[test]
-    fn contour_parameters_roundtrip_and_legacy_defaults() {
-        use crate::strategies::roughing::params::{DirectEntryPolicy, ProgressiveEntry};
-        let mut ops = crate::project::operations::Operations::default();
-        let i = ops.add_new().unwrap();
-        let mut p = RoughingParameters::default();
-        ops.items[i].kind = OperationKind::Roughing(p);
-        let legacy = serde_json::to_value(SavedOperation::capture(&ops.items[i])).unwrap();
-        assert!(legacy["roughing"]["parameters"].get("algorithm").is_none());
-        let old: SavedOperation = serde_json::from_value(legacy).unwrap();
-        assert_eq!(old.restore().unwrap().kind, OperationKind::Roughing(p));
-        p.algorithm = RoughingAlgorithm::Contours;
-        p.contours.direct = DirectEntryPolicy::OnlyIfNecessary;
-        p.contours.direct_feed_percent = Some(25.0);
-        p.contours.progressive = ProgressiveEntry::Ramp;
-        p.contours.ramp_travel_mm = Some(4.0);
-        p.contours.ramp_pitch_mm = Some(0.5);
-        ops.items[i].kind = OperationKind::Roughing(p);
-        let saved = SavedOperation::capture(&ops.items[i]);
-        saved.validate(10.0).unwrap();
-        let wire = serde_json::to_value(saved).unwrap();
-        let decoded: SavedOperation = serde_json::from_value(wire).unwrap();
-        assert_eq!(decoded.restore().unwrap().kind, OperationKind::Roughing(p));
-    }
-
-    #[test]
-    fn roughing_roundtrip_and_reject_mixed_payload() {
-        let mut ops = crate::project::operations::Operations::default();
-        let i = ops.add_new().unwrap();
-        let op = &mut ops.items[i];
-        op.kind = OperationKind::Roughing(Default::default());
-        op.area = OperationArea::Stock;
-        op.conditions.feed_mm_min = Some(1234.0);
-        op.status = OperationStatus::Ready;
-        let mut saved = SavedOperation::capture(op);
-        saved.validate(10.0).unwrap();
-        assert!(saved.validate(2.0).is_err());
-        let wire = serde_json::to_value(&saved).unwrap();
-        assert!(wire.get("parallel_test").is_none());
-        let decoded: SavedOperation = serde_json::from_value(wire).unwrap();
-        let restored = decoded.restore().unwrap();
-        assert_eq!(restored.kind, op.kind);
-        assert_eq!(restored.area, op.area);
-        assert_eq!(restored.conditions, op.conditions);
-        assert_eq!(restored.status, OperationStatus::NotCalculated);
-        saved.parallel_test = Some(SavedParallelParameters::from_parts(
-            Default::default(),
-            Default::default(),
-        ));
+    fn removed_strategy_payload_is_rejected_without_migration() {
+        let mut wire = json!({
+            "name": "Operacion retirada", "kind": "roughing",
+            "status": "not_calculated", "tool_id": null, "toolpath_id": null
+        });
+        let saved: SavedOperation = serde_json::from_value(wire.clone()).unwrap();
         assert!(saved.validate(10.0).is_err());
-        saved.parallel_test = None;
-        saved.roughing = None;
         assert!(saved.restore().is_err());
+
+        // El bloque retirado es un campo desconocido; tampoco se acepta mezclado
+        // con una estrategia soportada, ni siquiera cuando su valor es null.
+        wire["roughing"] = json!({"parameters": {"stepdown": 2.0}});
+        assert!(serde_json::from_value::<SavedOperation>(wire.clone()).is_err());
+        wire["kind"] = json!("placeholder");
+        wire["roughing"] = json!(null);
+        assert!(serde_json::from_value::<SavedOperation>(wire).is_err());
     }
 
     #[test]
