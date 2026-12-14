@@ -16,6 +16,9 @@ pub mod passes;
 #[path = "material.rs"]
 pub mod material;
 
+#[path = "planning.rs"]
+pub mod planning;
+
 // Margen horizontal numerico adicional, no tolerancia de mecanizado.
 const XY_GUARD_MM: f64 = 1e-6;
 
@@ -1083,6 +1086,59 @@ mod tests {
                     .is_err()
             );
             assert_eq!(material.areas(), before);
+        }
+        let plan = g
+            .plan_passes(
+                passes::PassParameters {
+                    axis: passes::PassAxis::X,
+                    max_step_percent: 50.0,
+                    boundary_resolution_mm: 0.025,
+                },
+                passes::PassLimits {
+                    max_rows: 100,
+                    max_queries: 100_000,
+                    max_edges: 10_000,
+                },
+                material::MaterialParameters {
+                    cell_mm: 0.25,
+                    load_sample_mm: 0.5,
+                    boundary_resolution_mm: 0.001,
+                },
+                material::MaterialLimits {
+                    max_cells: 100_000,
+                    max_cell_visits: 1_000_000,
+                    max_samples: 1_000,
+                    max_geometry_queries: 100_000,
+                    max_saved_segments: 1_000,
+                },
+                planning::PassSense::Bidirectional,
+                planning::PlanningLimits {
+                    max_intervals: 100,
+                    max_previews: 2_000,
+                },
+                &cancel,
+            )
+            .unwrap();
+        let expected = graph
+            .rows
+            .iter()
+            .flat_map(|row| &row.intervals)
+            .filter(|i| i.possible_cut)
+            .count();
+        assert_eq!(plan.passes.len(), expected);
+        assert!(plan.previews >= expected);
+        assert!(plan.hypothetical_remaining.estimate_mm2 < plan.initial_material.estimate_mm2);
+        assert!(plan.passes.iter().any(|p| p.anticipated.is_some()));
+        for p in &plan.passes {
+            let row = &graph.rows[p.pass.id[0]];
+            let interval = &row.intervals[p.pass.id[1]];
+            let [lo, hi] = interval.along_mm;
+            let points = if p.pass.reverse {
+                [[hi, row.across_mm], [lo, row.across_mm]]
+            } else {
+                [[lo, row.across_mm], [hi, row.across_mm]]
+            };
+            assert_eq!(p.points, points);
         }
         cancel.store(true, Ordering::Relaxed);
         assert!(g.classify_center([10.0; 2], &cancel).is_err());

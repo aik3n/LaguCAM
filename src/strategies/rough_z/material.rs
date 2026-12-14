@@ -434,9 +434,26 @@ impl Grid {
         start: PathStart,
         commit: bool,
         cancel: &AtomicBool,
+        classify: impl FnMut([f64; 2], [f64; 2]) -> Result<CenterClass, String>,
+    ) -> Result<SweepReport, String> {
+        self.evaluate_inner(points, start, commit, false, cancel, classify)
+    }
+
+    // La anticipacion de dos pasadas usa un unico diario transaccional.
+    // La discontinuidad se interpreta como entrada hipotetica, no un corte.
+    fn evaluate_inner(
+        &mut self,
+        points: &[[f64; 2]],
+        start: PathStart,
+        commit: bool,
+        independent_pair: bool,
+        cancel: &AtomicBool,
         mut classify: impl FnMut([f64; 2], [f64; 2]) -> Result<CenterClass, String>,
     ) -> Result<SweepReport, String> {
         check_cancel(cancel)?;
+        if independent_pair && (commit || start != PathStart::AssumeEntry || points.len() != 4) {
+            return Err("Anticipacion discontinua invalida".into());
+        }
         let Some(&first) = points.first() else {
             return Err("Recorrido vacio".into());
         };
@@ -472,10 +489,27 @@ impl Grid {
                 }
             }
             let mut total = entry;
-            for pair in points.windows(2) {
+            for (index, pair) in points.windows(2).enumerate() {
                 check_cancel(cancel)?;
                 let a = pair[0];
                 let b = pair[1];
+                if independent_pair && index == 1 {
+                    // No barrer a->b: el acceso a la segunda pasada aun no
+                    // existe. Solo contabilizar el disco bajo esa hipotesis.
+                    certify(
+                        b,
+                        b,
+                        self.params,
+                        self.limits,
+                        &mut tx.queries,
+                        cancel,
+                        &mut classify,
+                    )?;
+                    let removed = self.sweep(b, b, &mut tx, false, cancel)?;
+                    entry += removed;
+                    total += removed;
+                    continue;
+                }
                 let c = Capsule::new(a, b, self.radius, self.scale())?;
                 if c.length == 0.0 {
                     continue;
@@ -682,6 +716,25 @@ impl LevelMaterial<'_, '_> {
         })
     }
 
+    /// Dos pasadas hipoteticas independientes, con material actualizado entre
+    /// ellas y restauracion al terminar. No se mecaniza el hueco entre ambas.
+    pub(super) fn preview_independent_pair(
+        &mut self,
+        first: [[f64; 2]; 2],
+        second: [[f64; 2]; 2],
+        cancel: &AtomicBool,
+    ) -> Result<SweepReport, String> {
+        let geometry = &mut self.geometry;
+        self.grid.evaluate_inner(
+            &[first[0], first[1], second[0], second[1]],
+            PathStart::AssumeEntry,
+            false,
+            true,
+            cancel,
+            |a, b| geometry.classify_segment_envelope(a, b, cancel),
+        )
+    }
+
     /// Confirma exclusivamente material interno de planificacion. El acceso
     /// inicial y los movimientos XYZ deben validarse en etapas posteriores.
     pub fn commit_path(
@@ -808,6 +861,67 @@ mod tests {
             close(s.load_ratio, 0.5);
         }
         close(g.areas.estimate_mm2, 340.0);
+    }
+
+    #[test]
+    fn rough_z_material_independent_pair_without_bridge() {
+        let cancel = AtomicBool::new(false);
+        let mut g = grid(inputs(), params(), limits(), &cancel);
+        let before = g.cells.clone();
+        let areas = g.areas;
+        for (y, expected) in [(6.0, 60.0), (10.0, 80.0)] {
+            let first = [[-2.0, 5.0], [22.0, 5.0]];
+            let second = [[-2.0, y], [22.0, y]];
+            let points = [first[0], first[1], second[0], second[1]];
+            let preview = g
+                .evaluate_inner(&points, PathStart::AssumeEntry, false, true, &cancel, free)
+                .unwrap();
+            close(preview.removed_estimate_mm2, expected);
+            close(preview.entry_estimate_mm2, 0.0);
+            assert_eq!(preview.samples.len(), 96);
+            assert_eq!(g.cells, before);
+            assert_eq!(g.areas, areas);
+            assert_eq!(g.position, None);
+            assert!(g.sweeps.is_empty());
+            let mut reference = grid(inputs(), params(), limits(), &cancel);
+            let a = reference
+                .evaluate(&first, PathStart::AssumeEntry, true, &cancel, free)
+                .unwrap();
+            let b = reference
+                .evaluate(&second, PathStart::AssumeEntry, true, &cancel, free)
+                .unwrap();
+            close(
+                preview.removed_estimate_mm2,
+                a.removed_estimate_mm2 + b.removed_estimate_mm2,
+            );
+            close(preview.remaining_possible_mm2, b.remaining_possible_mm2);
+            assert!(
+                g.evaluate_inner(&points, PathStart::AssumeEntry, true, true, &cancel, free)
+                    .is_err()
+            );
+            // Fallo al certificar la segunda entrada: revertir tambien la primera.
+            assert!(
+                g.evaluate_inner(
+                    &points,
+                    PathStart::AssumeEntry,
+                    false,
+                    true,
+                    &cancel,
+                    |a, b| {
+                        if a == second[0] && b == second[0] {
+                            Err("Fallo de prueba".into())
+                        } else {
+                            free(a, b)
+                        }
+                    }
+                )
+                .is_err()
+            );
+            assert_eq!(g.cells, before);
+            assert_eq!(g.areas, areas);
+            assert_eq!(g.position, None);
+            assert!(g.sweeps.is_empty());
+        }
     }
 
     #[test]
