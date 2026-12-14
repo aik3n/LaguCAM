@@ -662,6 +662,50 @@ fn choose_entry_impl(
                     }
                 }
             }
+            // Como entryPlan del laboratorio: si ambos centros tangentes al
+            // extremo fallan, probar puntos interiores del mismo intervalo.
+            // No cambiar el radio ni el descenso configurados; no introducir
+            // alternativas de penetracion que el usuario no haya seleccionado.
+            let length = distance(end, p[1]);
+            let max_shift = length.min(2.0 * radius_mm + 2.0);
+            let step = 0.25;
+            let n = bounded_count((max_shift / step).ceil().max(1.0), s.limits.max_candidates)?;
+            for i in 1..=n {
+                check_cancel(cancel)?;
+                let d = (step * i as f64).min(max_shift);
+                let q = if d == length { p[1] } else { add(end, h, d) };
+                if q == end {
+                    continue;
+                }
+                // El acceso de retorno es corte a nivel y debe estar
+                // certificado en geometria y cota axial, igual que la helice.
+                candidate(s, budget, cancel)?;
+                if !certify(domain, q, end, s, budget, cancel)? {
+                    continue;
+                }
+                for sign in [1.0, -1.0] {
+                    candidate(s, budget, cancel)?;
+                    if let Some(mut path) = helix(
+                        q,
+                        [-h[0], -h[1]],
+                        sign,
+                        radius_mm,
+                        max_drop_per_turn_mm,
+                        chord_error_mm,
+                        s,
+                        cancel,
+                    )? {
+                        // finish_entry de helix ya marca la transicion XYZ/XY
+                        // en q. El tramo q -> end se incorpora a level_start;
+                        // la inversion al iniciar la pasada exige otra parada.
+                        point(&mut path, xyz(end, s.context.z), s)?;
+                        let path = finish_entry(path, end, s)?;
+                        if entry_certified(&path, domain, s, budget, cancel)? {
+                            return Ok(Some(path));
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(None)
@@ -1566,6 +1610,83 @@ mod tests {
                 assert!(1.0 - distance(mid, center) <= 0.005 + 1e-10);
             }
         }
+    }
+    #[test]
+    fn rough_z_entries_helix_searches_inside_pass_and_commits_only_level() {
+        let s = settings(
+            EntryFallback::Helix {
+                radius_mm: 1.0,
+                max_drop_per_turn_mm: 2.0,
+                chord_error_mm: 0.005,
+            },
+            false,
+        );
+        let cancel = AtomicBool::new(false);
+        // Ambos sentidos X: la banda protegida impide los dos centros
+        // originales; hay espacio en el interior del intervalo.
+        for p in [[[10.6, 3.0], [18.0, 3.0]], [[9.4, 3.0], [2.0, 3.0]]] {
+            let mut o = Oracle::new();
+            o.obstruct = true;
+            let out = replay(linked(vec![(p, None)]), &mut o, s, 0.5, &cancel).unwrap();
+            assert!(out.deferred.is_empty());
+            assert_eq!(out.passes.len(), 1);
+            let e = out.passes[0].entry.as_ref().unwrap();
+            assert_eq!(e.kind, EntryKind::Helix);
+            assert_eq!(e.points.last(), Some(&xyz(p[0], 4.0)));
+            assert_eq!(e.level_start + 2, e.points.len());
+            let q = xy(e.points[e.level_start]);
+            assert_eq!(xy(e.points[0]), q);
+            assert!(distance(q, p[0]) >= 0.75);
+            assert!(distance(q, p[0]) < distance(p[1], p[0]));
+            assert!(e.stop_at.contains(&e.level_start));
+            assert!(e.stop_at.contains(&(e.points.len() - 1)));
+            assert!(
+                e.points[..=e.level_start]
+                    .windows(2)
+                    .all(|p| p[0][2] > p[1][2])
+            );
+            assert_eq!(
+                o.commits,
+                vec![(vec![q, p[0], p[1]], PathStart::AssumeEntry)]
+            );
+            assert!(entry_certified(e, &mut o, s, &mut Budget::default(), &cancel).unwrap());
+        }
+        // La misma busqueda respeta una banda que supera el limite axial.
+        let mut o = Oracle::new();
+        o.high = true;
+        let p = [[6.6, 3.0], [14.0, 3.0]];
+        let e = choose(p, s, &mut o).unwrap();
+        assert_eq!(e.kind, EntryKind::Helix);
+        assert_eq!(e.points.last(), Some(&xyz(p[0], 4.0)));
+        assert!(xy(e.points[e.level_start])[0] > p[0][0]);
+        assert!(entry_certified(&e, &mut o, s, &mut Budget::default(), &cancel).unwrap());
+        assert!(o.commits.is_empty());
+    }
+    #[test]
+    fn rough_z_entries_helix_interior_does_not_escape_interval_or_ignore_barrier() {
+        let s = settings(
+            EntryFallback::Helix {
+                radius_mm: 1.0,
+                max_drop_per_turn_mm: 2.0,
+                chord_error_mm: 0.005,
+            },
+            false,
+        );
+        let mut o = Oracle::new();
+        o.obstruct = true;
+        // Intervalo demasiado corto para alejar el centro de la banda.
+        assert!(choose([[10.6, 3.0], [10.8, 3.0]], s, &mut o).is_none());
+        // No se autoriza el retorno a un extremo dentro de la banda.
+        assert!(choose([[10.0, 3.0], [18.0, 3.0]], s, &mut o).is_none());
+        assert!(
+            choose(
+                [[10.6, 3.0], [18.0, 3.0]],
+                settings(EntryFallback::None, false),
+                &mut o
+            )
+            .is_none()
+        );
+        assert!(o.commits.is_empty());
     }
     #[test]
     fn rough_z_entries_rejected_pass_does_not_seed_following_link() {
