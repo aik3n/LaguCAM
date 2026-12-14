@@ -10,6 +10,9 @@ use cam_libre_visor::cam_inputs::{AreaXY, Bounds};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "passes.rs"]
+pub mod passes;
+
 // Margen horizontal numerico adicional, no tolerancia de mecanizado.
 const XY_GUARD_MM: f64 = 1e-6;
 
@@ -1004,6 +1007,39 @@ mod tests {
             g.classify_cell(area([2.0; 2], [3.0; 2]), &cancel).unwrap(),
             CenterClass::PossibleCut
         );
+        // Los dos extremos son admisibles, pero el segmento cruza la caja STL.
+        for p in [[5.0, 10.0], [17.0, 10.0]] {
+            assert_eq!(
+                g.classify_center(p, &cancel).unwrap(),
+                CenterClass::PossibleCut
+            );
+        }
+        assert_eq!(
+            g.classify_segment_envelope([5.0, 10.0], [17.0, 10.0], &cancel)
+                .unwrap(),
+            CenterClass::ProtectedModel
+        );
+        let graph = g
+            .build_pass_graph(
+                passes::PassParameters {
+                    axis: passes::PassAxis::X,
+                    max_step_percent: 50.0,
+                    boundary_resolution_mm: 0.025,
+                },
+                passes::PassLimits {
+                    max_rows: 100,
+                    max_queries: 100_000,
+                    max_edges: 10_000,
+                },
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(graph.rows.len(), 22);
+        let middle = graph.rows.iter().find(|r| r.across_mm == 9.5).unwrap();
+        assert_eq!(middle.intervals.len(), 2);
+        assert!(middle.intervals[0].along_mm[1] < 7.0);
+        assert!(middle.intervals[1].along_mm[0] > 15.0);
+        assert!(!middle.uncertified.is_empty());
         cancel.store(true, Ordering::Relaxed);
         assert!(g.classify_center([10.0; 2], &cancel).is_err());
     }

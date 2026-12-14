@@ -4,7 +4,7 @@
 
 Incorporar a LaguCAM una operación completa de desbaste de tres ejes sobre STL, desde el material de entrada hasta una trayectoria XYZ validada y su NC. Retirar material accesible respetando el modelo, sobrematerial, montaje, área y profundidad axial; favorecer continuidad, controlar la carga geométrica y reducir desplazamientos improductivos. La continuidad no es obligatoria cuando perjudica la validez o la cobertura. La carga estimada no equivale a fuerza, potencia ni garantía de carga constante.
 
-Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de desarrollo: 0.1.268. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
+Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de desarrollo: 0.1.269. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
 
 ## Requisitos acordados
 
@@ -34,7 +34,7 @@ Reutilizar los datos existentes del proyecto: STL, herramienta, bruto, origen, �
 
 ## Hoja de ruta
 
-La fase 1 dispone de un núcleo aislado en 0.1.268; la compilación, el arranque y la carga de proyecto han sido comunicados como correctos. Las fases 2 a 6 están pendientes. La fase 2 exige superar las pruebas geométricas, arquitectónicas y las regresiones generales de la fase 1. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
+La fase 1 y el núcleo de intervalos de pasada y grafo candidato de la fase 2 están implementados. La validación local de 0.1.269 ha sido comunicada como correcta por el usuario; no se conservan aquí los registros detallados de Cargo. El resto de la fase 2 y las fases 3 a 6 están pendientes. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
 
 | Fase | Entregable | Criterio de aceptación |
 | --- | --- | --- |
@@ -49,9 +49,11 @@ La fase 1 dispone de un núcleo aislado en 0.1.268; la compilación, el arranque
 
 El núcleo `src/strategies/rough_z/geometry.rs` trabaja en mm del modelo transformado, protege la geometría superior mediante consultas de contacto continuo y separa el dominio de centros del material potencialmente presente. Admite bruto original exacto y alturas superiores conservadoras por celda, sin imponer resolución ni consumir estados de simulación NC. Incluye restricciones de montaje, área, sobrematerial y reserva radial. Véase [DESBASTE_Z_GEOMETRIA.md](DESBASTE_Z_GEOMETRIA.md) para las entradas, resultados, tolerancias, límites y pruebas de aceptación. No hay todavía trayectoria, UI ni adaptador CAM de material previo.
 
-### Fase 2 — siguiente tarea
+### Fase 2 — núcleo de un nivel en desarrollo
 
-Tras superar las regresiones de la fase 1, construir intervalos de pasada y conectividad X/Y utilizando la protección geométrica del núcleo. Separar las pruebas conservadoras de espacio libre de la estimación de carga y cobertura. Desarrollar y contrastar el mecanizado de un único nivel con los casos del laboratorio, incluidos material irregular, entradas imposibles y residual accesible. Mantener el aislamiento de la estrategia y no integrar UI, persistencia ni NC en esta fase.
+`src/strategies/rough_z/passes.rs` construye intervalos X/Y mediante envolventes conservadoras de segmentos y subdivisión adaptativa. Conserva los tramos no certificados y distingue presencia potencial de material de tránsito inicial. El grafo conecta intervalos solapados de filas adyacentes como candidatos topológicos, no como movimientos autorizados. La resolución de frontera y los límites de consultas, filas y aristas son parámetros internos; agotar recursos produce error.
+
+Siguiente tarea: material dinámico del nivel, barridos y estimación de carga, separando la evidencia conservadora de espacio libre de las estimaciones de cobertura. Después, planificación de recorridos en ambos sentidos, anticipación, giros y enlaces, entradas, contorneado y residual accesible; contrastar el nivel completo con los casos del laboratorio. No integrar UI, persistencia ni NC en esta fase.
 
 ### Decisiones técnicas y condiciones de avance
 
