@@ -4,7 +4,7 @@
 
 Incorporar a LaguCAM una operación completa de desbaste de tres ejes sobre STL, desde el material de entrada hasta una trayectoria XYZ validada y su NC. Retirar material accesible respetando el modelo, sobrematerial, montaje, área y profundidad axial; favorecer continuidad, controlar la carga geométrica y reducir desplazamientos improductivos. La continuidad no es obligatoria cuando perjudica la validez o la cobertura. La carga estimada no equivale a fuerza, potencia ni garantía de carga constante.
 
-Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de desarrollo: 0.1.273. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
+Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de desarrollo: 0.1.274. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
 
 ## Requisitos acordados
 
@@ -34,7 +34,7 @@ Reutilizar los datos existentes del proyecto: STL, herramienta, bruto, origen, �
 
 ## Hoja de ruta
 
-La fase 1 y los núcleos de intervalos de pasada, grafo candidato, material dinámico, planificación provisional, enlaces tangentes XY y accesos locales de la fase 2 están implementados. La validación local de 0.1.273 ha sido comunicada como correcta por el usuario; no se conservan aquí los registros detallados de Cargo. El resto de la fase 2 y las fases 3 a 6 están pendientes. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
+La fase 1 y los núcleos de intervalos de pasada, grafo candidato, material dinámico, planificación provisional, enlaces tangentes XY, accesos locales, recuperación residual y contorneado complementario de la fase 2 están implementados. La validación local de 0.1.274 ha sido comunicada como correcta por el usuario; no se conservan aquí los registros detallados de Cargo. La validación integral de la fase 2 y las fases 3 a 6 están pendientes. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
 
 | Fase | Entregable | Criterio de aceptación |
 | --- | --- | --- |
@@ -61,7 +61,9 @@ El núcleo `src/strategies/rough_z/geometry.rs` trabaja en mm del modelo transfo
 
 `src/strategies/rough_z/entries.rs` reproduce el plan enlazado desde material inicial fresco y valida accesos locales con descenso en vacío, aproximación lateral preferente y alternativa explícita vertical, rampa o hélice discretizada. Certifica conservadoramente la proyección XY a la Z final y comprueba la profundidad axial frente a las alturas superiores del material inicial. Solo confirma material del nivel desde los puntos a Z final; no estima la carga del descenso ni proyecta su barrido completo a esa cota. Las pasadas no certificadas quedan pendientes y no aportan material retirado ni continuidad. La búsqueda de candidatos es acotada; un rechazo no acredita inaccesibilidad física. Los accesos comienzan de forma independiente a una cota de aproximación; quedan pendientes los traslados entre cadenas, las transiciones multinivel y la aptitud física de la herramienta para penetración.
 
-Siguiente tarea: contorneado complementario y material residual, distinguiendo reserva intencional, residual accesible y zonas sin certificación; después, validación integral del nivel con los casos del laboratorio. No integrar UI, persistencia ni NC en esta fase.
+`src/strategies/rough_z/contours.rs` reproduce el desbaste con accesos locales y mantiene el mismo material nominal para la recuperación residual con una retícula X/Y más fina y el contorneado opcional. El contorno sigue fronteras de celdas de centros certificadas, reduce progresivamente solo la reserva radial y evalúa redondeos y barridos complementarios con accesos certificados; conserva paradas explícitas cuando no procede redondear. El material restante se clasifica por muestras en modelo protegido, banda de reserva, exterior de operación, restricciones de montaje o espacio de trabajo y residual sin resolver. La banda de reserva pendiente con contorneado habilitado no equivale a reserva intencional. No se acredita cobertura exhaustiva, accesibilidad física ni fluidez de todos los contornos.
+
+Siguiente tarea: validación integral del núcleo de un nivel frente a los casos del laboratorio, con auditoría geométrica y axial, cobertura y residual, carga, continuidad, accesos, tiempo y memoria. Resolver las deficiencias reproducibles antes de cerrar la fase 2 y pasar al multinivel. No integrar UI, persistencia ni NC en esta fase.
 
 ### Decisiones técnicas y condiciones de avance
 

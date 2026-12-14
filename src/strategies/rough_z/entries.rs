@@ -93,22 +93,22 @@ pub struct AccessiblePlan {
 }
 
 #[derive(Clone, Copy)]
-struct Context {
-    z: f64,
-    top: f64,
-    radius: f64,
+pub(super) struct Context {
+    pub(super) z: f64,
+    pub(super) top: f64,
+    pub(super) radius: f64,
 }
 #[derive(Clone, Copy)]
-struct Settings {
+pub(super) struct Settings {
     context: Context,
     params: EntryParameters,
     limits: EntryLimits,
     cut_top: f64,
 }
 #[derive(Default)]
-struct Budget {
-    queries: usize,
-    candidates: usize,
+pub(super) struct Budget {
+    pub(super) queries: usize,
+    pub(super) candidates: usize,
 }
 fn positive(x: f64) -> bool {
     x.is_finite() && x > 0.0
@@ -139,7 +139,11 @@ fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), String> {
     Ok(())
 }
 impl Settings {
-    fn new(context: Context, params: EntryParameters, limits: EntryLimits) -> Result<Self, String> {
+    pub(super) fn new(
+        context: Context,
+        params: EntryParameters,
+        limits: EntryLimits,
+    ) -> Result<Self, String> {
         let fallback_ok = match params.fallback {
             EntryFallback::None | EntryFallback::Vertical => true,
             EntryFallback::Ramp {
@@ -189,7 +193,7 @@ impl Settings {
         })
     }
 }
-trait Domain {
+pub(super) trait Domain {
     /// Clasificacion a Z final y ausencia de material por encima de cut_top.
     fn classify(
         &mut self,
@@ -243,7 +247,24 @@ fn query(
     budget.queries += 1;
     domain.classify(a, b, s.cut_top, cancel)
 }
-fn certify(
+/// Misma cota axial y presupuesto que las consultas de acceso por segmento.
+pub(super) fn query_cell(
+    domain: &mut LevelMaterial<'_, '_>,
+    lo: XY,
+    hi: XY,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<(CenterClass, bool), String> {
+    check_cancel(cancel)?;
+    if budget.queries >= s.limits.max_geometry_queries {
+        return Err("Presupuesto geometrico de accesos agotado".into());
+    }
+    budget.queries += 1;
+    domain.classify_access_cell(lo, hi, s.cut_top, cancel)
+}
+
+pub(super) fn certify(
     domain: &mut impl Domain,
     a: XY,
     b: XY,
@@ -471,7 +492,7 @@ fn entry_certified(
     }
     Ok(true)
 }
-fn choose_entry(
+pub(super) fn choose_entry(
     p: [XY; 2],
     domain: &mut impl Domain,
     s: Settings,
@@ -561,7 +582,7 @@ fn choose_entry(
     }
     Ok(None)
 }
-fn replay(
+pub(super) fn replay(
     plan: LinkedPlan,
     domain: &mut impl Domain,
     s: Settings,

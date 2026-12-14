@@ -62,6 +62,32 @@ pub struct MaterialAreas {
     pub possible_mm2: f64,
 }
 
+/// Particion ESTIMADA por centros de las celdas de material que quedan.
+/// No convierte la clasificacion de una muestra en certificado de celda,
+/// ni prueba que el residual fuera del modelo sea fisicamente inaccesible.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ResidualBreakdown {
+    pub protected_estimate_mm2: f64,
+    /// Banda del modelo con reserva original, sin incluir sobrematerial XYZ.
+    /// Si el contorno esta habilitado, es reserva pendiente, no intencional.
+    pub reserve_band_estimate_mm2: f64,
+    pub outside_operation_estimate_mm2: f64,
+    /// Muestras fuera del espacio XY o dentro de la proyeccion de montaje.
+    pub blocked_estimate_mm2: f64,
+    /// Otras muestras: no se acredita acceso ni imposibilidad fisica.
+    pub unresolved_estimate_mm2: f64,
+    pub samples: usize,
+}
+impl ResidualBreakdown {
+    pub fn total_estimate_mm2(&self) -> f64 {
+        self.protected_estimate_mm2
+            + self.reserve_band_estimate_mm2
+            + self.outside_operation_estimate_mm2
+            + self.blocked_estimate_mm2
+            + self.unresolved_estimate_mm2
+    }
+}
+
 struct Grid {
     edges: [Vec<f64>; 2],
     cells: Vec<u8>,
@@ -766,6 +792,141 @@ impl LevelMaterial<'_, '_> {
             .level
             .axial_clear_region(p, extra, cut_top, cancel)?;
         Ok((class, axial_clear))
+    }
+
+    /// Usar envolvente de las cuatro esquinas, incluso con redondeo del centro.
+    pub(super) fn classify_access_cell(
+        &mut self,
+        lo: [f64; 2],
+        hi: [f64; 2],
+        cut_top: f64,
+        cancel: &AtomicBool,
+    ) -> Result<(CenterClass, bool), String> {
+        let (p, extra) = super::cell_envelope(super::AreaXY {
+            x_min: lo[0],
+            x_max: hi[0],
+            y_min: lo[1],
+            y_max: hi[1],
+        })?;
+        let class = self.geometry.classify_region(p, extra, cancel)?;
+        if !matches!(class, CenterClass::PossibleCut | CenterClass::Transit) {
+            return Ok((class, false));
+        }
+        Ok((
+            class,
+            self.geometry
+                .level
+                .axial_clear_region(p, extra, cut_top, cancel)?,
+        ))
+    }
+
+    /// Relajar SOLO la reserva lateral durante un contorno. Restablecerla
+    /// tambien al devolver error; el estado del plan es privado al llamante.
+    pub(super) fn with_radial_reserve<T>(
+        &mut self,
+        reserve: f64,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let saved = self.geometry.level.inputs.radial_reserve_mm;
+        if !reserve.is_finite() || reserve < 0.0 || reserve > saved {
+            return Err("Reserva complementaria invalida".into());
+        }
+        self.geometry.level.inputs.radial_reserve_mm = reserve;
+        let result = f(self);
+        self.geometry.level.inputs.radial_reserve_mm = saved;
+        result
+    }
+
+    /// Muestras del material restante, no centros admisibles de herramienta.
+    /// Usar radio numerico pequeno para clasificar el punto fisico, no D/2.
+    /// Las areas se estiman con las mismas celdas que el barrido nominal.
+    pub(super) fn residual_breakdown(
+        &mut self,
+        max_samples: usize,
+        cancel: &AtomicBool,
+    ) -> Result<ResidualBreakdown, String> {
+        use super::{ContactQuery, CutterGeometry, Rect};
+        let geometry = &mut *self.geometry;
+        let grid = &self.grid;
+        let input = geometry.level.inputs;
+        let mut out = ResidualBreakdown::default();
+        let nx = grid.edges[0].len() - 1;
+        for (index, &flags) in grid.cells.iter().enumerate() {
+            if index % 1024 == 0 {
+                check_cancel(cancel)?;
+            }
+            if flags & ESTIMATE == 0 {
+                continue;
+            }
+            check_cancel(cancel)?;
+            if out.samples >= max_samples {
+                return Err("Presupuesto de muestras de residual agotado".into());
+            }
+            out.samples += 1;
+            let cell = grid.cell(index % nx, index / nx)?;
+            let p = cell.center;
+            let (inside, outside) =
+                geometry
+                    .level
+                    .material
+                    .flags(p, 0.0, input.z_mm, input.operation, cancel)?;
+            if !inside || outside {
+                out.outside_operation_estimate_mm2 += cell.area;
+                continue;
+            }
+            // La muestra no puede estar bajo el disco de un centro autorizado
+            // si ella misma esta fuera del espacio XY o bajo un obstaculo.
+            let mut blocked = !Rect::area(input.workspace).contains_disk(p, 0.0);
+            for (i, &obstacle) in input.obstacles.iter().enumerate() {
+                if i % 4096 == 0 {
+                    check_cancel(cancel)?;
+                }
+                blocked |= obstacle.max[2] >= input.z_mm && Rect::of(obstacle).touches(p, 0.0);
+            }
+            if blocked {
+                out.blocked_estimate_mm2 += cell.area;
+                continue;
+            }
+            let guard = margin(p[0].abs().max(p[1].abs()));
+            let mut protected = |reserve: f64| -> Result<bool, String> {
+                let r = (guard + reserve).next_up();
+                let diameter = 2.0 * r;
+                if !diameter.is_finite()
+                    || !((r + input.allowance_mm) * (r + input.allowance_mm)).is_finite()
+                {
+                    return Err("Consulta de residual fuera de rango".into());
+                }
+                let q = ContactQuery {
+                    x_model: p[0],
+                    y_model: p[1],
+                    cutter: CutterGeometry::Flat {
+                        diameter_model: diameter,
+                    },
+                    allowance_model: input.allowance_mm,
+                };
+                let h = geometry
+                    .solver
+                    .solve(q, cancel)
+                    .map_err(|e| e.to_string())?
+                    .tip_z_model;
+                if h.is_some_and(|v| !v.is_finite()) {
+                    return Err("Contacto de residual no finito".into());
+                }
+                Ok(h.is_some_and(|v| v > input.z_mm))
+            };
+            if protected(0.0)? {
+                out.protected_estimate_mm2 += cell.area;
+            } else if input.radial_reserve_mm > 0.0 && protected(input.radial_reserve_mm)? {
+                out.reserve_band_estimate_mm2 += cell.area;
+            } else {
+                out.unresolved_estimate_mm2 += cell.area;
+            }
+        }
+        check_cancel(cancel)?;
+        if !out.total_estimate_mm2().is_finite() {
+            return Err("Area de residual fuera de rango".into());
+        }
+        Ok(out)
     }
 
     /// Confirma exclusivamente material interno de planificacion. El acceso

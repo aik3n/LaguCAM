@@ -90,7 +90,7 @@ pub(super) fn segment_envelope(a: [f64; 2], b: [f64; 2]) -> Result<([f64; 2], f6
     Ok((p, extra))
 }
 
-fn scan_bounds(level: &Level<'_>) -> Result<Option<Rect>, String> {
+pub(super) fn scan_bounds(level: &Level<'_>) -> Result<Option<Rect>, String> {
     let Some(material) =
         Rect::of(level.inputs.stock).intersection(Rect::of(level.inputs.operation))
     else {

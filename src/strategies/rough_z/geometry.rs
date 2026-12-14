@@ -25,6 +25,9 @@ pub mod turns;
 #[path = "entries.rs"]
 pub mod entries;
 
+#[path = "contours.rs"]
+pub mod contours;
+
 // Margen horizontal numerico adicional, no tolerancia de mecanizado.
 const XY_GUARD_MM: f64 = 1e-6;
 
@@ -1187,6 +1190,7 @@ mod tests {
         }
         turns::check_with_real_geometry(&mut g, &cancel);
         entries::check_with_real_geometry(&mut g, &cancel);
+        contours::check_with_real_geometry(&mut g, &cancel);
         cancel.store(true, Ordering::Relaxed);
         assert!(g.classify_center([10.0; 2], &cancel).is_err());
     }
