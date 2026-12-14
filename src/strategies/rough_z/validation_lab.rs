@@ -447,6 +447,40 @@ fn audit(plan: &ComplementedLevel, c: Case, model: &[Polygon], obs: &[Polygon]) 
         };
         match &p.access {
             ComplementAccess::Entry(e) => a.entry(e, p.points[0], rc, model, obs),
+            ComplementAccess::StoppedLink {
+                points,
+                nominal_clear,
+            } => {
+                if c.contour
+                    || p.kind != ComplementKind::Recovery
+                    || points[0] == points[1]
+                    || Some(points[0]) != a.previous
+                    || points[1] != p.points[0]
+                {
+                    a.error("Enlace residual con parada invalido");
+                }
+                // El acceso declara una parada en cada extremo. Contabilizar
+                // tambien las esquinas reales: no ocultarlas como tangencia.
+                a.stops += 2;
+                let mut pts = Vec::new();
+                if let Some(pp) = previous_pass {
+                    pts.push(pp[0]);
+                }
+                pts.extend_from_slice(points);
+                pts.push(p.points[1]);
+                a.angles(&pts);
+                a.path(
+                    points,
+                    if *nominal_clear {
+                        "stopped_void_link"
+                    } else {
+                        "stopped_attack_link"
+                    },
+                    rc,
+                    model,
+                    obs,
+                );
+            }
             ComplementAccess::Link {
                 link,
                 nominal_clear,
@@ -609,8 +643,8 @@ fn svg(a: &Audit, residual: &[XY], model: &[Polygon], obs: &[Polygon]) -> String
         let col = match k {
             "entry" => "#d65d31",
             "link" => "#277bc0",
-            "void_link" => "#159eaa",
-            "attack_link" => "#d09a28",
+            "void_link" | "stopped_void_link" => "#159eaa",
+            "attack_link" | "stopped_attack_link" => "#d09a28",
             "recovery" => "#9363b7",
             "contour" => "#111827",
             _ => "#198858",
@@ -620,6 +654,16 @@ fn svg(a: &Audit, residual: &[XY], model: &[Polygon], obs: &[Polygon]) -> String
             "<path d='M{} {}L{} {}' stroke='{col}' stroke-width='.19' fill='none'/>",
             p[0], p[1], q[0], q[1]
         );
+        if matches!(k, "stopped_void_link" | "stopped_attack_link") {
+            for point in [p, q] {
+                let _ = write!(
+                    s,
+                    "<rect x='{}' y='{}' width='.5' height='.5' fill='none' stroke='{col}' stroke-width='.12'/>",
+                    point[0] - 0.25,
+                    point[1] - 0.25
+                );
+            }
+        }
         if k == "entry" && p[2] == 10. {
             let _ = write!(
                 s,
@@ -809,7 +853,13 @@ fn run(f: &Fixture, c: Case, dir: &Path, index: usize) -> Result<(Value, String)
     report["complement_counts"]["attack_links"] = json!(counts.attack_links);
     report["marginal_recovery_area_mm2"] = json!(0.25_f64 * 0.25);
     report["link_attack_area_limit_mm2"] = json!(2.0 * R * 0.25);
-    report["marginal_filter_enabled"] = json!(c.contour);
+    report["marginal_filter_enabled"] = json!(true);
+    report["marginal_filter_scope"] = json!(if c.contour {
+        "before_link"
+    } else {
+        "independent_access_at_level"
+    });
+    report["complement_counts"]["stopped_links"] = json!(counts.stopped_links);
     report["max_xy_corner_deg"] = json!(a.max_corner_deg);
     report["xy_corners_over_10_deg"] = json!(a.corners_over_10);
     report["min_nominal_link_radius_mm"] = json!(a.min_link_radius);
@@ -936,7 +986,7 @@ fn rough_z_lab_integral() {
         .join(uuid::Uuid::new_v4().to_string());
     fs::create_dir_all(&dir).unwrap();
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>LaguCAM — validacion Z</title><style>body{font:15px system-ui;margin:24px;color:#16212f;background:#f8fafc}section{margin:24px 0;padding:16px;border:1px solid #d5dce3;background:white}pre{white-space:pre-wrap}svg{display:block}</style><h1>Banco integral de un nivel Z</h1><p>Verde: pasadas; azul: enlaces principales; turquesa: enlace complementario en vacio nominal certificado; amarillo oscuro: ataque complementario (corte); naranja: entradas; violeta: recuperacion; negro: contorno; ocre: residual muestreado. Los candidatos marginales omitidos conservan su residual. No se dibujan traslados entre cadenas. Cobertura sobre area nominal fuera de modelo y montaje, no sobre dominio accesible certificado. Caso 07 adaptado de 30 grados a X/Y. Terraza: secciones independientes. Memoria: pico acumulado del proceso. Sin umbral de cobertura aprobado.</p>",
+        "<!doctype html><meta charset='utf-8'><title>LaguCAM — validacion Z</title><style>body{font:15px system-ui;margin:24px;color:#16212f;background:#f8fafc}section{margin:24px 0;padding:16px;border:1px solid #d5dce3;background:white}pre{white-space:pre-wrap}svg{display:block}</style><h1>Banco integral de un nivel Z</h1><p>Verde: pasadas; azul: enlaces principales; turquesa: enlace complementario en vacio nominal certificado; amarillo oscuro: ataque complementario (corte); naranja: entradas; violeta: recuperacion; negro: contorno; ocre: residual muestreado. Cuadrados en los extremos de enlace: paradas explicitas de recuperacion sin contorno. Los candidatos marginales omitidos conservan su residual. No se dibujan traslados entre cadenas. Cobertura sobre area nominal fuera de modelo y montaje, no sobre dominio accesible certificado. Caso 07 adaptado de 30 grados a X/Y. Terraza: secciones independientes. Memoria: pico acumulado del proceso. Sin umbral de cobertura aprobado.</p>",
     );
     println!("RESULTADOS: {}", dir.display());
     let mut summaries = Vec::new();

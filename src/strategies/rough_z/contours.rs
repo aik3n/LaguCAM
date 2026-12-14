@@ -54,6 +54,12 @@ pub enum ComplementAccess {
         link: TangentLink,
         nominal_clear: bool,
     },
+    /// Enlace recto corto certificado a Z final. Parada explicita en ambos
+    /// extremos; no se presume tangencia ni se autoriza un rapido.
+    StoppedLink {
+        points: [XY; 2],
+        nominal_clear: bool,
+    },
 }
 #[derive(Debug, PartialEq)]
 pub struct ComplementPath {
@@ -75,6 +81,8 @@ pub struct ComplementCounts {
     pub link_previews: usize,
     pub void_links: usize,
     pub attack_links: usize,
+    /// Subconjunto de void_links + attack_links, con dos paradas explicitas.
+    pub stopped_links: usize,
     pub not_certified: usize,
     pub entry_not_found: usize,
     pub grid_cells: usize,
@@ -426,7 +434,8 @@ struct ContinuationPolicy {
     preferred_radius: f64,
     // Limite de ataque de enlace: franja nominal D x resolucion del material.
     attack_area_limit: f64,
-    // Filtro marginal solo para aportacion de hasta una celda nominal.
+    // Filtro marginal: con contorno se aplica antes de enlazar; sin contorno
+    // solo a la entrada independiente, incluyendo su recorrido real a Z final.
     marginal_area: f64,
     filter_marginal: bool,
 }
@@ -437,6 +446,14 @@ enum Outcome {
     Marginal,
     NotCertified,
     NoEntry,
+    NoLink,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccessMode {
+    Any,
+    TangentOnly,
+    StoppedOnly,
+    IndependentOnly,
 }
 struct Rounded {
     points: Vec<XY>,
@@ -716,12 +733,88 @@ fn continuation(
     Ok(Some((points, link, clear)))
 }
 
+// Solo para recuperacion sin contorno. El limite de longitud es dos pasos
+// principales (4 * radio preferente), sujeto al limite general de enlace.
+fn stopped_link_limit(policy: ContinuationPolicy) -> f64 {
+    (4.0 * policy.preferred_radius).min(policy.turn.max_link_length_mm)
+}
+fn stopped_continuation(
+    domain: &mut impl ComplementDomain,
+    path: &[XY],
+    policy: ContinuationPolicy,
+    s: Settings,
+    limits: ComplementLimits,
+    budget: &mut Budget,
+    counts: &mut ComplementCounts,
+    cancel: &AtomicBool,
+) -> Result<Option<([XY; 2], bool)>, String> {
+    check_cancel(cancel)?;
+    let Some(previous) = domain.last_motion() else {
+        return Ok(None);
+    };
+    let link = [previous[1], path[0]];
+    let d = length(link[0], link[1]);
+    if !positive(d) || d > stopped_link_limit(policy) {
+        return Ok(None);
+    }
+    if !path_certified(domain, &link, s, budget, cancel)? {
+        return Ok(None);
+    }
+    let clear = domain.clear_segment(link[0], link[1], cancel)?;
+    if counts.previews >= limits.max_previews || counts.link_previews >= policy.limits.max_previews
+    {
+        return Err("Presupuesto de evaluaciones de continuidad agotado".into());
+    }
+    counts.previews += 1;
+    counts.link_previews += 1;
+    let report = domain.preview_continue(&link, cancel)?;
+    if clear && report.removed_estimate_mm2 > 0.0 {
+        return Err("Inconsistencia entre evidencia de vacio y barrido nominal".into());
+    }
+    if !clear && report.removed_estimate_mm2 > policy.attack_area_limit {
+        return Ok(None);
+    }
+    Ok(Some((link, clear)))
+}
+
 fn evaluate_path(
     domain: &mut impl ComplementDomain,
     path: &[XY],
     kind: ComplementKind,
     rounding: Option<TurnParameters>,
     policy: Option<ContinuationPolicy>,
+    s: Settings,
+    target: f64,
+    limits: ComplementLimits,
+    budget: &mut Budget,
+    counts: &mut ComplementCounts,
+    result: &mut Vec<ComplementPath>,
+    cancel: &AtomicBool,
+) -> Result<Outcome, String> {
+    evaluate_path_mode(
+        domain,
+        path,
+        kind,
+        rounding,
+        policy,
+        AccessMode::Any,
+        s,
+        target,
+        limits,
+        budget,
+        counts,
+        result,
+        cancel,
+    )
+}
+
+fn evaluate_path_mode(
+    domain: &mut impl ComplementDomain,
+    path: &[XY],
+    kind: ComplementKind,
+    rounding: Option<TurnParameters>,
+    policy: Option<ContinuationPolicy>,
+    mode: AccessMode,
     s: Settings,
     target: f64,
     limits: ComplementLimits,
@@ -753,7 +846,8 @@ fn evaluate_path(
     }
     // Un recorrido adicional por una sola celda nominal no compensa su coste.
     // Es un criterio heuristico; no retirar ni ocultar esa muestra.
-    // Sin contorno no se aplica este filtro: la recuperacion puede ser esencial.
+    // Sin contorno no se aplica antes del enlace: se mide el acceso real
+    // antes de decidir si compensa una nueva entrada independiente.
     if kind == ComplementKind::Recovery
         && policy.is_some_and(|p| {
             p.filter_marginal && estimate.removed_estimate_mm2 <= p.marginal_area * (1.0 + 1e-9)
@@ -792,20 +886,67 @@ fn evaluate_path(
     }
     let path = selected.as_ref().map_or(path, |p| p.points.as_slice());
     if let Some(policy) = policy {
-        if let Some((points, link, nominal_clear)) = continuation(
-            domain,
-            path,
-            selected.is_none() && matches!(kind, ComplementKind::Contour { .. }),
-            policy,
-            s,
-            target,
-            limits,
-            budget,
-            counts,
-            cancel,
-        )? {
+        let linked = match mode {
+            AccessMode::Any | AccessMode::TangentOnly => continuation(
+                domain,
+                path,
+                selected.is_none() && matches!(kind, ComplementKind::Contour { .. }),
+                policy,
+                s,
+                target,
+                limits,
+                budget,
+                counts,
+                cancel,
+            )?
+            .map(|(points, link, nominal_clear)| {
+                (
+                    points,
+                    ComplementAccess::Link {
+                        link,
+                        nominal_clear,
+                    },
+                )
+            }),
+            AccessMode::StoppedOnly => {
+                if kind != ComplementKind::Recovery || policy.filter_marginal {
+                    return Err("Enlace con parada fuera de recuperacion sin contorno".into());
+                }
+                if let Some((link, nominal_clear)) =
+                    stopped_continuation(domain, path, policy, s, limits, budget, counts, cancel)?
+                {
+                    let mut points = Vec::new();
+                    points
+                        .try_reserve_exact(path.len())
+                        .map_err(|_| "Memoria insuficiente para complemento")?;
+                    points.extend_from_slice(path);
+                    Some((
+                        points,
+                        ComplementAccess::StoppedLink {
+                            points: link,
+                            nominal_clear,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+            AccessMode::IndependentOnly => None,
+        };
+        if let Some((points, access)) = linked {
+            let (link_points, nominal_clear, stopped): (&[XY], bool, bool) = match &access {
+                ComplementAccess::Link {
+                    link,
+                    nominal_clear,
+                } => (&link.points, *nominal_clear, false),
+                ComplementAccess::StoppedLink {
+                    points,
+                    nominal_clear,
+                } => (points, *nominal_clear, true),
+                ComplementAccess::Entry(_) => return Err("Acceso enlazado invalido".into()),
+            };
             let mut actual = Vec::new();
-            for &p in &link.points {
+            for &p in link_points {
                 push(&mut actual, p)?;
             }
             if actual.last() != points.first() {
@@ -827,8 +968,13 @@ fn evaluate_path(
             } else {
                 counts.attack_links += 1;
             }
-            // La parada final anterior ya no es necesaria si hay un enlace
-            // tangente certificado. No borrar paradas interiores.
+            if stopped {
+                counts.stopped_links += 1;
+            }
+            // Un enlace tangente elimina la parada final anterior. En un
+            // StoppedLink esa parada se traslada al contrato de acceso (sus
+            // dos extremos son paradas), evitando contar dos veces el inicio.
+            // Nunca borrar paradas interiores.
             if let Some(last) = result.last_mut() {
                 if last.stop_at.last() == Some(&(last.points.len() - 1)) {
                     last.stop_at.pop();
@@ -839,16 +985,16 @@ fn evaluate_path(
                 ComplementPath {
                     kind,
                     points,
-                    access: ComplementAccess::Link {
-                        link,
-                        nominal_clear,
-                    },
+                    access,
                     stop_at,
                     metrics: metrics(&report, target, cancel)?,
                 },
             )?;
             return Ok(Outcome::Executed);
         }
+    }
+    if matches!(mode, AccessMode::TangentOnly | AccessMode::StoppedOnly) {
+        return Ok(Outcome::NoLink);
     }
     // La evaluacion anterior no modifica material ni acredita entrada.
     let mut entry = choose_complement_entry([path[0], path[1]], domain, s, budget, cancel)?;
@@ -896,6 +1042,18 @@ fn evaluate_path(
     }
     for &p in &path[1..] {
         push(&mut actual, p)?;
+    }
+    // Sin contorno, no descartar material antes de contabilizar el ataque
+    // de entrada. La medida incluye el disco de llegada y todos los segmentos
+    // realmente confirmables a Z final, sin proyectar el descenso a esa cota.
+    if kind == ComplementKind::Recovery && policy.is_some_and(|p| !p.filter_marginal) {
+        let actual_estimate = preview(domain, &actual, limits, counts, cancel)?;
+        if policy
+            .is_some_and(|p| actual_estimate.removed_estimate_mm2 <= p.marginal_area * (1.0 + 1e-9))
+        {
+            counts.marginal_recovery += 1;
+            return Ok(Outcome::Marginal);
+        }
     }
     let report = domain.commit(&actual, PathStart::AssumeEntry, cancel)?;
     let mut points = Vec::new();
@@ -985,6 +1143,181 @@ fn recover(
     }
     Ok(())
 }
+// Recuperacion sin contorno: los cortes secundarios siguen siendo rectas
+// X/Y del grafo localizado, con la reserva original. Agrupar por proximidad
+// y probar continuaciones antes de abrir otra entrada. Ventana y lotes
+// acotados; no realizar una busqueda global cuadratica sobre un STL grande.
+fn recover_grouped(
+    graph: &PassGraph,
+    sense: PassSense,
+    policy: Option<ContinuationPolicy>,
+    domain: &mut impl ComplementDomain,
+    s: Settings,
+    target: f64,
+    limits: ComplementLimits,
+    budget: &mut Budget,
+    counts: &mut ComplementCounts,
+    result: &mut Vec<ComplementPath>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let policy = policy.ok_or("Falta politica de recuperacion agrupada")?;
+    if policy.filter_marginal {
+        return Err("Recuperacion agrupada reservada al modo sin contorno".into());
+    }
+    let mut paths = Vec::new();
+    for row in &graph.rows {
+        for iv in &row.intervals {
+            check_cancel(cancel)?;
+            if !iv.possible_cut {
+                continue;
+            }
+            if paths.len() >= limits.max_paths {
+                return Err("Presupuesto de caminos complementarios agotado".into());
+            }
+            push(
+                &mut paths,
+                [
+                    graph.axis.point(iv.along_mm[0], row.across_mm),
+                    graph.axis.point(iv.along_mm[1], row.across_mm),
+                ],
+            )?;
+        }
+    }
+    // Reservar intentos para ejecutar cada tramo (dos sentidos cuando se
+    // permitan). Las pruebas de enlace consumen el mismo presupuesto real.
+    let senses = if sense == PassSense::Bidirectional {
+        2
+    } else {
+        1
+    };
+    let probe_cap = limits
+        .max_paths
+        .saturating_sub(counts.attempted)
+        .saturating_sub(paths.len().saturating_mul(senses));
+    let mut probes = 0_usize;
+    for batch in paths.chunks(128) {
+        let mut pending = Vec::new();
+        pending
+            .try_reserve_exact(batch.len())
+            .map_err(|_| "Memoria insuficiente para agrupar residual")?;
+        pending.extend_from_slice(batch);
+        while !pending.is_empty() {
+            check_cancel(cancel)?;
+            let previous = domain.last_motion().map(|p| p[1]);
+            let mut ranked = Vec::new();
+            for (i, path) in pending.iter().enumerate() {
+                check_cancel(cancel)?;
+                let a = previous.map_or(0.0, |p| length(p, path[0]));
+                let b = previous.map_or(0.0, |p| length(p, path[1]));
+                let reverse = sense == PassSense::Bidirectional && b < a;
+                push(&mut ranked, (if reverse { b } else { a }, i, reverse))?;
+            }
+            ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut retired = false;
+            if let Some(previous) = previous {
+                // Preferir siempre un enlace tangente entre candidatos locales.
+                // Solo en su ausencia, probar una recta corta con paradas.
+                'search: for mode in [AccessMode::TangentOnly, AccessMode::StoppedOnly] {
+                    let max_distance = if mode == AccessMode::StoppedOnly {
+                        stopped_link_limit(policy)
+                    } else {
+                        policy.turn.max_link_length_mm
+                    };
+                    for &(distance, i, reverse) in ranked.iter().take(8) {
+                        if distance > max_distance {
+                            break;
+                        }
+                        let directions = [reverse, !reverse];
+                        for &rev in &directions[..senses] {
+                            if probes >= probe_cap {
+                                break 'search;
+                            }
+                            check_cancel(cancel)?;
+                            let mut path = pending[i];
+                            if rev {
+                                path.reverse();
+                            }
+                            if length(previous, path[0]) > max_distance {
+                                continue;
+                            }
+                            probes += 1;
+                            let outcome = evaluate_path_mode(
+                                domain,
+                                &path,
+                                ComplementKind::Recovery,
+                                None,
+                                Some(policy),
+                                mode,
+                                s,
+                                target,
+                                limits,
+                                budget,
+                                counts,
+                                result,
+                                cancel,
+                            )?;
+                            if outcome != Outcome::NoLink {
+                                pending.remove(i);
+                                retired = true;
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+            if retired {
+                continue;
+            }
+            // No forzar continuidad. Intentar acceso independiente al tramo
+            // mas cercano y, si no existe, el sentido contrario permitido.
+            let (_, i, reverse) = ranked[0];
+            let mut path = pending.remove(i);
+            if reverse {
+                path.reverse();
+            }
+            let mode = if probes >= probe_cap {
+                AccessMode::Any
+            } else {
+                AccessMode::IndependentOnly
+            };
+            let outcome = evaluate_path_mode(
+                domain,
+                &path,
+                ComplementKind::Recovery,
+                None,
+                Some(policy),
+                mode,
+                s,
+                target,
+                limits,
+                budget,
+                counts,
+                result,
+                cancel,
+            )?;
+            if outcome == Outcome::NoEntry && sense == PassSense::Bidirectional {
+                path.reverse();
+                evaluate_path_mode(
+                    domain,
+                    &path,
+                    ComplementKind::Recovery,
+                    None,
+                    Some(policy),
+                    mode,
+                    s,
+                    target,
+                    limits,
+                    budget,
+                    counts,
+                    result,
+                    cancel,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn reserves(reserve: f64, pitch: f64, cap: usize, cancel: &AtomicBool) -> Result<Vec<f64>, String> {
     if !reserve.is_finite() || reserve < 0.0 || !positive(pitch) {
         return Err("Reserva de contorno invalida".into());
@@ -1609,19 +1942,36 @@ impl LevelGeometry<'_> {
             limits.max_paths.saturating_sub(counts.attempted),
             cancel,
         )?;
-        recover(
-            &local,
-            sense,
-            policy,
-            &mut domain,
-            s,
-            target,
-            limits,
-            &mut budget,
-            &mut counts,
-            &mut complementary,
-            cancel,
-        )?;
+        // Mantener sin cambios la recuperacion posterior al contorneado.
+        if params.contour {
+            recover(
+                &local,
+                sense,
+                policy,
+                &mut domain,
+                s,
+                target,
+                limits,
+                &mut budget,
+                &mut counts,
+                &mut complementary,
+                cancel,
+            )?;
+        } else {
+            recover_grouped(
+                &local,
+                sense,
+                policy,
+                &mut domain,
+                s,
+                target,
+                limits,
+                &mut budget,
+                &mut counts,
+                &mut complementary,
+                cancel,
+            )?;
+        }
         let after_recovery = domain.areas();
         let remaining = domain.areas();
         let residual = domain.residual_breakdown(limits.max_residual_samples, cancel)?;
@@ -2155,6 +2505,176 @@ mod tests {
         );
         assert_eq!(o.commits, 1);
         assert_eq!(counts.marginal_recovery, 1);
+    }
+    #[test]
+    fn rough_z_contours_no_contour_marginal_independent_keeps_material() {
+        let c = AtomicBool::new(false);
+        let mut policy = continuation_policy();
+        policy.filter_marginal = false;
+        let mut o = Oracle {
+            area: 0.0625,
+            blocked: false,
+            reject_entry: false,
+            previews: 0,
+            commits: 0,
+        };
+        let mut counts = ComplementCounts::default();
+        let mut out = Vec::new();
+        for (area, expected) in [(0.0625, Outcome::Marginal), (0.125, Outcome::Executed)] {
+            o.area = area;
+            assert_eq!(
+                evaluate_path_mode(
+                    &mut o,
+                    &[[1.0, 1.0], [2.0, 1.0]],
+                    ComplementKind::Recovery,
+                    None,
+                    Some(policy),
+                    AccessMode::IndependentOnly,
+                    settings(),
+                    0.5,
+                    limits(),
+                    &mut Budget::default(),
+                    &mut counts,
+                    &mut out,
+                    &c,
+                )
+                .unwrap(),
+                expected
+            );
+            if expected == Outcome::Marginal {
+                assert_eq!(o.area, area);
+                assert_eq!(o.commits, 0);
+                assert!(out.is_empty());
+                assert_eq!(o.previews, 2);
+            }
+        }
+        assert_eq!(o.commits, 1);
+        assert_eq!(counts.marginal_recovery, 1);
+    }
+    #[test]
+    fn rough_z_contours_stopped_recovery_link_certified_and_explicit() {
+        let c = AtomicBool::new(false);
+        let mut policy = continuation_policy();
+        policy.filter_marginal = false;
+        for blocked in [false, true] {
+            let mut o = ContinuousOracle {
+                inner: Oracle {
+                    area: 4.0,
+                    blocked: false,
+                    reject_entry: false,
+                    previews: 0,
+                    commits: 0,
+                },
+                clear: true,
+                block_link: blocked,
+                committed_start: None,
+            };
+            let mut counts = ComplementCounts::default();
+            let mut out = Vec::new();
+            let outcome = evaluate_path_mode(
+                &mut o,
+                &[[3.0, 0.0], [4.0, 0.0]],
+                ComplementKind::Recovery,
+                None,
+                Some(policy),
+                AccessMode::StoppedOnly,
+                settings(),
+                0.5,
+                limits(),
+                &mut Budget::default(),
+                &mut counts,
+                &mut out,
+                &c,
+            )
+            .unwrap();
+            if blocked {
+                assert_eq!(outcome, Outcome::NoLink);
+                assert_eq!(o.committed_start, None);
+                assert!(out.is_empty());
+                assert_eq!(counts.stopped_links, 0);
+                assert_eq!(o.inner.area, 4.0);
+            } else {
+                assert_eq!(outcome, Outcome::Executed);
+                assert_eq!(o.committed_start, Some(PathStart::Continue));
+                assert!(
+                    matches!(&out[0].access, ComplementAccess::StoppedLink { points, nominal_clear: true } if *points == [[1.0, 0.0], [3.0, 0.0]])
+                );
+                assert_eq!(counts.stopped_links, 1);
+                assert_eq!(counts.void_links, 1);
+                assert_eq!(out[0].stop_at, vec![1]);
+            }
+        }
+    }
+    #[test]
+    fn rough_z_contours_grouped_recovery_prefers_near_certified_link() {
+        let c = AtomicBool::new(false);
+        let mut policy = continuation_policy();
+        policy.filter_marginal = false;
+        let graph = PassGraph {
+            axis: PassAxis::X,
+            pitch_mm: Some(1.0),
+            rows: vec![
+                PassRow {
+                    across_mm: 0.0,
+                    intervals: vec![PassInterval {
+                        along_mm: [3.0, 4.0],
+                        possible_cut: true,
+                    }],
+                    uncertified: vec![],
+                },
+                PassRow {
+                    across_mm: 10.0,
+                    intervals: vec![PassInterval {
+                        along_mm: [3.0, 4.0],
+                        possible_cut: true,
+                    }],
+                    uncertified: vec![],
+                },
+            ],
+            edges: vec![],
+            queries: 0,
+        };
+        let mut o = ContinuousOracle {
+            inner: Oracle {
+                area: 4.0,
+                blocked: false,
+                reject_entry: false,
+                previews: 0,
+                commits: 0,
+            },
+            clear: true,
+            block_link: false,
+            committed_start: None,
+        };
+        let mut counts = ComplementCounts::default();
+        let mut out = Vec::new();
+        recover_grouped(
+            &graph,
+            PassSense::Bidirectional,
+            Some(policy),
+            &mut o,
+            settings(),
+            0.5,
+            limits(),
+            &mut Budget::default(),
+            &mut counts,
+            &mut out,
+            &c,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].points, vec![[3.0, 0.0], [4.0, 0.0]]);
+        assert!(matches!(
+            &out[0].access,
+            ComplementAccess::Link {
+                nominal_clear: true,
+                ..
+            }
+        ));
+        assert_eq!(counts.stopped_links, 0);
+        assert_eq!(counts.void_links, 1);
+        assert_eq!(counts.no_new_material, 1);
+        assert_eq!(o.inner.area, 0.0);
     }
     #[test]
     fn rough_z_contours_recovery_respects_axis_and_budgets() {
