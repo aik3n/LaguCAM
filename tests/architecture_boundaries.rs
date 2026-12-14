@@ -47,7 +47,7 @@ const CORES: &[(&str, &[&str])] = &[
         "parallel",
         &["kernel.rs", "core_params.rs", "links.rs", "validation.rs"],
     ),
-    ("rough_z", &["geometry.rs", "passes.rs"]),
+    ("rough_z", &["geometry.rs", "passes.rs", "material.rs"]),
 ];
 
 #[test]

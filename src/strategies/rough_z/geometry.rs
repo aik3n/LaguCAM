@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[path = "passes.rs"]
 pub mod passes;
 
+#[path = "material.rs"]
+pub mod material;
+
 // Margen horizontal numerico adicional, no tolerancia de mecanizado.
 const XY_GUARD_MM: f64 = 1e-6;
 
@@ -1040,6 +1043,47 @@ mod tests {
         assert!(middle.intervals[0].along_mm[1] < 7.0);
         assert!(middle.intervals[1].along_mm[0] > 15.0);
         assert!(!middle.uncertified.is_empty());
+        // Barrido valido y rechazo atomico al cruzar el STL protegido.
+        {
+            let mut material = g
+                .level_material(
+                    material::MaterialParameters {
+                        cell_mm: 0.1,
+                        load_sample_mm: 0.5,
+                        boundary_resolution_mm: 0.025,
+                    },
+                    material::MaterialLimits {
+                        max_cells: 100_000,
+                        max_cell_visits: 1_000_000,
+                        max_samples: 1_000,
+                        max_geometry_queries: 10_000,
+                        max_saved_segments: 1_000,
+                    },
+                    &cancel,
+                )
+                .unwrap();
+            let path = [[-2.0, 3.0], [22.0, 3.0]];
+            let report = material
+                .commit_path(&path, material::PathStart::AssumeEntry, &cancel)
+                .unwrap();
+            assert!((report.removed_estimate_mm2 - 40.0).abs() < 1e-7);
+            assert!(
+                material
+                    .nominal_material_clear(path[1], path[0], &cancel)
+                    .unwrap()
+            );
+            let before = material.areas();
+            assert!(
+                material
+                    .commit_path(
+                        &[[5.0, 10.0], [17.0, 10.0]],
+                        material::PathStart::AssumeEntry,
+                        &cancel,
+                    )
+                    .is_err()
+            );
+            assert_eq!(material.areas(), before);
+        }
         cancel.store(true, Ordering::Relaxed);
         assert!(g.classify_center([10.0; 2], &cancel).is_err());
     }
