@@ -415,7 +415,7 @@ mod tests {
             pattern,
         )
         .unwrap();
-        PlannedToolpath::from_toolpath(&contact, 4.0, 2.0, 10.0).unwrap()
+        crate::parallel_links_test::build(&contact, 4.0, 2.0, 10.0).unwrap()
     }
     fn has(report: &ValidationReport, code: IssueCode) -> bool {
         report.issues.iter().any(|x| x.code == code)
@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn empty_is_a_warning_not_an_executable_toolpath() {
         let path = Toolpath::from_contact_grid(vec![vec![None, None]], 2).unwrap();
-        let planned = PlannedToolpath::from_toolpath(&path, 4.0, 2.0, 10.0).unwrap();
+        let planned = crate::parallel_links_test::build(&path, 4.0, 2.0, 10.0).unwrap();
         let report = validate_planned_toolpath(&planned);
         assert!(report.is_structurally_valid());
         assert!(has(&report, IssueCode::EmptyOperation));
@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn isolated_contact_is_valid_preview_but_warns_no_cut() {
         let path = Toolpath::from_contact_grid(vec![vec![hit(0.0, 0.0, 1.0)]], 1).unwrap();
-        let planned = PlannedToolpath::from_toolpath(&path, 4.0, 2.0, 10.0).unwrap();
+        let planned = crate::parallel_links_test::build(&path, 4.0, 2.0, 10.0).unwrap();
         let report = validate_planned_toolpath(&planned);
         assert!(report.is_structurally_valid(), "{:?}", report.issues);
         assert!(has(&report, IssueCode::NoCutting));
@@ -665,7 +665,7 @@ mod tests {
             3,
         )
         .unwrap();
-        let planned = PlannedToolpath::from_toolpath(&path, 4.0, 2.0, 10.0).unwrap();
+        let planned = crate::parallel_links_test::build(&path, 4.0, 2.0, 10.0).unwrap();
         let report = validate_planned_toolpath(&planned);
         assert!(report.is_structurally_valid(), "{:?}", report.issues);
         assert_eq!(

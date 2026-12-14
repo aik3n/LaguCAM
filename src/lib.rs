@@ -16,6 +16,14 @@ pub mod toolpath;
 pub mod toolpath_links;
 pub mod toolpath_validation;
 
+// La biblioteca no depende de estrategias en produccion.
+// Reutilizar el generador real solo para las regresiones de validacion.
+#[cfg(test)]
+extern crate self as cam_libre_visor;
+#[cfg(test)]
+#[path = "strategies/parallel/links.rs"]
+mod parallel_links_test;
+
 #[cfg(test)]
 #[path = "../tests/diagnostics/diagnostico_envolvente_monotona.rs"]
 mod diagnostico_envolvente_monotona;

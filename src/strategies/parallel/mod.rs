@@ -2,6 +2,7 @@
 //! Sin interfaz, sin NC y sin simulacion de material.
 pub(crate) mod editor;
 pub(crate) mod job;
+pub(crate) mod links;
 pub mod params;
 pub(crate) mod result;
 
@@ -30,7 +31,6 @@ use cam_libre_visor::cam_geometry::{
 #[cfg(test)]
 use cam_libre_visor::toolpath::RasterPattern;
 use cam_libre_visor::toolpath::{ContactRasterBuilder, Toolpath};
-use cam_libre_visor::toolpath_links::PlannedToolpath;
 use cam_libre_visor::toolpath_validation::validate_planned_toolpath_cancelable;
 use std::{
     fs,
@@ -770,7 +770,7 @@ fn finish_contact_path(
 ) -> Result<(CamResult, f64, f64), String> {
     let contacts = toolpath.contact_points;
     let planning_start = std::time::Instant::now();
-    let linked = PlannedToolpath::from_toolpath(
+    let linked = links::build(
         &toolpath,
         plan.reference_z,
         plan.params.approach_mm,

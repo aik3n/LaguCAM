@@ -874,7 +874,7 @@ mod global_marker_tests {
         ];
         let path =
             Toolpath::from_contact_grid_with_pattern(rows, 4, RasterPattern::Zigzag).unwrap();
-        let movements = PlannedToolpath::from_toolpath(&path, 3.0, 2.0, 10.0).unwrap();
+        let movements = crate::strategies::parallel::links::build(&path, 3.0, 2.0, 10.0).unwrap();
         assert_eq!(
             operation_marker_positions(&movements),
             Some(([0.0, 0.0, 13.0], [0.0, 1.0, 13.0]))
@@ -903,7 +903,7 @@ mod validation_integration_tests {
 
     fn test_outcome(with_cuts: bool) -> CamResult {
         let toolpath = make_raster(with_cuts);
-        let linked = PlannedToolpath::from_toolpath(&toolpath, 4.0, 2.0, 10.0).unwrap();
+        let linked = crate::strategies::parallel::links::build(&toolpath, 4.0, 2.0, 10.0).unwrap();
         let validation = validate_planned_toolpath(&linked);
         CamResult {
             linked,
