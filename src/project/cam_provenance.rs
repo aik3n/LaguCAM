@@ -19,6 +19,7 @@ use std::{
 /// El origen CNC no pertenece aqui: se reproyecta sin alterar contactos.
 #[derive(Clone, Debug)]
 pub struct CamProvenance {
+    model_session: u64,
     source_path: PathBuf,
     source_len: u64,
     source_triangles: u32,
@@ -89,6 +90,7 @@ impl CamProvenance {
             return Err("El STL ha cambiado desde que se importo".into());
         }
         Ok(Self {
+            model_session: project.model_session,
             source_path: path,
             source_len,
             source_triangles,
@@ -135,6 +137,7 @@ impl CamProvenance {
             .material_requirement()
             .ensure_supported()
             .is_err()
+            || self.model_session != project.model_session
             || self.version != calculation.version()
             || self.geometry_step_mm != geometry_step_mm
             || model.size_bytes != self.source_len
@@ -164,7 +167,8 @@ impl CamProvenance {
 
     /// Identidad de la geometria objetivo, independiente de la operacion.
     pub(crate) fn same_target_geometry(&self, other: &Self) -> bool {
-        self.source_path == other.source_path
+        self.model_session == other.model_session
+            && self.source_path == other.source_path
             && self.source_len == other.source_len
             && self.source_triangles == other.source_triangles
             && self.source_modified == other.source_modified
@@ -176,16 +180,18 @@ impl CamProvenance {
     }
 
     pub(crate) fn target_geometry_current(&self, project: &Project, step: Option<f64>) -> bool {
-        project.model.as_ref().is_some_and(|model| {
-            model.size_bytes == self.source_len
-                && model.triangles == self.source_triangles
-                && model.bounds.min == self.model_bounds_min
-                && model.bounds.max == self.model_bounds_max
-                && project.model_transform == self.model_transform
-                && step == self.geometry_step_mm
-        }) && fs::metadata(&self.source_path).is_ok_and(|m| {
-            m.len() == self.source_len && m.modified().is_ok_and(|t| t == self.source_modified)
-        })
+        self.model_session == project.model_session
+            && project.model.as_ref().is_some_and(|model| {
+                model.size_bytes == self.source_len
+                    && model.triangles == self.source_triangles
+                    && model.bounds.min == self.model_bounds_min
+                    && model.bounds.max == self.model_bounds_max
+                    && project.model_transform == self.model_transform
+                    && step == self.geometry_step_mm
+            })
+            && fs::metadata(&self.source_path).is_ok_and(|m| {
+                m.len() == self.source_len && m.modified().is_ok_and(|t| t == self.source_modified)
+            })
     }
 
     /// Revision de la firma muestreada del STL antes de aceptar el resultado.
@@ -418,6 +424,21 @@ mod tests {
         assert!(stamp.is_current(&project, 0, &library, None));
         project.model_transform.rotation_degrees[2] = 180.0;
         assert!(!stamp.is_current(&project, 0, &library, None));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn model_session_change_expires_results_and_target_geometry() {
+        let (mut project, library, path, stamp) = sample_fixture();
+        assert!(stamp.is_current(&project, 0, &library, None));
+        project.model_session += 1;
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        assert!(!stamp.target_geometry_current(&project, None));
+        let reopened =
+            CamProvenance::capture(&project, 0, &path, stamp.tool_signature().clone(), None)
+                .unwrap();
+        assert!(!stamp.same_target_geometry(&reopened));
+        assert!(reopened.is_current(&project, 0, &library, None));
         fs::remove_file(path).unwrap();
     }
 

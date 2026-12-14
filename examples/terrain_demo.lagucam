@@ -91,7 +91,7 @@
     ],
     "operations": [
       {
-        "name": "Nueva operación 01",
+        "name": "Nueva op1",
         "kind": "parallel_test",
         "area": {
           "mode": "custom",
@@ -121,7 +121,7 @@
         }
       },
       {
-        "name": "Nueva operación 02",
+        "name": "op2",
         "kind": "parallel_test",
         "area": {
           "mode": "custom",

@@ -662,15 +662,15 @@ impl OperationEditor {
                 if !running && !message.is_empty() && !message.starts_with("ERROR") {
                     ui.small(message);
                 }
-                if let Some(result) = cam.results().get(&index) {
-                                        let f = result.conditions.feed_mm_min
+                if let Some(conditions) = cam.results().conditions(index) {
+                    let f = conditions.feed_mm_min
                         .map(|n| units.feed(n, 3))
                         .unwrap_or_else(|| "sin definir".into());
-                    let s = result.conditions.spindle_rpm
+                    let s = conditions.spindle_rpm
                         .map(|n| format!("{n:.3} rpm"))
                         .unwrap_or_else(|| "sin definir".into());
-                                        ui.small(format!("Condiciones de la ultima generacion: F={f}; S={s}; visualizacion: {}", units.symbol()));
-                    if result.conditions.require_configured().is_err() {
+                                        ui.small(format!("Condiciones vigentes para NC: F={f}; S={s}; visualizacion: {}", units.symbol()));
+                    if conditions.require_configured().is_err() {
                         ui.small("F/S pendientes: la previsualizacion funciona, pero el futuro postprocesado necesitara ambos valores.");
                     }
                 }
@@ -829,9 +829,13 @@ impl OperationEditor {
                     op.area = draft.area;
                     op.conditions = draft.conditions;
                     op.tool_id = draft.tool_id.clone();
-                    cam.operation_changed(index, op);
+                    if cam.results().get(&index).is_none() {
+                        op.status = crate::project::operations::OperationStatus::NotCalculated;
+                    }
                 }
             }
+            // Una sola autoridad para decidir si el resultado sigue vigente.
+            cam.sync_tools(project, tool_library);
             self.editor_error.clear();
         }
         if !window_open || cancel_edit || accept {

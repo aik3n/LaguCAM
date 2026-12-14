@@ -20,6 +20,7 @@ use std::{
 pub(crate) struct CamResult {
     pub(crate) linked: PlannedToolpath,
     pub(crate) validation: ValidationReport,
+    /// F/S capturados por el productor. Tras publicar, consultar CamResults::conditions.
     pub(crate) conditions: CuttingConditions,
     /// Politica explicita del productor, independiente de sus diagnosticos.
     pub(crate) export_policy: NcExportPolicy,
@@ -59,11 +60,18 @@ impl CamResult {
     }
 }
 
-/// La identidad transitoria y la procedencia no pueden separarse del resultado.
+/// La revision NC incorpora F/S sin copiar el resultado geometrico inmutable.
+#[derive(Clone)]
 struct StoredCamResult {
     id: u64,
-    outcome: CamResult,
+    outcome: Arc<CamResult>,
     provenance: CamProvenance,
+    conditions: CuttingConditions,
+}
+
+fn next_result_id() -> u64 {
+    static NEXT_RESULT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_RESULT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Default)]
@@ -73,14 +81,14 @@ pub(crate) struct CamResults {
 
 impl CamResults {
     pub(crate) fn publish(&mut self, index: usize, outcome: CamResult, provenance: CamProvenance) {
-        static NEXT_PATH_ID: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_PATH_ID.fetch_add(1, Ordering::Relaxed);
+        let conditions = outcome.conditions;
         self.entries.insert(
             index,
             Arc::new(StoredCamResult {
-                id,
-                outcome,
+                id: next_result_id(),
+                outcome: Arc::new(outcome),
                 provenance,
+                conditions,
             }),
         );
     }
@@ -100,7 +108,23 @@ impl CamResults {
     }
 
     pub(crate) fn get(&self, index: &usize) -> Option<&CamResult> {
-        self.entries.get(index).map(|entry| &entry.outcome)
+        self.entries.get(index).map(|entry| entry.outcome.as_ref())
+    }
+
+    pub(crate) fn conditions(&self, index: usize) -> Option<CuttingConditions> {
+        self.entries.get(&index).map(|entry| entry.conditions)
+    }
+
+    /// Una instantanea NC antigua conserva su revision y F/S originales.
+    /// Solo se copia la envoltura pequena; el Arc de geometria permanece intacto.
+    pub(crate) fn update_conditions(&mut self, index: usize, conditions: CuttingConditions) {
+        if let Some(entry) = self.entries.get_mut(&index)
+            && entry.conditions != conditions
+        {
+            let entry = Arc::make_mut(entry);
+            entry.conditions = conditions;
+            entry.id = next_result_id();
+        }
     }
 
     pub(crate) fn provenance(&self, index: &usize) -> Option<&CamProvenance> {
@@ -161,7 +185,7 @@ impl CamResults {
             NcPurpose::Export => outcome.is_nc_eligible(),
             NcPurpose::Simulation => outcome.is_simulation_eligible(),
         };
-        eligible.then_some((&outcome.linked, outcome.conditions))
+        eligible.then_some((&outcome.linked, self.conditions(index)?))
     }
 
     pub(crate) fn nc_result(&self, index: usize) -> Option<(&PlannedToolpath, CuttingConditions)> {
@@ -213,7 +237,7 @@ impl Index<&usize> for CamResults {
     type Output = CamResult;
 
     fn index(&self, index: &usize) -> &Self::Output {
-        &self.entries[index].outcome
+        self.entries[index].outcome.as_ref()
     }
 }
 

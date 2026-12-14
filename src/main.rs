@@ -2478,7 +2478,7 @@ impl eframe::App for App {
         let _frame_span = diagnostics::Span::slow("UI frame");
         self.poll(ui.ctx());
         self.cam.sync_tools(&mut self.project, &self.tool_library);
-        if let Some(index) = self.cam.poll(&mut self.project) {
+        if let Some(index) = self.cam.poll(&mut self.project, &self.tool_library) {
             self.cam_panel.result_published(
                 &mut self.cam,
                 index,

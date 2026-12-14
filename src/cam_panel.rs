@@ -1008,7 +1008,7 @@ mod validation_integration_tests {
 
     #[test]
     fn cancelled_cam_executor_is_discarded_by_session() {
-        let (mut project, _library, _tool_id, index, stl_path, provenance) =
+        let (mut project, library, _tool_id, index, stl_path, provenance) =
             super::library_sync_tests::fixture();
         let (gate_tx, gate_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1037,7 +1037,7 @@ mod validation_integration_tests {
         cam.cancel_current_calculation();
         gate_tx.send(()).unwrap();
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(cam.poll(&mut project), None);
+        assert_eq!(cam.poll(&mut project, &library), None);
         assert!(!cam.calculation_running());
         assert!(cam.results().is_empty());
         assert_eq!(
@@ -1078,11 +1078,14 @@ mod validation_integration_tests {
         assert!(cam.is_calculating(1));
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         cam.sync_tools(&mut project, &library);
-        assert_eq!(cam.poll(&mut project), Some(1));
+        assert_eq!(cam.poll(&mut project, &library), Some(1));
         assert_eq!(project.operations.items[1].status, OperationStatus::Ready);
         assert!(cam.results().nc_result_id(1).is_some());
         assert!(cam.results().get(&0).is_none());
-        cam.operation_changed(1, &mut project.operations.items[1]);
+        if let OperationKind::ParallelTest(p) = &mut project.operations.items[1].kind {
+            p.stepover += 0.1;
+        }
+        cam.sync_tools(&mut project, &library);
         assert!(cam.results().is_empty());
         assert_eq!(
             project.operations.items[1].status,
@@ -1092,8 +1095,222 @@ mod validation_integration_tests {
     }
 
     #[test]
+    fn publication_rejects_stale_geometry_without_ui_sync() {
+        let (mut project, library, _, index, stl_path, provenance) =
+            super::library_sync_tests::fixture();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let job = CamJob::start(
+            "lagucam-publish-stale",
+            &["Calcular"],
+            0,
+            1,
+            provenance,
+            None,
+            |_, _, _, _, _| Ok(test_outcome(true)),
+            move || {
+                let _ = done_tx.send(());
+            },
+        )
+        .unwrap();
+        let mut cam = CamSession::default();
+        cam.accept_job(index, job, &mut project).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        project.clearance_mm += 1.0;
+        assert_eq!(cam.poll(&mut project, &library), None);
+        assert!(cam.results().is_empty());
+        assert_eq!(
+            project.operations.items[index].status,
+            OperationStatus::NotCalculated
+        );
+        fs::remove_file(stl_path).unwrap();
+    }
+
+    #[test]
+    fn deleting_other_operation_remaps_active_job_without_cancelling() {
+        let (mut project, library, _, index, stl_path, provenance) =
+            super::library_sync_tests::fixture();
+        let other = project.operations.items[index].clone();
+        project.operations.items.insert(index, other);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let job = CamJob::start(
+            "lagucam-delete-other",
+            &["Calcular"],
+            0,
+            1,
+            provenance,
+            None,
+            move |_, _, token, _, _| {
+                gate_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?;
+                assert!(!token.load(Ordering::Relaxed));
+                Ok(test_outcome(true))
+            },
+            move || {
+                let _ = done_tx.send(());
+            },
+        )
+        .unwrap();
+        let mut cam = CamSession::default();
+        cam.accept_job(index + 1, job, &mut project).unwrap();
+        cam.operation_deleted(index);
+        project.operations.items.remove(index);
+        assert!(cam.is_calculating(index));
+        gate_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(cam.poll(&mut project, &library), Some(index));
+        assert!(cam.results().nc_result_id(index).is_some());
+        fs::remove_file(stl_path).unwrap();
+    }
+
+    #[test]
+    fn conditions_change_preserves_geometry_and_freezes_nc_snapshots() {
+        let (mut project, library, _, index, stl_path, provenance) =
+            super::library_sync_tests::fixture();
+        let mut cam = CamSession::default();
+        let original = project.operations.items[index].conditions;
+        let mut outcome = test_outcome(true);
+        outcome.conditions = original;
+        cam.results_mut().publish(index, outcome, provenance);
+        let frozen = cam.results().snapshot([index]);
+        let old_id = frozen.nc_result_id(index).unwrap();
+        let old_path = frozen.nc_result(index).unwrap().0;
+        project.operations.items[index].name = "Renombrada".into();
+        cam.sync_tools(&mut project, &library);
+        assert_eq!(cam.results().nc_result_id(index), Some(old_id));
+        let changed = CuttingConditions {
+            feed_mm_min: Some(1234.0),
+            spindle_rpm: Some(8765.0),
+        };
+        project.operations.items[index].conditions = changed;
+        cam.sync_tools(&mut project, &library);
+        let (current_path, conditions) = cam.results().nc_result(index).unwrap();
+        assert!(std::ptr::eq(old_path, current_path));
+        assert_eq!(conditions, changed);
+        assert_eq!(frozen.nc_result(index).unwrap().1, original);
+        assert_eq!(frozen.nc_result_id(index), Some(old_id));
+        let new_id = cam.results().nc_result_id(index).unwrap();
+        assert_ne!(new_id, old_id);
+        cam.sync_tools(&mut project, &library);
+        assert_eq!(cam.results().nc_result_id(index), Some(new_id));
+        assert_eq!(
+            project.operations.items[index].status,
+            OperationStatus::Ready
+        );
+        fs::remove_file(stl_path).unwrap();
+    }
+
+    #[test]
+    fn publication_uses_current_conditions_not_worker_snapshot() {
+        let (mut project, library, _, index, stl_path, provenance) =
+            super::library_sync_tests::fixture();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let job = CamJob::start(
+            "lagucam-publish-fs",
+            &["Calcular"],
+            0,
+            1,
+            provenance,
+            None,
+            |_, _, _, _, _| Ok(test_outcome(true)),
+            move || {
+                let _ = done_tx.send(());
+            },
+        )
+        .unwrap();
+        let mut cam = CamSession::default();
+        cam.accept_job(index, job, &mut project).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let conditions = CuttingConditions {
+            feed_mm_min: Some(1100.0),
+            spindle_rpm: Some(9000.0),
+        };
+        project.operations.items[index].conditions = conditions;
+        assert_eq!(cam.poll(&mut project, &library), Some(index));
+        assert_eq!(cam.results().nc_result(index).unwrap().1, conditions);
+        fs::remove_file(stl_path).unwrap();
+    }
+
+    #[test]
+    fn memory_change_discards_cache_returned_by_successful_job() {
+        use crate::cam_geometry_cache::{CachedSource, GeometryCache};
+        use cam_libre_visor::cam_geometry::{
+            contact_solver::ContactSolver, service::ContactEngineLimits,
+        };
+        // Una cache BVH real, no un sustituto de la geometria.
+        for change_memory in [false, true] {
+            let (mut project, library, _, index, stl_path, original) =
+                super::library_sync_tests::fixture();
+            let mut bytes = fs::read(&stl_path).unwrap();
+            let triangle = [[0.0f32, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 3.0, 3.0]];
+            for (i, value) in triangle.into_iter().flatten().enumerate() {
+                bytes[96 + i * 4..100 + i * 4].copy_from_slice(&value.to_le_bytes());
+            }
+            fs::write(&stl_path, bytes).unwrap();
+            let stamp = CamProvenance::capture(
+                &project,
+                index,
+                &stl_path,
+                original.tool_signature().clone(),
+                None,
+            )
+            .unwrap();
+            let path = stl_path.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let job = CamJob::start(
+                "lagucam-memory-cache",
+                &["Calcular"],
+                0,
+                1,
+                stamp,
+                None,
+                move |provenance, cache, token, _, _| {
+                    let limits = ContactEngineLimits {
+                        max_triangles: 10,
+                        max_accounted_bytes: 64 * 1024 * 1024,
+                        cache_bytes: 1024 * 1024,
+                    };
+                    let (mut engine, report) =
+                        ContactSolver::open_stl(&path, limits, token).map_err(|e| e.to_string())?;
+                    engine.release_read_cache();
+                    *cache = Some(GeometryCache {
+                        provenance: provenance.clone(),
+                        source: CachedSource::Bvh(engine, report),
+                    });
+                    Ok(test_outcome(true))
+                },
+                move || {
+                    let _ = done_tx.send(());
+                },
+            )
+            .unwrap();
+            let mut cam = CamSession::default();
+            cam.accept_job(index, job, &mut project).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if change_memory {
+                let old = cam.memory();
+                let mut value = serde_json::to_value(old).unwrap();
+                value["manual_gib"] = serde_json::json!(16.0);
+                cam.set_memory(serde_json::from_value(value).unwrap());
+                // Incluso si se restaura la preferencia, la cache ya fue invalidada.
+                cam.set_memory(old);
+            }
+            assert_eq!(
+                cam.poll(&mut project, &library),
+                Some(index),
+                "{}",
+                cam.calculation_message()
+            );
+            assert_eq!(cam.take_geometry_cache().is_some(), !change_memory);
+            fs::remove_file(stl_path).unwrap();
+        }
+    }
+
+    #[test]
     fn common_session_discards_result_if_source_changed_after_work() {
-        let (mut project, _, _, index, stl_path, provenance) = super::library_sync_tests::fixture();
+        let (mut project, library, _, index, stl_path, provenance) =
+            super::library_sync_tests::fixture();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let job = CamJob::start(
             "lagucam-cam-stale-source-test",
@@ -1112,7 +1329,7 @@ mod validation_integration_tests {
         cam.accept_job(index, job, &mut project).unwrap();
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         fs::remove_file(&stl_path).unwrap();
-        assert_eq!(cam.poll(&mut project), None);
+        assert_eq!(cam.poll(&mut project, &library), None);
         assert!(!cam.calculation_running());
         assert!(cam.results().is_empty());
         assert_eq!(

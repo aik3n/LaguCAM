@@ -3,12 +3,12 @@
 use crate::{
     cam_execution::CamJob,
     cam_geometry_cache::GeometryCache,
-    cam_results::CamResults,
+    cam_results::{CamResults, index_after_delete},
     options::MemorySettings,
     project::{
         Project,
         cam_provenance::CamProvenance,
-        operations::{Operation, OperationStatus, remap_index_after_move},
+        operations::{OperationStatus, remap_index_after_move},
     },
     task_progress::PhaseSnapshot,
     tools::model::ToolLibrary,
@@ -33,6 +33,8 @@ pub(crate) struct CamSession {
     geometry_step_mm: Option<f64>,
     memory: MemorySettings,
     active_job: Option<(usize, CamJob)>,
+    // Un cambio de presupuesto invalida tambien la cache en manos del trabajo.
+    active_cache_invalidated: bool,
     cancelling: bool,
     results: CamResults,
     message: String,
@@ -43,6 +45,9 @@ impl CamSession {
     pub(crate) fn set_memory(&mut self, memory: MemorySettings) {
         if self.memory != memory {
             self.grid_cache = None;
+            if self.active_job.is_some() {
+                self.active_cache_invalidated = true;
+            }
         }
         self.memory = memory;
     }
@@ -147,7 +152,11 @@ impl CamSession {
         if self.active_job.is_some() {
             return Err("Ya hay un calculo CAM en curso".into());
         }
+        if project.operations.items.get(index).is_none() {
+            return Err("La operacion CAM ya no existe".into());
+        }
         self.active_job = Some((index, job));
+        self.active_cache_invalidated = false;
         self.cancelling = false;
         self.discard_result(project, index, OperationStatus::NotCalculated);
         self.message = "Preparando motor y calculando...".into();
@@ -161,13 +170,6 @@ impl CamSession {
         }
     }
 
-    /// El editor ya ha aplicado los cambios; el resultado deja de ser vigente.
-    pub(crate) fn operation_changed(&mut self, index: usize, operation: &mut Operation) {
-        self.results.remove(&index);
-        operation.status = OperationStatus::NotCalculated;
-        self.message = "Configuracion cambiada. Pendiente de recalcular.".into();
-    }
-
     pub(crate) fn operation_moved(&mut self, from: usize, to: usize) {
         if from == to {
             return;
@@ -179,10 +181,24 @@ impl CamSession {
     }
 
     pub(crate) fn operation_deleted(&mut self, deleted: usize) {
-        self.active_job = None;
-        self.cancelling = false;
+        let next = self
+            .active_job
+            .as_ref()
+            .and_then(|(index, _)| index_after_delete(*index, deleted));
+        if let Some(index) = next {
+            if let Some((active, _)) = self.active_job.as_mut() {
+                *active = index;
+            }
+        } else {
+            // Drop cancela solo el trabajo cuya operacion ha desaparecido.
+            self.active_job = None;
+            self.cancelling = false;
+            self.active_cache_invalidated = false;
+        }
         self.results.operation_deleted(deleted);
-        self.message = "Operación eliminada del proyecto".into();
+        if self.active_job.is_none() {
+            self.message = "Operación eliminada del proyecto".into();
+        }
     }
 
     pub(crate) fn clear_source(&mut self) {
@@ -190,6 +206,7 @@ impl CamSession {
         // Drop del Job solicita cancelacion; el receptor se descarta.
         self.active_job = None;
         self.cancelling = false;
+        self.active_cache_invalidated = false;
         self.results.clear();
         self.message.clear();
     }
@@ -225,7 +242,12 @@ impl CamSession {
         if cancel_running {
             let (index, _) = self.active_job.take().expect("Trabajo activo invalidado");
             self.cancelling = false;
+            self.active_cache_invalidated = false;
             self.discard_result(project, index, OperationStatus::NotCalculated);
+        }
+        // F/S no cambia la trayectoria del paralelo; sus revisiones NC si cambian.
+        for (index, operation) in project.operations.items.iter().enumerate() {
+            self.results.update_conditions(index, operation.conditions);
         }
         if had_stale || cancel_running {
             self.message =
@@ -233,20 +255,29 @@ impl CamSession {
         }
     }
 
-    /// Como antes, el llamante sincroniza las entradas antes de recoger el trabajo.
+    /// La vigencia del trabajo se verifica en la propia frontera de publicacion.
     /// Devuelve solo el indice publicado; el resultado vive en CamResults.
     /// No se clona la trayectoria ni se genera un informe especifico de estrategia.
-    pub(crate) fn poll(&mut self, project: &mut Project) -> Option<usize> {
+    pub(crate) fn poll(&mut self, project: &mut Project, library: &ToolLibrary) -> Option<usize> {
         let result = self.active_job.as_ref().and_then(|(_, job)| job.poll())?;
         let _span = crate::diagnostics::Span::event("UI recibir y publicar CAM");
         let (index, job) = self.active_job.take().expect("Existe trabajo terminado");
+        let cache_invalidated = std::mem::take(&mut self.active_cache_invalidated);
         if std::mem::take(&mut self.cancelling) {
             self.discard_result(project, index, OperationStatus::NotCalculated);
             self.message = "Calculo cancelado.".into();
             return None;
         }
+        if !job
+            .provenance()
+            .is_current(project, index, library, self.geometry_step_mm)
+        {
+            self.discard_result(project, index, OperationStatus::NotCalculated);
+            self.message = "Entradas CAM cambiadas durante el calculo: resultado descartado".into();
+            return None;
+        }
         match result {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
                 let source_current = {
                     let _span = crate::diagnostics::Span::event("UI comprobar procedencia STL");
                     job.provenance().source_samples_current()
@@ -256,12 +287,23 @@ impl CamSession {
                     self.message = "El STL cambio durante el calculo: resultado descartado".into();
                     return None;
                 }
-                if job
-                    .provenance()
-                    .target_geometry_current(project, self.geometry_step_mm)
+                if !cache_invalidated
+                    && job
+                        .provenance()
+                        .target_geometry_current(project, self.geometry_step_mm)
                 {
-                    self.grid_cache = job.take_cache();
+                    self.grid_cache = job
+                        .take_cache()
+                        .filter(|entry| entry.provenance.same_target_geometry(job.provenance()));
                 }
+                // La tecnologia vigente se captura al publicar, no al arrancar.
+                let conditions = project.operations.items[index].conditions;
+                if let Err(error) = conditions.validate_optional() {
+                    self.discard_result(project, index, OperationStatus::Error);
+                    self.message = format!("ERROR: Condiciones CAM invalidas: {error}");
+                    return None;
+                }
+                outcome.conditions = conditions;
                 let status = validation_operation_status(&outcome.validation);
                 self.results
                     .publish(index, outcome, job.provenance().clone());
