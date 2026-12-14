@@ -139,6 +139,9 @@ fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), String> {
     Ok(())
 }
 impl Settings {
+    pub(super) fn boundary_resolution_mm(&self) -> f64 {
+        self.params.boundary_resolution_mm
+    }
     pub(super) fn new(
         context: Context,
         params: EntryParameters,
@@ -525,8 +528,34 @@ pub(super) fn choose_entry(
     budget: &mut Budget,
     cancel: &AtomicBool,
 ) -> Result<Option<EntryPath>, String> {
+    choose_entry_impl(p, heading(p)?, false, domain, s, budget, cancel)
+}
+/// Los contornos no son axiales. Conservar la politica de entrada de las
+/// cadenas principales y ampliar solo la busqueda complementaria.
+pub(super) fn choose_complement_entry(
+    p: [XY; 2],
+    domain: &mut impl Domain,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<Option<EntryPath>, String> {
+    let d = distance(p[0], p[1]);
+    if !positive(d) {
+        return Err("Direccion complementaria invalida".into());
+    }
+    let h = [(p[1][0] - p[0][0]) / d, (p[1][1] - p[0][1]) / d];
+    choose_entry_impl(p, h, true, domain, s, budget, cancel)
+}
+fn choose_entry_impl(
+    p: [XY; 2],
+    h: XY,
+    radial: bool,
+    domain: &mut impl Domain,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<Option<EntryPath>, String> {
     let end = p[0];
-    let h = heading(p)?;
     candidate(s, budget, cancel)?;
     if empty_at(domain, end, s, budget, cancel)? {
         return Ok(Some(vertical(end, s, EntryKind::Air)?));
@@ -557,6 +586,35 @@ pub(super) fn choose_entry(
             stop(&mut path)?;
             point(&mut path, xyz(end, s.context.z), s)?;
             return Ok(Some(finish_entry(path, end, s)?));
+        }
+    }
+    // Buscar un disco previamente libre en varias direcciones, como entryPlan
+    // del laboratorio. El ataque sigue siendo corte, nunca un rapido.
+    if radial && s.params.prefer_lateral {
+        let step = s.context.radius * 0.25;
+        let n = bounded_count(
+            (s.params.max_lateral_mm / step).ceil().max(1.0),
+            s.limits.max_candidates,
+        )?;
+        for i in 1..=n {
+            let d = (step * i as f64).min(s.params.max_lateral_mm);
+            for j in 0..16 {
+                candidate(s, budget, cancel)?;
+                let a = TAU * (j as f64 / 16.0);
+                let start = add(end, [a.cos(), a.sin()], d);
+                if start == end
+                    || !empty_at(domain, start, s, budget, cancel)?
+                    || !certify(domain, start, end, s, budget, cancel)?
+                {
+                    continue;
+                }
+                let mut path = begin(EntryKind::Lateral, start, s, s.context.z)?;
+                stop(&mut path)?;
+                point(&mut path, xyz(end, s.context.z), s)?;
+                // El ataque radial no se presume tangente a la curva.
+                stop(&mut path)?;
+                return Ok(Some(finish_entry(path, end, s)?));
+            }
         }
     }
     match s.params.fallback {

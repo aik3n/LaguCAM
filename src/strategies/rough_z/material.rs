@@ -845,6 +845,26 @@ impl LevelMaterial<'_, '_> {
         max_samples: usize,
         cancel: &AtomicBool,
     ) -> Result<ResidualBreakdown, String> {
+        self.residual_impl(max_samples, None, cancel)
+    }
+    pub(super) fn residual_targets(
+        &mut self,
+        max_samples: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<[f64; 2]>, String> {
+        let mut points = Vec::new();
+        self.residual_impl(max_samples, Some(&mut points), cancel)?;
+        Ok(points)
+    }
+    pub(super) fn nominal_radius_mm(&self) -> f64 {
+        self.grid.radius
+    }
+    fn residual_impl(
+        &mut self,
+        max_samples: usize,
+        mut targets: Option<&mut Vec<[f64; 2]>>,
+        cancel: &AtomicBool,
+    ) -> Result<ResidualBreakdown, String> {
         use super::{ContactQuery, CutterGeometry, Rect};
         let geometry = &mut *self.geometry;
         let grid = &self.grid;
@@ -920,6 +940,9 @@ impl LevelMaterial<'_, '_> {
                 out.reserve_band_estimate_mm2 += cell.area;
             } else {
                 out.unresolved_estimate_mm2 += cell.area;
+                if let Some(points) = targets.as_deref_mut() {
+                    push(points, p)?;
+                }
             }
         }
         check_cancel(cancel)?;

@@ -4,7 +4,7 @@
 use super::check_cancel;
 use super::entries::{
     AccessiblePlan, Budget, Context, Domain, EntryLimits, EntryParameters, EntryPath, Settings,
-    certify, choose_entry, plan_chains, query_cell,
+    certify, choose_complement_entry, plan_chains, query_cell,
 };
 use super::material::{
     LevelMaterial, MaterialAreas, MaterialLimits, MaterialParameters, PathStart, ResidualBreakdown,
@@ -570,7 +570,8 @@ fn evaluate_path(
     let before = domain.areas();
     let estimate = preview(domain, path, limits, counts, cancel)?;
     if estimate.removed_estimate_mm2 <= 0.0
-        && estimate.remaining_possible_mm2 >= before.possible_mm2
+        && (kind == ComplementKind::Recovery
+            || estimate.remaining_possible_mm2 >= before.possible_mm2)
     {
         counts.no_new_material += 1;
         return Ok(Outcome::NoMaterial);
@@ -605,9 +606,41 @@ fn evaluate_path(
     }
     let path = selected.as_ref().map_or(path, |p| p.points.as_slice());
     // La evaluacion anterior no modifica material ni acredita entrada.
-    let Some(entry) = choose_entry([path[0], path[1]], domain, s, budget, cancel)? else {
+    let mut entry = choose_complement_entry([path[0], path[1]], domain, s, budget, cancel)?;
+    let mut rotated = Vec::new();
+    // Un ciclo no tiene un inicio geometrico privilegiado. Buscar hasta 16
+    // posiciones distintas y mantener el mismo conjunto de segmentos.
+    if entry.is_none()
+        && selected.is_none()
+        && matches!(kind, ComplementKind::Contour { .. })
+        && path.len() > 3
+        && path.first() == path.last()
+    {
+        let n = path.len() - 1;
+        let samples = n.min(16);
+        for j in 1..samples {
+            let i = j * n / samples;
+            if let Some(e) =
+                choose_complement_entry([path[i], path[(i + 1) % n]], domain, s, budget, cancel)?
+            {
+                rotated
+                    .try_reserve_exact(path.len())
+                    .map_err(|_| "Memoria insuficiente para rotar contorno")?;
+                rotated.extend_from_slice(&path[i..n]);
+                rotated.extend_from_slice(&path[..=i]);
+                entry = Some(e);
+                break;
+            }
+        }
+    }
+    let Some(entry) = entry else {
         counts.entry_not_found += 1;
         return Ok(Outcome::NoEntry);
+    };
+    let path = if rotated.is_empty() {
+        path
+    } else {
+        rotated.as_slice()
     };
     let mut actual = Vec::new();
     for &p in &entry.points[entry.level_start..] {
@@ -627,6 +660,8 @@ fn evaluate_path(
     points.extend_from_slice(path);
     let stop_at = if let Some(p) = selected {
         p.stop_at
+    } else if matches!(kind, ComplementKind::Contour { .. }) {
+        contour_stops(&points)
     } else {
         let mut stops = Vec::new();
         stops
@@ -738,56 +773,459 @@ fn contour_layer(
     result: &mut Vec<ComplementPath>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let mut lattice = Lattice::new(
-        bounds,
-        params.contour_cell_mm,
-        limits.max_grid_cells - counts.grid_cells,
+    let radius = domain.nominal_radius_mm();
+    implicit_contour_layer(
+        domain, bounds, reserve, params, limits, turn, radius, s, target, budget, counts, result,
+        cancel,
+    )
+}
+
+// El offset se consulta directamente sobre el STL (disco ampliado), no se
+// obtiene desplazando los escalones de una reticula. La reticula solo localiza
+// cruces de la frontera; la biseccion devuelve un centro del lado libre.
+fn offset_state(
+    domain: &mut LevelMaterial<'_, '_>,
+    p: XY,
+    pad: f64,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<CellState, String> {
+    let h = pad / 2.0_f64.sqrt();
+    let (class, axial) = query_cell(
+        domain,
+        [p[0] - h, p[1] - h],
+        [p[0] + h, p[1] + h],
+        s,
+        budget,
         cancel,
     )?;
+    Ok(match (class, axial) {
+        (CenterClass::PossibleCut | CenterClass::Transit, true) => CellState::Free,
+        (CenterClass::ProtectedModel | CenterClass::Obstacle, _) => CellState::Boundary,
+        _ => CellState::Other,
+    })
+}
+
+// Marching squares con topologia compartida por aristas de muestreo. No
+// conectar por proximidad espacial. Los contactos diagonales son ambiguos:
+// elegir las conexiones alrededor de los vertices libres, nunca cruzarlas.
+fn offset_paths(
+    lattice: &Lattice,
+    states: &[CellState],
+    path_cap: usize,
+    point_cap: usize,
+    cancel: &AtomicBool,
+    mut crossing: impl FnMut(XY, XY) -> Result<Option<XY>, String>,
+) -> Result<Vec<Vec<XY>>, String> {
+    use std::collections::BTreeMap;
+    let stride = lattice.dims[0] + 1;
+    let mut cache = BTreeMap::<[usize; 2], Option<usize>>::new();
+    let mut points = Vec::<XY>::new();
+    let mut adjacency = Vec::<[Option<usize>; 2]>::new();
+    for y in 0..lattice.dims[1] {
+        for x in 0..lattice.dims[0] {
+            check_cancel(cancel)?;
+            let vertices = [[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1]];
+            let ids = vertices.map(|v| vertex_id(v, stride));
+            let st = ids.map(|i| states[i]);
+            let mut hits = [None; 4];
+            for i in 0..4 {
+                let j = (i + 1) % 4;
+                let (free, blocked) = match (st[i], st[j]) {
+                    (CellState::Free, CellState::Boundary) => (i, j),
+                    (CellState::Boundary, CellState::Free) => (j, i),
+                    _ => continue,
+                };
+                let key = [ids[i].min(ids[j]), ids[i].max(ids[j])];
+                let node = if let Some(&v) = cache.get(&key) {
+                    v
+                } else {
+                    let v = if let Some(p) = crossing(
+                        lattice.point(vertices[free]),
+                        lattice.point(vertices[blocked]),
+                    )? {
+                        let k = points.len();
+                        push(&mut points, p)?;
+                        push(&mut adjacency, [None; 2])?;
+                        Some(k)
+                    } else {
+                        None
+                    };
+                    cache.insert(key, v);
+                    v
+                };
+                hits[i] = node;
+            }
+            let mut connect = |a: usize, b: usize| -> Result<(), String> {
+                if a == b {
+                    return Ok(());
+                }
+                for (i, j) in [(a, b), (b, a)] {
+                    if adjacency[i].contains(&Some(j)) {
+                        continue;
+                    }
+                    let slot = adjacency[i]
+                        .iter_mut()
+                        .find(|x| x.is_none())
+                        .ok_or("Frontera de offset ramificada")?;
+                    *slot = Some(j);
+                }
+                Ok(())
+            };
+            if hits.iter().all(Option::is_some) {
+                for i in 0..4 {
+                    if st[i] == CellState::Free {
+                        connect(hits[(i + 3) % 4].unwrap(), hits[i].unwrap())?;
+                    }
+                }
+            } else if hits.iter().filter(|v| v.is_some()).count() == 2 {
+                let mut it = hits.into_iter().flatten();
+                connect(it.next().unwrap(), it.next().unwrap())?;
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    let mut seen = filled(points.len(), false)?;
+    for open in [true, false] {
+        for start in 0..points.len() {
+            check_cancel(cancel)?;
+            let degree = adjacency[start].iter().flatten().count();
+            if seen[start] || degree == 0 || (open && degree != 1) {
+                continue;
+            }
+            if paths.len() >= path_cap {
+                return Err("Presupuesto de caminos de offset agotado".into());
+            }
+            let mut path = Vec::new();
+            let mut previous = None;
+            let mut current = start;
+            loop {
+                check_cancel(cancel)?;
+                if path.len() >= point_cap {
+                    return Err("Presupuesto de puntos de offset agotado".into());
+                }
+                push(&mut path, points[current])?;
+                seen[current] = true;
+                let next = adjacency[current]
+                    .into_iter()
+                    .flatten()
+                    .find(|&n| Some(n) != previous);
+                match next {
+                    Some(n) if n == start => {
+                        if path.len() >= point_cap {
+                            return Err("Presupuesto de cierre de offset agotado".into());
+                        }
+                        push(&mut path, points[start])?;
+                        break;
+                    }
+                    Some(n) if !seen[n] => {
+                        previous = Some(current);
+                        current = n;
+                    }
+                    _ => break,
+                }
+            }
+            path.dedup();
+            if path.len() >= 2 {
+                push(&mut paths, path)?;
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn point_segment_distance(p: XY, a: XY, b: XY) -> f64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let l = d[0] * d[0] + d[1] * d[1];
+    if l == 0.0 {
+        return length(p, a);
+    }
+    let t = (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l).clamp(0.0, 1.0);
+    length(p, [a[0] + t * d[0], a[1] + t * d[1]])
+}
+
+// Simplificar solo si la cuerda respeta la desviacion y se certifica
+// geometricamente. Mantener subtramos seguros si la frontera se interrumpe.
+fn certified_offset_chunks(
+    path: &[XY],
+    tolerance: f64,
+    domain: &mut impl Domain,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<XY>>, String> {
+    if path.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut pending = Vec::new();
+    push(&mut pending, (0, path.len() - 1))?;
+    let mut chunks = Vec::new();
+    let mut chunk = Vec::new();
+    while let Some((lo, hi)) = pending.pop() {
+        check_cancel(cancel)?;
+        let mut largest = 0.0;
+        let mut split = lo + (hi - lo) / 2;
+        for j in lo + 1..hi {
+            let d = point_segment_distance(path[j], path[lo], path[hi]);
+            if d > largest {
+                largest = d;
+                split = j;
+            }
+        }
+        let ok = largest <= tolerance
+            && path[lo] != path[hi]
+            && certify(domain, path[lo], path[hi], s, budget, cancel)?;
+        if ok {
+            if chunk.last() != Some(&path[lo]) {
+                if chunk.len() > 1 {
+                    push(&mut chunks, std::mem::take(&mut chunk))?;
+                } else {
+                    chunk.clear();
+                }
+                push(&mut chunk, path[lo])?;
+            }
+            push(&mut chunk, path[hi])?;
+        } else if hi - lo > 1 {
+            // DFS en orden de la curva. Nunca interpolar un segmento rechazado.
+            push(&mut pending, (split, hi))?;
+            push(&mut pending, (lo, split))?;
+        } else if chunk.len() > 1 {
+            push(&mut chunks, std::mem::take(&mut chunk))?;
+        } else {
+            chunk.clear();
+        }
+    }
+    if chunk.len() > 1 {
+        push(&mut chunks, chunk)?;
+    }
+    Ok(chunks)
+}
+
+fn contour_stops(points: &[XY]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (i, p) in points.windows(3).enumerate() {
+        let u = unit(p[0], p[1]);
+        let v = unit(p[1], p[2]);
+        let angle = (u[0] * v[1] - u[1] * v[0])
+            .atan2(u[0] * v[0] + u[1] * v[1])
+            .abs();
+        if angle > std::f64::consts::PI / 18.0 + 1e-8 {
+            out.push(i + 1);
+        }
+    }
+    // Fin de cadena; no se supone continuidad con la siguiente entrada.
+    out.push(points.len() - 1);
+    out
+}
+
+fn implicit_contour_layer(
+    domain: &mut LevelMaterial<'_, '_>,
+    bounds: Rect,
+    reserve: f64,
+    params: ComplementParameters,
+    limits: ComplementLimits,
+    turn: TurnParameters,
+    radius: f64,
+    s: Settings,
+    target: f64,
+    budget: &mut Budget,
+    counts: &mut ComplementCounts,
+    result: &mut Vec<ComplementPath>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let cap = limits.max_grid_cells - counts.grid_cells;
+    let fine = params.contour_cell_mm * 0.5;
+    let fine_cells = ((bounds.max[0] - bounds.min[0]) / fine).ceil().max(1.0)
+        * ((bounds.max[1] - bounds.min[1]) / fine).ceil().max(1.0);
+    // Refinar la capa final si cabe en el presupuesto restante. No consumir
+    // el presupuesto de capas intermedias solo para refinar la primera.
+    let step = if reserve == 0.0 && positive(fine) && fine_cells <= cap as f64 {
+        fine
+    } else {
+        params.contour_cell_mm
+    };
+    let lattice = Lattice::new(bounds, step, cap, cancel)?;
     counts.grid_cells += lattice.cells.len();
-    lattice.classify(domain, s, budget, cancel)?;
-    let paths = trace(
+    // Margen de construccion, no tolerancia de colision. El disco aumentado
+    // ayuda a que las cuerdas del offset no invadan la frontera curva.
+    let pad = (step * step / (4.0 * radius))
+        .max(2.0 * turn.chord_error_mm)
+        .max(0.015)
+        + s.boundary_resolution_mm();
+    if !positive(pad) {
+        return Err("Margen de offset invalido".into());
+    }
+    let n = (lattice.dims[0] + 1)
+        .checked_mul(lattice.dims[1] + 1)
+        .ok_or("Vertices de offset fuera de rango")?;
+    let mut states = Vec::new();
+    states
+        .try_reserve_exact(n)
+        .map_err(|_| "Memoria insuficiente para offset")?;
+    for y in 0..=lattice.dims[1] {
+        for x in 0..=lattice.dims[0] {
+            states.push(offset_state(
+                domain,
+                lattice.point([x, y]),
+                pad,
+                s,
+                budget,
+                cancel,
+            )?);
+        }
+    }
+    let paths = offset_paths(
         &lattice,
+        &states,
         limits.max_paths - counts.attempted,
         limits.max_points_per_path,
         cancel,
+        |mut free, mut blocked| {
+            for _ in 0..12 {
+                check_cancel(cancel)?;
+                let mid = std::array::from_fn(|i| free[i] + (blocked[i] - free[i]) * 0.5);
+                if mid == free || mid == blocked {
+                    break;
+                }
+                match offset_state(domain, mid, pad, s, budget, cancel)? {
+                    CellState::Free => free = mid,
+                    CellState::Boundary => blocked = mid,
+                    CellState::Other => return Ok(None),
+                }
+            }
+            Ok(Some(free))
+        },
     )?;
     counts.contour_layers += 1;
-    for mut path in paths {
-        let kind = ComplementKind::Contour {
-            radial_reserve_mm: reserve,
-        };
-        let outcome = evaluate_path(
-            domain,
+    for path in paths {
+        let chunks = certified_offset_chunks(
             &path,
-            kind,
-            Some(turn),
+            (turn.chord_error_mm * 0.2).min(pad * 0.25),
+            domain,
             s,
-            target,
-            limits,
             budget,
-            counts,
-            result,
             cancel,
         )?;
-        if outcome == Outcome::NoEntry {
-            path.reverse();
-            evaluate_path(
-                domain,
-                &path,
-                kind,
-                Some(turn),
-                s,
-                target,
-                limits,
-                budget,
-                counts,
-                result,
-                cancel,
-            )?;
+        if chunks.is_empty() {
+            counts.not_certified += 1;
+        }
+        for mut chunk in chunks {
+            let kind = ComplementKind::Contour {
+                radial_reserve_mm: reserve,
+            };
+            if evaluate_path(
+                domain, &chunk, kind, None, s, target, limits, budget, counts, result, cancel,
+            )? == Outcome::NoEntry
+            {
+                chunk.reverse();
+                evaluate_path(
+                    domain, &chunk, kind, None, s, target, limits, budget, counts, result, cancel,
+                )?;
+            }
         }
     }
     Ok(())
+}
+
+// Seleccionar segmentos cortos de la reticula secundaria por muestras de
+// residual nominal sin resolver, no por el material inicial de cada fila.
+// Un centro candidato puede alcanzar la muestra solo dentro de su disco;
+// la seleccion no prueba acceso ni elimina el residual si no se ejecuta.
+fn localized_graph(
+    graph: &PassGraph,
+    targets: &[XY],
+    radius: f64,
+    cap: usize,
+    cancel: &AtomicBool,
+) -> Result<PassGraph, String> {
+    use super::passes::{PassAxis, PassInterval, PassRow};
+    use std::collections::BTreeMap;
+    if !positive(radius) {
+        return Err("Radio residual invalido".into());
+    }
+    let axis = match graph.axis {
+        PassAxis::X => 0,
+        PassAxis::Y => 1,
+    };
+    let mut spans = BTreeMap::<[usize; 2], Vec<[f64; 2]>>::new();
+    for &p in targets {
+        check_cancel(cancel)?;
+        let a = p[axis];
+        let b = p[1 - axis];
+        let first = graph.rows.partition_point(|r| r.across_mm < b - radius);
+        let last = graph.rows.partition_point(|r| r.across_mm <= b + radius);
+        let mut best: Option<(f64, [usize; 2], f64)> = None;
+        for i in first..last {
+            check_cancel(cancel)?;
+            let row = &graph.rows[i];
+            for (j, iv) in row.intervals.iter().enumerate() {
+                if !iv.possible_cut {
+                    continue;
+                }
+                let q = a.clamp(iv.along_mm[0], iv.along_mm[1]);
+                let d = (q - a).hypot(row.across_mm - b);
+                if d >= radius || best.as_ref().is_some_and(|x| x.0 <= d) {
+                    continue;
+                }
+                best = Some((d, [i, j], q));
+            }
+        }
+        if let Some((_, key, q)) = best {
+            let iv = graph.rows[key[0]].intervals[key[1]].along_mm;
+            let range = [iv[0].max(q - radius * 0.5), iv[1].min(q + radius * 0.5)];
+            if range[1] > range[0] {
+                push(spans.entry(key).or_default(), range)?;
+            }
+        }
+    }
+    let mut rows = Vec::<PassRow>::new();
+    let mut used = 0;
+    for ([i, _], mut intervals) in spans {
+        check_cancel(cancel)?;
+        intervals.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        if rows
+            .last()
+            .is_none_or(|r| r.across_mm != graph.rows[i].across_mm)
+        {
+            push(
+                &mut rows,
+                PassRow {
+                    across_mm: graph.rows[i].across_mm,
+                    intervals: Vec::new(),
+                    uncertified: Vec::new(),
+                },
+            )?;
+        }
+        let row = rows.last_mut().unwrap();
+        for span in intervals {
+            check_cancel(cancel)?;
+            if let Some(last) = row.intervals.last_mut() {
+                if span[0] <= last.along_mm[1] {
+                    last.along_mm[1] = last.along_mm[1].max(span[1]);
+                    continue;
+                }
+            }
+            if used >= cap {
+                return Err("Presupuesto de tramos residuales agotado".into());
+            }
+            used += 1;
+            push(
+                &mut row.intervals,
+                PassInterval {
+                    along_mm: span,
+                    possible_cut: true,
+                },
+            )?;
+        }
+    }
+    Ok(PassGraph {
+        axis: graph.axis,
+        pitch_mm: graph.pitch_mm,
+        rows,
+        edges: Vec::new(),
+        queries: 0,
+    })
 }
 
 impl LevelGeometry<'_> {
@@ -875,19 +1313,7 @@ impl LevelGeometry<'_> {
         };
         let mut counts = ComplementCounts::default();
         let mut complementary = Vec::new();
-        recover(
-            &recovery,
-            sense,
-            &mut domain,
-            s,
-            target,
-            limits,
-            &mut budget,
-            &mut counts,
-            &mut complementary,
-            cancel,
-        )?;
-        let after_recovery = domain.areas();
+        // Contornear primero; reservar el barrido secundario para residual real.
         if let Some(bounds) = bounds {
             for offset in offsets {
                 check_cancel(cancel)?;
@@ -909,6 +1335,27 @@ impl LevelGeometry<'_> {
                 })?;
             }
         }
+        let targets = domain.residual_targets(limits.max_residual_samples, cancel)?;
+        let local = localized_graph(
+            &recovery,
+            &targets,
+            radius,
+            limits.max_paths.saturating_sub(counts.attempted),
+            cancel,
+        )?;
+        recover(
+            &local,
+            sense,
+            &mut domain,
+            s,
+            target,
+            limits,
+            &mut budget,
+            &mut counts,
+            &mut complementary,
+            cancel,
+        )?;
+        let after_recovery = domain.areas();
         let remaining = domain.areas();
         let residual = domain.residual_breakdown(limits.max_residual_samples, cancel)?;
         check_cancel(cancel)?;
@@ -1006,6 +1453,60 @@ mod tests {
         assert!(trace(&grid, 1, 20, &c).is_err());
         c.store(true, Ordering::Relaxed);
         assert!(trace(&grid, 10, 20, &c).is_err());
+    }
+    #[test]
+    fn rough_z_contours_implicit_island_and_diagonal() {
+        let c = AtomicBool::new(false);
+        let grid = lattice([4, 4], vec![CellState::Other; 16]);
+        let mut st = vec![CellState::Free; 25];
+        st[12] = CellState::Boundary;
+        let p = offset_paths(&grid, &st, 10, 40, &c, |a, b| {
+            Ok(Some([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]))
+        })
+        .unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].len(), 5);
+        assert_eq!(p[0].first(), p[0].last());
+        assert!(
+            p[0].windows(2)
+                .all(|p| p[0][0] != p[1][0] && p[0][1] != p[1][1])
+        );
+        assert!(contour_stops(&p[0]).len() >= 4);
+        assert!(offset_paths(&grid, &st, 0, 40, &c, |a, _| Ok(Some(a))).is_err());
+    }
+    #[test]
+    fn rough_z_contours_localized_residual_does_not_repeat_full_row() {
+        let c = AtomicBool::new(false);
+        let graph = PassGraph {
+            axis: PassAxis::X,
+            pitch_mm: Some(1.0),
+            rows: vec![PassRow {
+                across_mm: 2.0,
+                intervals: vec![PassInterval {
+                    along_mm: [0.0, 100.0],
+                    possible_cut: true,
+                }],
+                uncertified: vec![],
+            }],
+            edges: vec![],
+            queries: 0,
+        };
+        let p = localized_graph(
+            &graph,
+            &[[50.0, 2.0], [50.25, 2.0], [90.0, 20.0]],
+            3.0,
+            10,
+            &c,
+        )
+        .unwrap();
+        assert_eq!(p.rows[0].intervals.len(), 1);
+        assert_eq!(p.rows[0].intervals[0].along_mm, [48.5, 51.75]);
+        assert!(
+            localized_graph(&graph, &[], 3.0, 10, &c)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
     }
     #[test]
     fn rough_z_contours_offsets_and_grid_limits() {
