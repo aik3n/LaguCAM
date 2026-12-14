@@ -189,7 +189,11 @@ impl Material for LevelMaterial<'_, '_> {
     }
 }
 
-fn metrics(report: &SweepReport, target: f64, cancel: &AtomicBool) -> Result<PassMetrics, String> {
+pub(super) fn metrics(
+    report: &SweepReport,
+    target: f64,
+    cancel: &AtomicBool,
+) -> Result<PassMetrics, String> {
     let mut m = PassMetrics {
         removed_estimate_mm2: report.removed_estimate_mm2,
         entry_estimate_mm2: report.entry_estimate_mm2,

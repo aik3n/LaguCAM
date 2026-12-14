@@ -4,7 +4,7 @@
 
 Incorporar a LaguCAM una operación completa de desbaste de tres ejes sobre STL, desde el material de entrada hasta una trayectoria XYZ validada y su NC. Retirar material accesible respetando el modelo, sobrematerial, montaje, área y profundidad axial; favorecer continuidad, controlar la carga geométrica y reducir desplazamientos improductivos. La continuidad no es obligatoria cuando perjudica la validez o la cobertura. La carga estimada no equivale a fuerza, potencia ni garantía de carga constante.
 
-Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de desarrollo: 0.1.271. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
+Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de desarrollo: 0.1.272. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
 
 ## Requisitos acordados
 
@@ -34,7 +34,7 @@ Reutilizar los datos existentes del proyecto: STL, herramienta, bruto, origen, �
 
 ## Hoja de ruta
 
-La fase 1 y los núcleos de intervalos de pasada, grafo candidato, material dinámico y planificación provisional de la fase 2 están implementados. La validación local de 0.1.271 ha sido comunicada como correcta por el usuario; no se conservan aquí los registros detallados de Cargo. El resto de la fase 2 y las fases 3 a 6 están pendientes. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
+La fase 1 y los núcleos de intervalos de pasada, grafo candidato, material dinámico, planificación provisional y enlaces tangentes XY de la fase 2 están implementados. La validación local de 0.1.272 ha sido comunicada como correcta por el usuario; no se conservan aquí los registros detallados de Cargo. El resto de la fase 2 y las fases 3 a 6 están pendientes. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
 
 | Fase | Entregable | Criterio de aceptación |
 | --- | --- | --- |
@@ -57,7 +57,9 @@ El núcleo `src/strategies/rough_z/geometry.rs` trabaja en mm del modelo transfo
 
 `src/strategies/rough_z/planning.rs` selecciona un orden provisional de pasadas X/Y, unidireccional (sentido positivo) o bidireccional. Evalúa una semilla pendiente y los vecinos pendientes de la última pasada, con anticipación local de hasta dos pasadas y presupuestos explícitos. Compara retirada estimada, longitud por encima de la carga objetivo, pico de carga, vecindad y distancia entre extremos. La anticipación es transaccional y contabiliza discos de entrada hipotéticos sin barrer el hueco entre pasadas. Solo confirma la primera pasada en material privado del plan. No acredita accesibilidad, enlaces, cobertura completa ni optimalidad global; no concatenar sus puntos como trayectoria.
 
-Siguiente tarea: giros y enlaces tangentes, con validación geométrica y reevaluación del material y la carga del recorrido realmente enlazado. Después, entradas, contorneado y residual accesible; contrastar el nivel completo con los casos del laboratorio. No integrar UI, persistencia ni NC en esta fase.
+`src/strategies/rough_z/turns.rs` genera candidatos de enlace tangente entre extremos de pasadas completas, con arcos y rectas, radio nominal mínimo, tolerancia de flecha y límite de longitud. Discretiza los arcos en segmentos rectos, comprueba los segmentos frente al dominio geométrico y compara longitud por encima de la carga objetivo, pico de carga y longitud de enlace. Repite el orden provisional sobre material inicial fresco y confirma los barridos nominales de enlaces y pasadas; si no hay enlace admisible, conserva una entrada independiente pendiente. No acredita la accesibilidad XYZ ni optimiza conjuntamente el orden de las pasadas y los giros. No concatenar los grupos separados por entradas pendientes.
+
+Siguiente tarea: entradas y accesibilidad, con validación de los accesos y sus barridos XYZ antes de aceptar las cadenas de pasadas. Después, contorneado y residual accesible; contrastar el nivel completo con los casos del laboratorio. No integrar UI, persistencia ni NC en esta fase.
 
 ### Decisiones técnicas y condiciones de avance
 

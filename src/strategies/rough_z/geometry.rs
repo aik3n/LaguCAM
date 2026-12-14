@@ -19,6 +19,9 @@ pub mod material;
 #[path = "planning.rs"]
 pub mod planning;
 
+#[path = "turns.rs"]
+pub mod turns;
+
 // Margen horizontal numerico adicional, no tolerancia de mecanizado.
 const XY_GUARD_MM: f64 = 1e-6;
 
@@ -1140,6 +1143,7 @@ mod tests {
             };
             assert_eq!(p.points, points);
         }
+        turns::check_with_real_geometry(&mut g, &cancel);
         cancel.store(true, Ordering::Relaxed);
         assert!(g.classify_center([10.0; 2], &cancel).is_err());
     }

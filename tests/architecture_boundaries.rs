@@ -49,7 +49,13 @@ const CORES: &[(&str, &[&str])] = &[
     ),
     (
         "rough_z",
-        &["geometry.rs", "passes.rs", "material.rs", "planning.rs"],
+        &[
+            "geometry.rs",
+            "passes.rs",
+            "material.rs",
+            "planning.rs",
+            "turns.rs",
+        ],
     ),
 ];
 

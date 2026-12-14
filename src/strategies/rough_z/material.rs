@@ -735,6 +735,17 @@ impl LevelMaterial<'_, '_> {
         )
     }
 
+    /// Consultar la misma geometria vinculada al material de este nivel.
+    /// No modifica material ni convierte un candidato en movimiento.
+    pub(super) fn classify_link_segment(
+        &mut self,
+        a: [f64; 2],
+        b: [f64; 2],
+        cancel: &AtomicBool,
+    ) -> Result<CenterClass, String> {
+        self.geometry.classify_segment_envelope(a, b, cancel)
+    }
+
     /// Confirma exclusivamente material interno de planificacion. El acceso
     /// inicial y los movimientos XYZ deben validarse en etapas posteriores.
     pub fn commit_path(
