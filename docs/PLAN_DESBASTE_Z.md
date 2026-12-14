@@ -4,7 +4,7 @@
 
 Incorporar a LaguCAM una operación completa de desbaste de tres ejes sobre STL, desde el material de entrada hasta una trayectoria XYZ validada y su NC. Retirar material accesible respetando el modelo, sobrematerial, montaje, área y profundidad axial; favorecer continuidad, controlar la carga geométrica y reducir desplazamientos improductivos. La continuidad no es obligatoria cuando perjudica la validez o la cobertura. La carga estimada no equivale a fuerza, potencia ni garantía de carga constante.
 
-Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de desarrollo: 0.1.274. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
+Referencia funcional: [`lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html`](../lab/LaguCAM_Desbaste_Z_Entrada_helicoidal.html), blob Git `7ea1f60219d4fab3a81d22e839dfbccfea9a5d3d`. Base de desarrollo: 0.1.275. El laboratorio admite cambios justificados mediante pruebas; no se exige una traducción literal. El informe incluido en el HTML es una referencia histórica, no una prueba nueva ni una certificación 3D.
 
 ## Requisitos acordados
 
@@ -34,7 +34,7 @@ Reutilizar los datos existentes del proyecto: STL, herramienta, bruto, origen, �
 
 ## Hoja de ruta
 
-La fase 1 y los núcleos de intervalos de pasada, grafo candidato, material dinámico, planificación provisional, enlaces tangentes XY, accesos locales, recuperación residual y contorneado complementario de la fase 2 están implementados. La validación local de 0.1.274 ha sido comunicada como correcta por el usuario; no se conservan aquí los registros detallados de Cargo. La validación integral de la fase 2 y las fases 3 a 6 están pendientes. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
+La fase 1 y los núcleos de la fase 2 están implementados de forma aislada. El banco integral de 0.1.275 ha ejecutado 20 configuraciones de los 11 casos del laboratorio en la copia del usuario. Los informes aportados no registran infracciones geométricas, pero revelan fragmentación, accesibilidad y cobertura insuficientes. El banco queda como referencia A/B, no como aceptación de la estrategia. La fase 2 sigue abierta; las fases 3 a 6 están pendientes. Cada fase puede requerir varias revisiones; no asignar números de versión por adelantado. La aceptación se basa en pruebas reproducibles, no solo en inspección visual.
 
 | Fase | Entregable | Criterio de aceptación |
 | --- | --- | --- |
@@ -63,7 +63,7 @@ El núcleo `src/strategies/rough_z/geometry.rs` trabaja en mm del modelo transfo
 
 `src/strategies/rough_z/contours.rs` reproduce el desbaste con accesos locales y mantiene el mismo material nominal para la recuperación residual con una retícula X/Y más fina y el contorneado opcional. El contorno sigue fronteras de celdas de centros certificadas, reduce progresivamente solo la reserva radial y evalúa redondeos y barridos complementarios con accesos certificados; conserva paradas explícitas cuando no procede redondear. El material restante se clasifica por muestras en modelo protegido, banda de reserva, exterior de operación, restricciones de montaje o espacio de trabajo y residual sin resolver. La banda de reserva pendiente con contorneado habilitado no equivale a reserva intencional. No se acredita cobertura exhaustiva, accesibilidad física ni fluidez de todos los contornos.
 
-Siguiente tarea: validación integral del núcleo de un nivel frente a los casos del laboratorio, con auditoría geométrica y axial, cobertura y residual, carga, continuidad, accesos, tiempo y memoria. Resolver las deficiencias reproducibles antes de cerrar la fase 2 y pasar al multinivel. No integrar UI, persistencia ni NC en esta fase.
+Siguiente tarea: migrar la lógica de decisión del laboratorio HTML original al núcleo Rust conservando las certificaciones STL y el material nominal. Priorizar chooseStart, lookahead, candidateLinks, anticipated, entryPlan y runRoughing: accesos reales, encadenamiento, retroceso previo al giro y previsiones sobre el recorrido continuo. Revisar después contorneado y entradas interiores, y repetir el banco con los mismos parámetros. Empezar por el cuadrado girado; referencia 0.1.275: 99,88394 % nominal, 81 entradas, 13 pasadas principales, 74 complementarias, cero infracciones detectadas. La referencia histórica HTML de dos entradas no es una comparación idéntica. No cerrar la fase 2 ni integrar UI, persistencia, NC o multinivel hasta obtener resultados funcionales satisfactorios.
 
 ### Decisiones técnicas y condiciones de avance
 

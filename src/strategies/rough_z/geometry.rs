@@ -28,6 +28,10 @@ pub mod entries;
 #[path = "contours.rs"]
 pub mod contours;
 
+#[cfg(all(test, windows))]
+#[path = "validation_lab.rs"]
+mod validation_lab;
+
 // Margen horizontal numerico adicional, no tolerancia de mecanizado.
 const XY_GUARD_MM: f64 = 1e-6;
 
