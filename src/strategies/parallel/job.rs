@@ -55,7 +55,7 @@ pub(crate) fn start(
     cam.prepare_geometry_cache(&provenance);
     let mut effective = params;
     effective.diameter = tool.diameter_model();
-    let plan = SamplingPlan::for_project(model.bounds, effective, area_xy, project.clearance_mm)?
+    let plan = SamplingPlan::for_domain(model.bounds, effective, area_xy, project.clearance_mm)?
         .with_conditions(conditions)?
         .with_geometry(cam.geometry_step_mm())?
         .with_stock(project.stock.as_ref())?

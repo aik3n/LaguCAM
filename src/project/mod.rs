@@ -18,14 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_MODEL_SESSION: AtomicU64 = AtomicU64::new(1);
 
-pub const DEFAULT_CLEARANCE_MM: f64 = 10.0;
-
-pub fn validate_clearance_mm(value: f64) -> Result<(), String> {
-    if !value.is_finite() || value <= 0.0 || value > 1_000_000.0 {
-        return Err("Despeje global invalido: requiere un valor positivo y finito".into());
-    }
-    Ok(())
-}
+pub use cam_libre_visor::cam_inputs::{DEFAULT_CLEARANCE_MM, validate_clearance_mm};
 use display::StockDisplay;
 use model::ModelReference;
 use model_transform::ModelTransform;

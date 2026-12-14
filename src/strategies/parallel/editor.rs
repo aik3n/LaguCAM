@@ -134,7 +134,7 @@ pub(crate) fn show_estimate(
                 let mut effective = *p;
                 // El diametro serializado es legado: no es fuente CAM.
                 effective.diameter = resolved.diameter_model();
-                SamplingPlan::for_project(bounds, effective, area_xy, project.clearance_mm)
+                SamplingPlan::for_domain(bounds, effective, area_xy, project.clearance_mm)
                     .and_then(|plan| plan.with_geometry(cam.geometry_step_mm()))
                     .and_then(|plan| plan.with_stock(project.stock.as_ref()))
                     .and_then(|plan| {

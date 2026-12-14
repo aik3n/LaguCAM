@@ -17,32 +17,7 @@ pub fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Bounds {
-    pub min: [f64; 3],
-    pub max: [f64; 3],
-}
-
-impl Bounds {
-    fn empty() -> Self {
-        Self {
-            min: [f64::INFINITY; 3],
-            max: [f64::NEG_INFINITY; 3],
-        }
-    }
-    fn add(&mut self, p: [f32; 3]) {
-        for (a, value) in p.into_iter().enumerate() {
-            self.min[a] = self.min[a].min(value as f64);
-            self.max[a] = self.max[a].max(value as f64);
-        }
-    }
-    pub fn dimensions(&self) -> [f64; 3] {
-        std::array::from_fn(|i| self.max[i] - self.min[i])
-    }
-    pub fn center(&self) -> [f64; 3] {
-        std::array::from_fn(|i| self.min[i] + (self.max[i] - self.min[i]) * 0.5)
-    }
-}
+pub use cam_libre_visor::cam_inputs::Bounds;
 
 #[derive(Debug, Clone, Copy)]
 pub struct StlInfo {
@@ -120,14 +95,20 @@ where
         return Err("STL vacío".into());
     }
     let mut record = [0; 50];
-    let mut bounds = Bounds::empty();
+    let mut bounds = Bounds {
+        min: [f64::INFINITY; 3],
+        max: [f64::NEG_INFINITY; 3],
+    };
     for i in 0..triangles {
         check_cancel(cancel)?;
         reader
             .read_exact(&mut record)
             .map_err(|e| format!("STL truncado: {e}"))?;
         for p in parse_triangle(&record)? {
-            bounds.add(p);
+            for (a, value) in p.into_iter().enumerate() {
+                bounds.min[a] = bounds.min[a].min(value as f64);
+                bounds.max[a] = bounds.max[a].max(value as f64);
+            }
         }
         if i % 16_384 == 0 {
             progress.store(

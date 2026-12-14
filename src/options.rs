@@ -45,12 +45,7 @@ impl GeometrySettings {
     }
 }
 
-pub(crate) fn validate_geometry_step(step: Option<f64>) -> Result<(), String> {
-    if step.is_some_and(|s| !s.is_finite() || !(0.001..=1000.0).contains(&s)) {
-        return Err("Resolucion geometrica Z-grid invalida (0.001..1000 mm)".into());
-    }
-    Ok(())
-}
+pub(crate) use cam_libre_visor::cam_inputs::validate_geometry_step;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

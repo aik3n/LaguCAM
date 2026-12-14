@@ -2,32 +2,10 @@
 pub use crate::strategies::parallel::params::ParallelTestParameters;
 use crate::tools::model::ToolId;
 use cam_libre_visor::cam_contract::CuttingConditions;
+pub use cam_libre_visor::cam_inputs::AreaXY;
 #[cfg(test)]
 use cam_libre_visor::toolpath::RasterPattern;
 use serde::{Deserialize, Serialize};
-/// Region XY en coordenadas del modelo transformado (mm), no del cero CNC.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AreaXY {
-    pub x_min: f64,
-    pub x_max: f64,
-    pub y_min: f64,
-    pub y_max: f64,
-}
-
-impl AreaXY {
-    pub fn validate(self) -> Result<(), String> {
-        if ![self.x_min, self.x_max, self.y_min, self.y_max]
-            .iter()
-            .all(|v| v.is_finite())
-            || self.x_min >= self.x_max
-            || self.y_min >= self.y_max
-        {
-            return Err("Zona XY invalida: minimo inferior al maximo y valores finitos".into());
-        }
-        Ok(())
-    }
-}
 
 /// Profundidades positivas medidas desde la cara superior del bruto.
 /// Definir una cota inicial inferior no acredita material ya eliminado.
