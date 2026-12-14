@@ -115,6 +115,12 @@ Las flechas representan flujo de datos, no importaciones Rust. El adaptador de i
 - Es responsable del homing, origen de trabajo real, posición inicial física, herramienta montada, fijaciones, límites y preparación del controlador.
 - LaguCAM no sustituye dichas comprobaciones ni convierte el G-code generado en físicamente seguro.
 
+## Control de límites arquitectónicos
+
+- `tests/architecture_boundaries.rs` controla referencias textuales a dependencias prohibidas en los núcleos actuales y módulos NC/material. Es una alarma conservadora sobre convenciones de código Rust, no un analizador semántico completo ni una prueba de ausencia de ciclos transitivos. Los módulos de núcleo paralelo se compilan también en las pruebas aisladas de biblioteca.
+- Al añadir una estrategia, registrar sus archivos de núcleo en la prueba de límites y revisar los servicios comunes y adaptadores que consume. La lista explícita de archivos no obliga a reproducir la estructura interna del acabado paralelo.
+- `tests/nc_material_authority.rs` verifica redondeo del NC definitivo, enlaces de lote y equivalencia del material con una interpretación independiente de la procedencia CAM. No implica soporte general de importación de NC externo en la UI.
+
 ## Invariantes transversales
 
 - **CAM neutral != NC final != simulación != verificación de seguridad**. No intercambiar las responsabilidades.
