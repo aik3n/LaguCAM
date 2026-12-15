@@ -1,6 +1,7 @@
 //! Adaptador de entradas fisicas Z. No ejecuta el nucleo ni publica resultados.
 //! Las cotas son mm del modelo transformado, no coordenadas del cero CNC.
 use super::{
+    rough_z_domain::{RoughZMounting, resolve_clearance, resolve_operation, resolve_stock},
     rough_z_geometry::{LevelInputs, MaterialInput},
     rough_z_params::{RoughZCalculationInputs, RoughZParameters},
 };
@@ -14,7 +15,7 @@ use crate::{
 use cam_libre_visor::{
     cam_contract::CuttingConditions,
     cam_geometry::{stl::GeometryAffine, tool_profile::CutterGeometry},
-    cam_inputs::{AreaXY, Bounds, validate_clearance_mm},
+    cam_inputs::{AreaXY, Bounds},
 };
 use std::path::{Path, PathBuf};
 
@@ -35,15 +36,6 @@ pub(super) struct RoughZPhysicalInputs {
     nominal_cutter: CutterGeometry,
 }
 
-fn bounds_valid(b: Bounds) -> bool {
-    (0..3).all(|i| {
-        b.min[i].is_finite()
-            && b.max[i].is_finite()
-            && b.min[i] < b.max[i]
-            && (b.max[i] - b.min[i]).is_finite()
-    })
-}
-
 impl RoughZPhysicalInputs {
     /// Resolver datos del proyecto sin depender de un OperationKind aun no registrado.
     /// Esta comprobacion de la fuente no sustituye la procedencia CAM ni la
@@ -59,15 +51,7 @@ impl RoughZPhysicalInputs {
     ) -> Result<Self, String> {
         let calculation = RoughZCalculationInputs::capture(parameters, conditions)?;
         let model = project.model.as_ref().ok_or("Falta el STL del proyecto")?;
-        let stock_ref = project.stock.as_ref().ok_or("Falta configurar el bruto")?;
-        stock_ref.validate().map_err(str::to_owned)?;
-        let stock = Bounds {
-            min: stock_ref.min,
-            max: stock_ref.max().ok_or("Bruto invalido")?,
-        };
-        if !bounds_valid(stock) {
-            return Err("Bruto Z no representable".into());
-        }
+        let stock = resolve_stock(project)?;
         let affine = project.model_transform.affine(&model.raw_bounds)?;
         let transformed = project
             .model_transform
@@ -75,64 +59,13 @@ impl RoughZPhysicalInputs {
         if transformed.min != model.bounds.min || transformed.max != model.bounds.max {
             return Err("Limites STL transformados incoherentes con el proyecto".into());
         }
-        let area = area.model_bounds(project)?;
-        let operation = Bounds {
-            min: area.min,
-            max: area.max,
-        };
-        if !bounds_valid(operation)
-            || (0..3)
-                .any(|i| operation.min[i].max(stock.min[i]) >= operation.max[i].min(stock.max[i]))
-        {
-            return Err("Area Z sin interseccion volumetrica con el bruto".into());
-        }
-        // El bruto original es una caja llena. Un techo inferior no acredita
-        // que se haya retirado el material situado encima de la operacion.
-        if operation.max[2] < stock.max[2] {
-            return Err(
-                "El techo del area Z queda bajo el bruto original; material superior no retirado"
-                    .into(),
-            );
-        }
+        let operation = resolve_operation(project, area, stock)?;
         let floor_z = operation.min[2].max(stock.min[2]);
-        let rect = project
-            .workspace
-            .rectangle(stock.min, stock.max)
-            .map_err(str::to_owned)?;
-        let workspace = AreaXY {
-            x_min: rect.min[0],
-            x_max: rect.max[0],
-            y_min: rect.min[1],
-            y_max: rect.max[1],
-        };
-        workspace.validate()?;
-        // Mantener exactamente la cota comun de C1. No elevarla por montaje.
-        validate_clearance_mm(project.clearance_mm)?;
-        let top = model.bounds.max[2].max(stock.max[2]);
-        let clearance_z = top + project.clearance_mm;
-        if !clearance_z.is_finite() || clearance_z <= top {
-            return Err("Despeje global Z no representable".into());
-        }
-        let mut obstacles = Vec::new();
-        obstacles
-            .try_reserve(project.obstacles.iter().filter(|o| o.active).count())
-            .map_err(|_| "Memoria insuficiente para montaje Z")?;
-        for obstacle in project.obstacles.iter().filter(|o| o.active) {
-            let (min, max) = obstacle
-                .bounds(stock.min)
-                .map_err(|e| format!("{}: {e}", obstacle.name))?;
-            let bounds = Bounds { min, max };
-            if !bounds_valid(bounds) {
-                return Err(format!("Obstaculo Z no representable: {}", obstacle.name));
-            }
-            if bounds.max[2] >= clearance_z {
-                return Err(format!(
-                    "Obstaculo activo alcanza el despeje global Z: {}",
-                    obstacle.name
-                ));
-            }
-            obstacles.push(bounds);
-        }
+        let clearance_z = resolve_clearance(project, stock)?;
+        let RoughZMounting {
+            workspace,
+            obstacles,
+        } = RoughZMounting::capture(project, stock, clearance_z)?;
         let tool = resolve_cutter(library, tool_id, 1.0)?;
         tool.ensure_supported()?;
         let nominal_cutter = match tool.cutter {

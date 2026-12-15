@@ -3,7 +3,9 @@
 use super::operations::{
     AreaXY, AreaZ, Operation, OperationArea, OperationKind, OperationStatus, nc_tool_number_valid,
 };
-use crate::strategies::parallel::params::SavedParallelParameters;
+use crate::strategies::{
+    parallel::params::SavedParallelParameters, rough_z_params::RoughZParameters,
+};
 use crate::tools::model::{ToolId, validate_tool_id};
 use cam_libre_visor::cam_contract::CuttingConditions;
 use serde::{Deserialize, Serialize};
@@ -58,15 +60,50 @@ pub struct SavedOperation {
     pub toolpath_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_test: Option<SavedParallelParameters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rough_z_layered: Option<SavedRoughZParameters>,
+}
+
+/// Nuevo tipo de disco v3, distinto de las estrategias retiradas.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedRoughZParameters {
+    pub parameters: RoughZParameters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutting_feed_mm_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_rpm: Option<f64>,
+}
+
+impl SavedRoughZParameters {
+    fn from_parts(parameters: RoughZParameters, conditions: CuttingConditions) -> Self {
+        Self {
+            parameters,
+            cutting_feed_mm_min: conditions.feed_mm_min,
+            spindle_rpm: conditions.spindle_rpm,
+        }
+    }
+    fn conditions(self) -> CuttingConditions {
+        CuttingConditions {
+            feed_mm_min: self.cutting_feed_mm_min,
+            spindle_rpm: self.spindle_rpm,
+        }
+    }
 }
 
 impl SavedOperation {
     pub(super) fn capture(op: &Operation) -> Self {
-        let (kind, parallel_test) = match &op.kind {
-            OperationKind::Placeholder => ("placeholder", None),
+        let (kind, parallel_test, rough_z_layered) = match &op.kind {
+            OperationKind::Placeholder => ("placeholder", None, None),
             OperationKind::ParallelTest(params) => (
                 "parallel_test",
                 Some(SavedParallelParameters::from_parts(*params, op.conditions)),
+                None,
+            ),
+            OperationKind::RoughZ(params) => (
+                "rough_z_layered",
+                None,
+                Some(SavedRoughZParameters::from_parts(*params, op.conditions)),
             ),
         };
         let status = if matches!(&op.kind, OperationKind::Placeholder) {
@@ -93,14 +130,18 @@ impl SavedOperation {
             tool_number: op.tool_number,
             toolpath_id: op.toolpath_id,
             parallel_test,
+            rough_z_layered,
         }
     }
 
     // No deducir la estrategia por la mera presencia de un bloque de parametros.
     fn decoded_kind(&self) -> Result<OperationKind, String> {
-        match (self.kind.as_str(), self.parallel_test) {
-            ("placeholder", None) => Ok(OperationKind::Placeholder),
-            ("parallel_test", Some(params)) => Ok(OperationKind::ParallelTest(params.parameters())),
+        match (self.kind.as_str(), self.parallel_test, self.rough_z_layered) {
+            ("placeholder", None, None) => Ok(OperationKind::Placeholder),
+            ("parallel_test", Some(params), None) => {
+                Ok(OperationKind::ParallelTest(params.parameters()))
+            }
+            ("rough_z_layered", None, Some(saved)) => Ok(OperationKind::RoughZ(saved.parameters)),
             _ => Err("Tipo o parametros de operacion incompatibles".into()),
         }
     }
@@ -137,6 +178,9 @@ impl SavedOperation {
     }
 
     fn decoded_conditions(&self) -> CuttingConditions {
+        if let Some(saved) = self.rough_z_layered {
+            return saved.conditions();
+        }
         self.parallel_test.map_or_else(
             CuttingConditions::default,
             SavedParallelParameters::conditions,
@@ -170,7 +214,7 @@ impl SavedOperation {
             .validate_optional()
             .map_err(|e| e.to_string())?;
         if !matches!(&kind, OperationKind::Placeholder) && self.toolpath_id.is_some() {
-            return Err("La operación TEST no guarda trayectorias persistentes".into());
+            return Err("La operación CAM no guarda trayectorias persistentes".into());
         }
         Ok(())
     }
@@ -204,6 +248,76 @@ impl SavedOperation {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rough_z_registration_roundtrip_preserves_config_and_resets_status() {
+        use crate::strategies::rough_z_params::{MaterialSource, RoughZEntry};
+        let mut ops = crate::project::operations::Operations::default();
+        let i = ops.add_new().unwrap();
+        let op = &mut ops.items[i];
+        op.kind = OperationKind::RoughZ(RoughZParameters {
+            material: MaterialSource::PreviousActiveOperations,
+            entry: RoughZEntry::Helix {
+                radius_mm: 2.0,
+                max_drop_per_turn_mm: 0.5,
+            },
+            ..Default::default()
+        });
+        op.conditions = CuttingConditions {
+            feed_mm_min: Some(1700.0),
+            spindle_rpm: None,
+        };
+        op.active = false;
+        op.visible = false;
+        op.status = OperationStatus::Ready;
+        let saved = SavedOperation::capture(op);
+        let wire = serde_json::to_value(&saved).unwrap();
+        assert_eq!(wire["kind"], "rough_z_layered");
+        assert!(wire.get("parallel_test").is_none());
+        assert_eq!(wire["status"], "not_calculated");
+        let decoded: SavedOperation = serde_json::from_value(wire).unwrap();
+        decoded
+            .validate(crate::project::DEFAULT_CLEARANCE_MM)
+            .unwrap();
+        let restored = decoded.restore().unwrap();
+        assert_eq!(restored.kind, op.kind);
+        assert_eq!(restored.conditions, op.conditions);
+        assert_eq!(restored.area, op.area);
+        assert!(!restored.active && !restored.visible);
+        assert_eq!(restored.status, OperationStatus::NotCalculated);
+    }
+
+    #[test]
+    fn rough_z_registration_rejects_mixed_missing_and_invalid_payloads() {
+        let mut ops = crate::project::operations::Operations::default();
+        let i = ops.add_new().unwrap();
+        ops.items[i].kind = OperationKind::RoughZ(Default::default());
+        let good = SavedOperation::capture(&ops.items[i]);
+        let clearance = crate::project::DEFAULT_CLEARANCE_MM;
+        good.validate(clearance).unwrap();
+        let mut bad = good.clone();
+        bad.parallel_test = Some(SavedParallelParameters::from_parts(
+            Default::default(),
+            Default::default(),
+        ));
+        assert!(bad.validate(clearance).is_err());
+        bad = good.clone();
+        bad.rough_z_layered = None;
+        assert!(bad.restore().is_err());
+        bad = good.clone();
+        bad.rough_z_layered
+            .as_mut()
+            .unwrap()
+            .parameters
+            .max_axial_mm = 0.0;
+        assert!(bad.validate(clearance).is_err());
+        bad = good.clone();
+        bad.toolpath_id = Some(1);
+        assert!(bad.validate(clearance).is_err());
+        let mut wire = serde_json::to_value(good).unwrap();
+        wire["rough_z_layered"]["parameters"]["unknown"] = json!(1);
+        assert!(serde_json::from_value::<SavedOperation>(wire).is_err());
+    }
 
     #[test]
     fn migrates_legacy_parallel_xy_to_common_area() {

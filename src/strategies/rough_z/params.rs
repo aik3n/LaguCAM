@@ -1,15 +1,16 @@
 //! Parametros de operacion y procedencia especifica del desbaste Z.
 //! No contiene geometria efectiva, datos de montaje ni politicas de otras estrategias.
+#[cfg(test)]
 use super::rough_z_geometry::contours::FeedParameters;
 use cam_libre_visor::cam_contract::CuttingConditions;
 use serde::{Deserialize, Serialize};
 
 // Incrementar si cambia la semantica de calculo o sus constantes internas.
-pub(super) const CALCULATION_VERSION: u32 = 1;
+pub(crate) const CALCULATION_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum MaterialSource {
+pub(crate) enum MaterialSource {
     #[default]
     OriginalStock,
     PreviousActiveOperations,
@@ -17,7 +18,7 @@ pub(super) enum MaterialSource {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum RoughZDirection {
+pub(crate) enum RoughZDirection {
     #[default]
     X,
     Y,
@@ -25,7 +26,7 @@ pub(super) enum RoughZDirection {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum RoughZSense {
+pub(crate) enum RoughZSense {
     Unidirectional,
     #[default]
     Bidirectional,
@@ -35,7 +36,7 @@ pub(super) enum RoughZSense {
 /// La tolerancia de discretizacion pertenece al futuro adaptador geometrico.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum RoughZEntry {
+pub(crate) enum RoughZEntry {
     #[default]
     None,
     Vertical,
@@ -53,7 +54,7 @@ pub(super) enum RoughZEntry {
 /// Bruto, herramienta, area, montaje y despeje global se resuelven aparte.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RoughZParameters {
+pub(crate) struct RoughZParameters {
     pub material: MaterialSource,
     pub direction: RoughZDirection,
     pub sense: RoughZSense,
@@ -107,7 +108,7 @@ fn feed(value: f64) -> bool {
 impl RoughZParameters {
     /// Validacion de configuracion independiente de la geometria y la maquina.
     /// Permite configurar material previo, pero no calcularlo hasta fase 5.
-    pub(super) fn validate(self) -> Result<(), String> {
+    pub(crate) fn validate(self) -> Result<(), String> {
         if !positive(self.max_step_percent) || self.max_step_percent > 100.0 {
             return Err("Paso lateral Z: debe estar en (0, 100] %".into());
         }
@@ -148,17 +149,17 @@ impl RoughZParameters {
 
 /// Instantanea tipada de las entradas especificas que afectan a la planificacion.
 /// S no participa en el algoritmo; F si modifica el coste de alternativas y
-/// los avances efectivos. El futuro CamProvenance la comparara junto al montaje,
+/// los avances efectivos. CamProvenance la compara junto al montaje,
 /// herramienta, STL, bruto, dominio efectivo, despeje y version del calculo.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct RoughZCalculationInputs {
+pub(crate) struct RoughZCalculationInputs {
     pub parameters: RoughZParameters,
     pub nominal_feed_mm_min: f64,
     pub version: u32,
 }
 
 impl RoughZCalculationInputs {
-    pub(super) fn capture(
+    pub(crate) fn capture(
         parameters: RoughZParameters,
         conditions: CuttingConditions,
     ) -> Result<Self, String> {
@@ -185,7 +186,8 @@ impl RoughZCalculationInputs {
     }
 
     /// Mismo tipo que consume el nucleo, sin introducir valores por defecto.
-    pub(super) fn feed_parameters(self) -> FeedParameters {
+    #[cfg(test)]
+    pub(crate) fn feed_parameters(self) -> FeedParameters {
         FeedParameters {
             nominal_mm_min: self.nominal_feed_mm_min,
             reduced_percent: self.parameters.reduced_feed_percent,

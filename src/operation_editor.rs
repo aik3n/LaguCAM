@@ -338,7 +338,7 @@ impl OperationEditor {
         }
         let offset = match &self.editor_draft.as_ref()?.kind {
             OperationKind::ParallelTest(p) => p.approach_mm,
-            OperationKind::Placeholder => return None,
+            OperationKind::Placeholder | OperationKind::RoughZ(_) => return None,
         };
         Some((Target::Approach(index), offset))
     }
@@ -370,7 +370,7 @@ impl OperationEditor {
                 if let Some(draft) = &mut self.editor_draft {
                     match &mut draft.kind {
                         OperationKind::ParallelTest(p) => p.approach_mm = value,
-                        OperationKind::Placeholder => {}
+                        OperationKind::Placeholder | OperationKind::RoughZ(_) => {}
                     }
                 }
             }
@@ -547,6 +547,7 @@ impl OperationEditor {
                                 let previous = match &draft.kind {
                                     OperationKind::Placeholder => 0,
                                     OperationKind::ParallelTest(_) => 1,
+                                    OperationKind::RoughZ(_) => 2,
                                 };
                                 let mut selected = previous;
                                 ui.add_enabled_ui(!running, |ui| {
@@ -556,6 +557,7 @@ impl OperationEditor {
                                             .width(240.0)
                                             .selected_text(match previous {
                                                 1 => "Acabado paralelo - TEST",
+                                                2 => "Desbaste Z - experimental",
                                                 _ => "Sin seleccionar",
                                             })
                                             .show_ui(ui, |ui| {
@@ -581,6 +583,9 @@ impl OperationEditor {
                                     OperationKind::ParallelTest(p) => parallel_editor::show_strategy_fields(
                                         ui, p, units, running, cam.geometry_step_mm(),
                                     ),
+                                    OperationKind::RoughZ(_) => {
+                                        ui.small("Desbaste Z registrado. Editor y ejecucion especificos aun no integrados.");
+                                    }
                                     OperationKind::Placeholder => {
                                         ui.small("Selecciona una estrategia para acceder a sus parametros.");
                                     }
@@ -627,6 +632,9 @@ impl OperationEditor {
                                     OperationKind::ParallelTest(p) => parallel_editor::show_motion_fields(
                                         ui, p, units, running, project.clearance_mm,
                                     ),
+                                    OperationKind::RoughZ(_) => {
+                                        ui.small("El desbaste Z utiliza el despeje global del proyecto.");
+                                    }
                                     OperationKind::Placeholder => {
                                         ui.small("Selecciona una estrategia para configurar las alturas.");
                                     }
@@ -649,6 +657,9 @@ impl OperationEditor {
                     OperationKind::ParallelTest(p) => parallel_editor::show_estimate(
                         ui, p, draft.area.parallel_xy(project).ok().flatten(), project, draft.tool_id.as_deref(), tool_library, cam, validation.is_ok() && area_support.is_ok(),
                     ),
+                    OperationKind::RoughZ(_) => {
+                        ui.small("Desbaste Z: calculo y exportacion no disponibles en esta revision.");
+                    }
                     OperationKind::Placeholder => {
                         if validation.is_ok() {
                             ui.small("Una operacion sin estrategia no puede generar.");

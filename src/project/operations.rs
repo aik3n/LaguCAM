@@ -1,5 +1,6 @@
 //! Operaciones CAM: definiciones persistentes, independientes del visor y de OpenGL.
 pub use crate::strategies::parallel::params::ParallelTestParameters;
+use crate::strategies::{rough_z_domain, rough_z_params::RoughZParameters};
 use crate::tools::model::ToolId;
 use cam_libre_visor::cam_contract::CuttingConditions;
 pub use cam_libre_visor::cam_inputs::AreaXY;
@@ -256,6 +257,7 @@ impl OperationArea {
 pub enum OperationKind {
     Placeholder,
     ParallelTest(ParallelTestParameters),
+    RoughZ(RoughZParameters),
 }
 
 impl OperationKind {
@@ -263,6 +265,7 @@ impl OperationKind {
         match self {
             Self::Placeholder => Ok(()),
             Self::ParallelTest(params) => params.validate(),
+            Self::RoughZ(params) => params.validate(),
         }
     }
 
@@ -270,6 +273,10 @@ impl OperationKind {
         match self {
             Self::Placeholder => Ok(()),
             Self::ParallelTest(params) => params.validate_with_clearance(clearance_mm),
+            Self::RoughZ(params) => {
+                super::validate_clearance_mm(clearance_mm)?;
+                params.validate()
+            }
         }
     }
     /// Los limites no soportados pueden guardarse, pero no calcularse.
@@ -282,6 +289,12 @@ impl OperationKind {
         match self {
             Self::Placeholder => Ok(()),
             Self::ParallelTest(_) => area.parallel_xy(project).map(|_| ()),
+            Self::RoughZ(_) => rough_z_domain::resolve_operation(
+                project,
+                area,
+                rough_z_domain::resolve_stock(project)?,
+            )
+            .map(|_| ()),
         }
     }
 }
@@ -913,6 +926,14 @@ impl Operation {
         match &self.kind {
             OperationKind::Placeholder => {
                 text.push_str("Sin estrategia. Doble clic para seleccionar una.\n")
+            }
+            OperationKind::RoughZ(p) => {
+                let _ = writeln!(
+                    text,
+                    "Estrategia: Desbaste Z experimental\nPaso lateral: {} %\nPaso axial: {}\nEjecucion aun no integrada",
+                    p.max_step_percent,
+                    length(p.max_axial_mm)
+                );
             }
             OperationKind::ParallelTest(p) => {
                 let _ = writeln!(

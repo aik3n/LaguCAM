@@ -1,14 +1,15 @@
 //! Estrategias CAM incorporadas.
 pub(crate) mod parallel;
 
-// Regresion de la preparacion geometrica con la transformacion real del proyecto.
-// La operacion de desbaste todavia no se registra en el despachador.
-#[cfg(all(test, windows))]
+// Los parametros y el dominio ya se usan en registro y procedencia.
+// El nucleo sigue aislado hasta conectar la ejecucion CAM.
+#[path = "rough_z/domain.rs"]
+pub(crate) mod rough_z_domain;
+#[cfg(test)]
 #[path = "rough_z/geometry.rs"]
 mod rough_z_geometry;
-#[cfg(all(test, windows))]
 #[path = "rough_z/params.rs"]
-mod rough_z_params;
+pub(crate) mod rough_z_params;
 #[cfg(all(test, windows))]
 #[path = "rough_z/physical.rs"]
 mod rough_z_physical;
@@ -56,6 +57,7 @@ pub(crate) fn calculate_operation(
     let params = match &operation.kind {
         OperationKind::ParallelTest(params) => *params,
         OperationKind::Placeholder => return Err("Selecciona primero una estrategia".into()),
+        OperationKind::RoughZ(_) => return Err("Desbaste Z: ejecucion CAM aun no integrada".into()),
     };
     let area = operation.area;
     operation
@@ -105,25 +107,57 @@ impl MaterialRequirement {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum StrategyCalculationInputs {
     Parallel(parallel::params::ParallelCalculationInputs),
+    RoughZ(rough_z_params::RoughZCalculationInputs),
 }
 
 impl StrategyCalculationInputs {
-    pub(crate) fn from_kind(kind: &OperationKind) -> Option<Self> {
+    pub(crate) fn from_kind(
+        kind: &OperationKind,
+        conditions: cam_libre_visor::cam_contract::CuttingConditions,
+    ) -> Result<Option<Self>, String> {
         match kind {
-            OperationKind::Placeholder => None,
-            OperationKind::ParallelTest(p) => Some(Self::Parallel((*p).into())),
+            OperationKind::Placeholder => Ok(None),
+            OperationKind::ParallelTest(p) => Ok(Some(Self::Parallel((*p).into()))),
+            OperationKind::RoughZ(p) => Ok(Some(Self::RoughZ(
+                rough_z_params::RoughZCalculationInputs::capture(*p, conditions)?,
+            ))),
+        }
+    }
+
+    pub(crate) fn capture_mounting(
+        self,
+        project: &Project,
+    ) -> Result<Option<rough_z_domain::RoughZMounting>, String> {
+        match self {
+            Self::Parallel(_) => Ok(None),
+            Self::RoughZ(_) => {
+                let stock = rough_z_domain::resolve_stock(project)?;
+                let clearance_z = rough_z_domain::resolve_clearance(project, stock)?;
+                Ok(Some(rough_z_domain::RoughZMounting::capture(
+                    project,
+                    stock,
+                    clearance_z,
+                )?))
+            }
         }
     }
 
     pub(crate) fn version(self) -> u32 {
         match self {
             Self::Parallel(_) => parallel::params::CALCULATION_VERSION,
+            Self::RoughZ(p) => p.version,
         }
     }
 
     pub(crate) fn material_requirement(self) -> MaterialRequirement {
         match self {
             Self::Parallel(_) => MaterialRequirement::Independent,
+            Self::RoughZ(p) => match p.parameters.material {
+                rough_z_params::MaterialSource::OriginalStock => MaterialRequirement::Independent,
+                rough_z_params::MaterialSource::PreviousActiveOperations => {
+                    MaterialRequirement::PreviousActiveOperations
+                }
+            },
         }
     }
 }
@@ -135,7 +169,9 @@ mod material_requirement_tests {
     #[test]
     fn material_contract_rejects_unimplemented_prefix() {
         let kind = OperationKind::ParallelTest(Default::default());
-        let inputs = StrategyCalculationInputs::from_kind(&kind).unwrap();
+        let inputs = StrategyCalculationInputs::from_kind(&kind, Default::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             inputs.material_requirement(),
             MaterialRequirement::Independent
@@ -146,7 +182,11 @@ mod material_requirement_tests {
                 .ensure_supported()
                 .is_err()
         );
-        assert!(StrategyCalculationInputs::from_kind(&OperationKind::Placeholder).is_none());
+        assert!(
+            StrategyCalculationInputs::from_kind(&OperationKind::Placeholder, Default::default())
+                .unwrap()
+                .is_none()
+        );
     }
 }
 

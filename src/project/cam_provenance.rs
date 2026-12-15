@@ -4,7 +4,7 @@
 //! la hipotesis actual: una unidad STL equivale a un milimetro.
 
 use super::{Project, persistence::sample_identity};
-use crate::strategies::StrategyCalculationInputs;
+use crate::strategies::{StrategyCalculationInputs, rough_z_domain::RoughZMounting};
 use crate::tools::{
     cam_adapter::{ToolSignature, signature_current},
     model::ToolLibrary,
@@ -32,6 +32,7 @@ pub struct CamProvenance {
     stock_size: [f64; 3],
     tool: ToolSignature,
     calculation: StrategyCalculationInputs,
+    mounting: Option<RoughZMounting>,
     area: super::operations::OperationArea,
     area_in_model: super::operations::AreaBounds,
     clearance_mm: f64,
@@ -61,8 +62,9 @@ impl CamProvenance {
             .items
             .get(operation_index)
             .ok_or("No existe la operacion CAM")?;
-        let calculation = StrategyCalculationInputs::from_kind(&operation.kind)
-            .ok_or("La operacion no tiene una estrategia CAM")?;
+        let calculation =
+            StrategyCalculationInputs::from_kind(&operation.kind, operation.conditions)?
+                .ok_or("La operacion no tiene una estrategia CAM")?;
         operation
             .kind
             .validate_with_clearance(project.clearance_mm)?;
@@ -71,6 +73,7 @@ impl CamProvenance {
             .validate_area_for_calculation(operation.area, project)?;
         let area_in_model = operation.area.model_bounds(project)?;
         calculation.material_requirement().ensure_supported()?;
+        let mounting = calculation.capture_mounting(project)?;
         if operation.tool_id.as_deref() != Some(tool.tool_id.as_str()) {
             return Err("La herramienta CAM no coincide con la operacion".into());
         }
@@ -103,6 +106,7 @@ impl CamProvenance {
             stock_size: stock.size,
             tool,
             calculation,
+            mounting,
             area: operation.area,
             area_in_model,
             clearance_mm: project.clearance_mm,
@@ -130,7 +134,8 @@ impl CamProvenance {
         let Some(op) = project.operations.items.get(operation_index) else {
             return false;
         };
-        let Some(calculation) = StrategyCalculationInputs::from_kind(&op.kind) else {
+        let Ok(Some(calculation)) = StrategyCalculationInputs::from_kind(&op.kind, op.conditions)
+        else {
             return false;
         };
         if calculation
@@ -149,6 +154,10 @@ impl CamProvenance {
             || stock.size != self.stock_size
             || self.clearance_mm != project.clearance_mm
             || self.calculation != calculation
+            || self
+                .mounting
+                .as_ref()
+                .is_some_and(|mount| !mount.is_current(project))
             || self.area != op.area
             || op.area.model_bounds(project).ok() != Some(self.area_in_model)
             || !signature_current(library, op.tool_id.as_deref(), &self.tool)
@@ -261,6 +270,71 @@ mod tests {
         let signature = resolve_cutter(&library, Some(&id), 1.0).unwrap().signature;
         let provenance = CamProvenance::capture(&project, index, &path, signature, None).unwrap();
         (project, library, path, provenance)
+    }
+
+    #[test]
+    fn rough_z_registration_provenance_tracks_feed_mount_and_parameters() {
+        use crate::project::{obstacle::Obstacle, operations::OperationArea};
+        use crate::strategies::rough_z_params::MaterialSource;
+        let (mut project, mut library, path, parallel) = sample_fixture();
+        let id = project.operations.items[0].tool_id.clone().unwrap();
+        let mut tool = library.get(&id).unwrap().clone();
+        tool.geometry = ToolGeometry::Flat {
+            cutting_diameter_mm: 4.0,
+        };
+        library.replace(tool).unwrap();
+        let signature = resolve_cutter(&library, Some(&id), 1.0).unwrap().signature;
+        project.operations.items[0].kind = OperationKind::RoughZ(Default::default());
+        project.operations.items[0].area = OperationArea::Stock;
+        let mut obstacle = Obstacle::new("Mordaza".into());
+        obstacle.size = [1.0; 3];
+        obstacle.offset = [1.0, 1.0, 0.0];
+        project.obstacles.push(obstacle);
+        let stamp = CamProvenance::capture(&project, 0, &path, signature.clone(), None).unwrap();
+        assert!(stamp.same_target_geometry(&parallel));
+        assert!(stamp.is_current(&project, 0, &library, None));
+        project.obstacles[0].visible = false;
+        project.obstacles[0].name = "Renombrado".into();
+        project.workspace.visible = true;
+        project.operations.items[0].conditions.spindle_rpm = Some(16000.0);
+        assert!(stamp.is_current(&project, 0, &library, None));
+        let feed = project.operations.items[0].conditions.feed_mm_min;
+        project.operations.items[0].conditions.feed_mm_min = Some(1200.0);
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        project.operations.items[0].conditions.feed_mm_min = feed;
+        project.workspace.margins[0] = 2.0;
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        project.workspace.margins[0] = 0.0;
+        project.obstacles[0].offset[0] += 1.0;
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        project.obstacles[0].offset[0] -= 1.0;
+        project.obstacles[0].active = false;
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        project.obstacles[0].active = true;
+        assert!(stamp.is_current(&project, 0, &library, None));
+        let mut inactive = Obstacle::new("Inactivo".into());
+        inactive.active = false;
+        project.obstacles.push(inactive);
+        assert!(stamp.is_current(&project, 0, &library, None));
+        if let OperationKind::RoughZ(p) = &mut project.operations.items[0].kind {
+            p.max_axial_mm = 2.0;
+        }
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        if let OperationKind::RoughZ(p) = &mut project.operations.items[0].kind {
+            p.material = MaterialSource::PreviousActiveOperations;
+        }
+        assert!(CamProvenance::capture(&project, 0, &path, signature, None).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rough_z_registration_parallel_remains_independent_of_mounting() {
+        use crate::project::obstacle::Obstacle;
+        let (mut project, library, path, stamp) = sample_fixture();
+        project.workspace.margins[0] = 50.0;
+        project.obstacles.push(Obstacle::new("Mordaza".into()));
+        assert!(stamp.is_current(&project, 0, &library, None));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
