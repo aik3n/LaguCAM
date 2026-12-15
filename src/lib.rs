@@ -40,6 +40,9 @@ mod rough_z_geometry;
 #[cfg(test)]
 #[path = "strategies/rough_z/neutral.rs"]
 mod rough_z_neutral;
+#[cfg(test)]
+#[path = "strategies/rough_z/params.rs"]
+mod rough_z_params;
 
 #[cfg(test)]
 #[path = "../tests/diagnostics/diagnostico_envolvente_monotona.rs"]
