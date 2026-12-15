@@ -6,6 +6,12 @@ pub(crate) mod parallel;
 #[cfg(all(test, windows))]
 #[path = "rough_z/geometry.rs"]
 mod rough_z_geometry;
+#[cfg(all(test, windows))]
+#[path = "rough_z/params.rs"]
+mod rough_z_params;
+#[cfg(all(test, windows))]
+#[path = "rough_z/physical.rs"]
+mod rough_z_physical;
 
 #[cfg(all(test, windows))]
 #[test]
