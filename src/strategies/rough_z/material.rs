@@ -158,16 +158,21 @@ fn axis_edges(
     Ok(edges)
 }
 
-struct Capsule {
+pub(super) struct Capsule {
     a: [f64; 2],
     b: [f64; 2],
     unit: [f64; 2],
     length: f64,
-    guard: f64,
+    pub(super) guard: f64,
 }
 
 impl Capsule {
-    fn new(a: [f64; 2], b: [f64; 2], radius: f64, grid_scale: f64) -> Result<Self, String> {
+    pub(super) fn new(
+        a: [f64; 2],
+        b: [f64; 2],
+        radius: f64,
+        grid_scale: f64,
+    ) -> Result<Self, String> {
         let d = [b[0] - a[0], b[1] - a[1]];
         let length = d[0].hypot(d[1]);
         let scale = a
@@ -201,7 +206,7 @@ impl Capsule {
         })
     }
 
-    fn distance(&self, p: [f64; 2]) -> Result<f64, String> {
+    pub(super) fn distance(&self, p: [f64; 2]) -> Result<f64, String> {
         let v = [p[0] - self.a[0], p[1] - self.a[1]];
         let t = (v[0] * self.unit[0] + v[1] * self.unit[1]).clamp(0.0, self.length);
         let d = (v[0] - t * self.unit[0]).hypot(v[1] - t * self.unit[1]);

@@ -28,6 +28,9 @@ pub mod entries;
 #[path = "contours.rs"]
 pub mod contours;
 
+#[path = "multilevel.rs"]
+pub mod multilevel;
+
 #[cfg(all(test, windows))]
 #[path = "validation_lab.rs"]
 mod validation_lab;
@@ -140,6 +143,7 @@ pub enum MaterialInput<'a> {
 struct Material<'a> {
     stock: Bounds,
     input: MaterialInput<'a>,
+    max_upper_z: f64,
 }
 
 impl<'a> Material<'a> {
@@ -147,7 +151,9 @@ impl<'a> Material<'a> {
         if !valid_bounds(stock) {
             return Err("Bruto invalido".into());
         }
+        let mut max_upper_z = stock.max[2];
         if let MaterialInput::UpperHeightCells { cells, upper_z } = input {
+            max_upper_z = stock.min[2];
             if cells.contains(&0) || cells[0].checked_mul(cells[1]) != Some(upper_z.len()) {
                 return Err("Dimensiones de material incompatibles".into());
             }
@@ -166,10 +172,15 @@ impl<'a> Material<'a> {
                 if !h.is_finite() || h < stock.min[2] || h > stock.max[2] {
                     return Err("Altura de material fuera del bruto".into());
                 }
+                max_upper_z = max_upper_z.max(h);
             }
         }
         check_cancel(cancel)?;
-        Ok(Self { stock, input })
+        Ok(Self {
+            stock,
+            input,
+            max_upper_z,
+        })
     }
 
     fn flags(
@@ -181,7 +192,7 @@ impl<'a> Material<'a> {
         cancel: &AtomicBool,
     ) -> Result<(bool, bool), String> {
         let area = Rect::of(operation);
-        if z >= self.stock.max[2] || !Rect::of(self.stock).touches(p, radius) {
+        if z >= self.max_upper_z || !Rect::of(self.stock).touches(p, radius) {
             return Ok((false, false));
         }
         let MaterialInput::UpperHeightCells { cells, upper_z } = self.input else {
@@ -214,6 +225,11 @@ impl<'a> Material<'a> {
                 .saturating_add(1)
                 .min(cells[i] - 1)
         });
+        // Si el disco no toca el exterior del bruto mecanizable y ninguna
+        // columna rebasa su techo, basta encontrar la primera celda interior.
+        // Es una salida anticipada equivalente, no una prueba por muestras.
+        let outside_possible = Rect::of(self.stock).material_flags(area, p, radius).1
+            || self.max_upper_z > operation.max[2];
         let mut flags = (false, false);
         for iy in lo[1]..=hi[1] {
             check_cancel(cancel)?;
@@ -234,7 +250,7 @@ impl<'a> Material<'a> {
                     flags.0 || (f.0 && z < operation.max[2]),
                     flags.1 || f.1 || above,
                 );
-                if flags.0 && flags.1 {
+                if flags.0 && (flags.1 || !outside_possible) {
                     return Ok(flags);
                 }
             }
@@ -494,20 +510,12 @@ impl<'a> LevelGeometry<'a> {
     /// Cotas de acceso derivadas del mismo material de entrada del nivel.
     fn access_context(&self, cancel: &AtomicBool) -> Result<(f64, f64, f64), String> {
         let i = self.level.inputs;
-        let mut top = i.z_mm;
-        match i.material {
-            MaterialInput::Original => top = top.max(i.stock.max[2]),
-            MaterialInput::UpperHeightCells { upper_z, .. } => {
-                for (index, &h) in upper_z.iter().enumerate() {
-                    if index % 4096 == 0 {
-                        check_cancel(cancel)?;
-                    }
-                    top = top.max(h);
-                }
-            }
-        }
         check_cancel(cancel)?;
-        Ok((i.z_mm, top, self.level.radius))
+        Ok((
+            i.z_mm,
+            i.z_mm.max(self.level.material.max_upper_z),
+            self.level.radius,
+        ))
     }
 
     /// Consulta de material sin descontar el modelo, ni sobrematerial ni reserva.
