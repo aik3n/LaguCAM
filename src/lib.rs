@@ -37,6 +37,9 @@ mod validation;
 #[cfg(test)]
 #[path = "strategies/rough_z/geometry.rs"]
 mod rough_z_geometry;
+#[cfg(test)]
+#[path = "strategies/rough_z/neutral.rs"]
+mod rough_z_neutral;
 
 #[cfg(test)]
 #[path = "../tests/diagnostics/diagnostico_envolvente_monotona.rs"]
