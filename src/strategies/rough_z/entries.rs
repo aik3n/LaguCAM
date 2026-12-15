@@ -1619,6 +1619,7 @@ mod tests {
             Ok(SweepReport {
                 entry_estimate_mm2: 0.0,
                 samples: vec![LoadSample {
+                    points_mm: [[0.0, 0.0], [1.0, 0.0]],
                     length_mm: 1.0,
                     removed_estimate_mm2: 1.0,
                     load_ratio: 0.5,

@@ -1,5 +1,5 @@
 //! Banco de diagnostico de un nivel. Solo pruebas Windows, sin UI ni NC.
-use super::contours::{ComplementLimits, ComplementParameters, ComplementedLevel};
+use super::contours::{ComplementLimits, ComplementParameters, ComplementedLevel, FeedParameters};
 use super::entries::{EntryFallback, EntryLimits, EntryParameters, EntryPath};
 use super::material::{MaterialLimits, MaterialParameters};
 use super::passes::{PassAxis, PassLimits, PassParameters};
@@ -845,6 +845,7 @@ fn run(f: &Fixture, c: Case, dir: &Path, index: usize) -> Result<(Value, String)
             contour: c.contour,
             contour_cell_mm: 0.5,
             recovery_step_percent: c.step / 2.,
+            feed: FeedParameters::default(),
         },
         ComplementLimits {
             max_contour_layers: 20,
@@ -853,6 +854,7 @@ fn run(f: &Fixture, c: Case, dir: &Path, index: usize) -> Result<(Value, String)
             max_points_per_path: 20_000,
             max_previews: 30_000,
             max_residual_samples: 200_000,
+            max_feed_samples: 200_000,
         },
         &cancel,
     )?;
@@ -878,6 +880,28 @@ fn run(f: &Fixture, c: Case, dir: &Path, index: usize) -> Result<(Value, String)
     report["rounding_scale"] = json!(plan.rounding_scale);
     report["rounding_replay_queries"] = json!(plan.rounding_replay_queries);
     report["rounding_replay_previews"] = json!(plan.rounding_replay_previews);
+    let feed = &plan.feed;
+    report["feed"] = json!({
+        "nominal_mm_min": feed.parameters.nominal_mm_min,
+        "reduced_percent": feed.parameters.reduced_percent,
+        "entry_mm_min": feed.parameters.entry_mm_min,
+        "void_mm_min": feed.parameters.void_mm_min,
+        "blocks": feed.blocks.len(), "sample_count": feed.sample_count,
+        "length_mm": feed.length_mm, "reduced_length_mm": feed.reduced_length_mm,
+        "level_minutes": feed.level_minutes, "replay_queries": feed.replay_queries,
+    });
+    report["feed_blocks"] = json!(
+        feed.blocks
+            .iter()
+            .map(|b| json!({
+                "entry_feed_mm_min": b.entry_feed_mm_min,
+                "samples": b.samples.iter().map(|q| json!({
+                    "points_mm": q.points_mm, "load_ratio": q.load_ratio,
+                    "feed_mm_min": q.feed_mm_min, "reduced": q.reduced,
+                })).collect::<Vec<_>>(),
+            }))
+            .collect::<Vec<_>>()
+    );
     report["complement_counts"]["marginal_recovery"] = json!(counts.marginal_recovery);
     report["complement_counts"]["link_previews"] = json!(counts.link_previews);
     report["complement_counts"]["void_links"] = json!(counts.void_links);
@@ -898,6 +922,7 @@ fn run(f: &Fixture, c: Case, dir: &Path, index: usize) -> Result<(Value, String)
     report["parameters"] = json!({"diameter_mm":6.,"axial_limit_mm":1.,"material_cell_mm":0.25,"contour_cell_mm":0.5,"pass_boundary_mm":0.05,"material_boundary_mm":0.01,"load_sample_mm":0.5,"min_turn_radius_mm":0.5,"chord_error_mm":0.01,"max_link_mm":50.,"recovery_step_pct":c.step/2.});
     let mut summary = report.clone();
     summary.as_object_mut().unwrap().remove("segments");
+    summary.as_object_mut().unwrap().remove("feed_blocks");
     let mut html = format!(
         "<section><h2>{:02} · {} · {:?} · Z {}</h2><p>{:?} | paso {}% | reserva {} | sobrematerial {} | contorno {}</p>",
         index,

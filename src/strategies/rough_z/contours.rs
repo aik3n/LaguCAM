@@ -13,13 +13,176 @@ use super::material::{
     SweepReport,
 };
 use super::passes::{PassGraph, PassLimits, PassParameters, scan_bounds};
-use super::planning::{PassMetrics, PassSense, PlanningLimits, metrics};
+use super::planning::{PassMetrics, PassSense, PlanningLimits, metrics, reduced_state};
 use super::turns::{TangentLink, TurnLimits, TurnParameters, complement_link_candidates};
 use super::{CenterClass, LevelGeometry, Rect};
 use std::sync::atomic::AtomicBool;
 
 type XY = [f64; 2];
 type Vertex = [usize; 2];
+
+/// Avances configurables del laboratorio, en mm/min salvo el porcentaje.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeedParameters {
+    pub nominal_mm_min: f64,
+    pub reduced_percent: f64,
+    pub entry_mm_min: f64,
+    pub void_mm_min: f64,
+}
+impl Default for FeedParameters {
+    fn default() -> Self {
+        Self {
+            nominal_mm_min: 1000.0,
+            reduced_percent: 50.0,
+            entry_mm_min: 200.0,
+            void_mm_min: 2500.0,
+        }
+    }
+}
+impl FeedParameters {
+    fn reduced_mm_min(self) -> f64 {
+        self.nominal_mm_min * (self.reduced_percent / 100.0)
+    }
+    fn valid(self) -> bool {
+        positive(self.nominal_mm_min)
+            && positive(self.reduced_percent)
+            && self.reduced_percent <= 100.0
+            && positive(self.reduced_mm_min())
+            && positive(self.entry_mm_min)
+            && positive(self.void_mm_min)
+    }
+}
+
+/// Movimiento XY efectivo a Z final. Nunca representa un rapido o traslado.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeedSample {
+    pub points_mm: [XY; 2],
+    pub load_ratio: f64,
+    pub feed_mm_min: f64,
+    pub reduced: bool,
+}
+/// Un bloque por pasada principal o complemento, en ese orden. Los puntos
+/// de descenso anteriores a level_start conservan su EntryPath original;
+/// entry_feed_mm_min indica su avance. No se conectan bloques independientes.
+/// Las paradas siguen perteneciendo a EntryPath/ComplementPath/StoppedLink.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedBlock {
+    pub entry_feed_mm_min: Option<f64>,
+    pub samples: Vec<FeedSample>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedSchedule {
+    pub parameters: FeedParameters,
+    pub blocks: Vec<FeedBlock>,
+    pub sample_count: usize,
+    pub length_mm: f64,
+    pub reduced_length_mm: f64,
+    /// Solo tiempo de avance a Z final; excluye descensos y traslados.
+    pub level_minutes: f64,
+    pub replay_queries: usize,
+}
+impl FeedSchedule {
+    fn new(parameters: FeedParameters) -> Self {
+        Self {
+            parameters,
+            blocks: Vec::new(),
+            sample_count: 0,
+            length_mm: 0.0,
+            reduced_length_mm: 0.0,
+            level_minutes: 0.0,
+            replay_queries: 0,
+        }
+    }
+}
+struct FeedCapture {
+    schedule: FeedSchedule,
+    reduced: bool,
+    last: Option<XY>,
+    max_samples: usize,
+}
+impl FeedCapture {
+    fn new(parameters: FeedParameters, max_samples: usize) -> Self {
+        Self {
+            schedule: FeedSchedule::new(parameters),
+            reduced: false,
+            last: None,
+            max_samples,
+        }
+    }
+    fn record(
+        &mut self,
+        report: &SweepReport,
+        actual: &[XY],
+        start: PathStart,
+        target: f64,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let first = *actual.first().ok_or("Bloque de avance vacio")?;
+        let end = *actual.last().ok_or("Bloque de avance vacio")?;
+        if start == PathStart::Continue && self.last != Some(first) {
+            return Err("Bloque de avance discontinuo".into());
+        }
+        if report.samples.len() > self.max_samples.saturating_sub(self.schedule.sample_count) {
+            return Err("Presupuesto total de muestras de avance agotado".into());
+        }
+        let mut block = FeedBlock {
+            entry_feed_mm_min: (start == PathStart::AssumeEntry)
+                .then_some(self.schedule.parameters.entry_mm_min),
+            samples: Vec::new(),
+        };
+        block
+            .samples
+            .try_reserve_exact(report.samples.len())
+            .map_err(|_| "Memoria insuficiente para avances Z")?;
+        let mut previous = first;
+        for sample in &report.samples {
+            check_cancel(cancel)?;
+            let [a, b] = sample.points_mm;
+            if a != previous
+                || !a.into_iter().chain(b).all(f64::is_finite)
+                || !positive(sample.length_mm)
+                || !sample.load_ratio.is_finite()
+                || sample.load_ratio < 0.0
+                || a == b
+            {
+                return Err("Muestra de avance invalida o discontinua".into());
+            }
+            // replaySlice conserva el estado entre entradas y enlaces.
+            self.reduced = reduced_state(self.reduced, target, sample.load_ratio);
+            let feed = if self.reduced {
+                self.schedule.parameters.reduced_mm_min()
+            } else {
+                self.schedule.parameters.nominal_mm_min
+            };
+            self.schedule.length_mm += sample.length_mm;
+            self.schedule.level_minutes += sample.length_mm / feed;
+            if self.reduced {
+                self.schedule.reduced_length_mm += sample.length_mm;
+            }
+            block.samples.push(FeedSample {
+                points_mm: sample.points_mm,
+                load_ratio: sample.load_ratio,
+                feed_mm_min: feed,
+                reduced: self.reduced,
+            });
+            previous = b;
+        }
+        if previous != end
+            || ![
+                self.schedule.length_mm,
+                self.schedule.reduced_length_mm,
+                self.schedule.level_minutes,
+            ]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return Err("Fin o tiempo de bloque de avance incoherente".into());
+        }
+        self.schedule.sample_count += block.samples.len();
+        self.last = Some(end);
+        push(&mut self.schedule.blocks, block)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ComplementParameters {
@@ -29,6 +192,7 @@ pub struct ComplementParameters {
     pub contour_cell_mm: f64,
     /// Reticula secundaria en la misma direccion; no exceder paso principal.
     pub recovery_step_percent: f64,
+    pub feed: FeedParameters,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct ComplementLimits {
@@ -40,6 +204,8 @@ pub struct ComplementLimits {
     pub max_previews: usize,
     /// Muestras de material restantes a clasificar; hasta dos contactos por muestra.
     pub max_residual_samples: usize,
+    /// Limite total de muestras de avance de la trayectoria seleccionada.
+    pub max_feed_samples: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ComplementKind {
@@ -110,6 +276,8 @@ pub struct ComplementedLevel {
     pub rounding_scale: f64,
     pub rounding_replay_queries: usize,
     pub rounding_replay_previews: usize,
+    /// Avances efectivos de la ruta definitiva, no del candidato provisional.
+    pub feed: FeedSchedule,
 }
 
 fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), String> {
@@ -144,6 +312,8 @@ fn validate(p: ComplementParameters, l: ComplementLimits, max_step: f64) -> Resu
         || l.max_points_per_path < 2
         || l.max_previews == 0
         || l.max_residual_samples == 0
+        || l.max_feed_samples == 0
+        || !p.feed.valid()
         || (p.contour && (l.max_grid_cells == 0 || l.max_contour_layers == 0))
     {
         return Err("Parametros o presupuesto de complemento invalidos".into());
@@ -2260,6 +2430,7 @@ fn lab_replay_complement(
     counts: &mut ComplementCounts,
     previews: &mut usize,
     budget: &mut Budget,
+    capture: Option<&mut FeedCapture>,
     cancel: &AtomicBool,
 ) -> Result<bool, String> {
     if !path_certified(domain, &p.points, s, budget, cancel)? {
@@ -2328,6 +2499,9 @@ fn lab_replay_complement(
     }
     let report = domain.commit_path(&actual, start, cancel)?;
     p.metrics = metrics(&report, target, cancel)?;
+    if let Some(capture) = capture {
+        capture.record(&report, &actual, start, target, cancel)?;
+    }
     Ok(true)
 }
 
@@ -2343,6 +2517,7 @@ fn lab_replay_slice(
     limits: ComplementLimits,
     turn_limits: TurnLimits,
     budget: &mut Budget,
+    mut capture: Option<&mut FeedCapture>,
     cancel: &AtomicBool,
 ) -> Result<bool, String> {
     if domain.areas() != plan.main.initial_material {
@@ -2374,7 +2549,11 @@ fn lab_replay_slice(
             _ => return Err("Pasada sin acceso unico al reevaluar".into()),
         };
         push(&mut actual, p.points[1])?;
-        p.metrics = metrics(&domain.commit_path(&actual, start, cancel)?, target, cancel)?;
+        let report = domain.commit_path(&actual, start, cancel)?;
+        p.metrics = metrics(&report, target, cancel)?;
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.record(&report, &actual, start, target, cancel)?;
+        }
     }
     plan.main.remaining_at_level = domain.areas();
     plan.counts.void_links = 0;
@@ -2397,6 +2576,7 @@ fn lab_replay_slice(
                 &mut *counts,
                 &mut previews,
                 budget,
+                capture.as_deref_mut(),
                 cancel,
             )
         };
@@ -2444,7 +2624,7 @@ impl LabScore {
         }
         self.last = None;
         self.entries += 1;
-        self.reduced = false;
+        // replaySlice no reinicia la histeresis al cambiar de cadena.
         // El ataque lateral a Z final cuenta como corte, no como descenso.
         if e.kind == EntryKind::Lateral {
             for w in e.points[e.level_start..].windows(2) {
@@ -2485,6 +2665,7 @@ impl LabScore {
     }
 }
 fn lab_rank(plan: &ComplementedLevel, axial: f64, cancel: &AtomicBool) -> Result<[f64; 4], String> {
+    let feed = plan.feed.parameters;
     let mut score = LabScore::default();
     for p in &plan.main.passes {
         check_cancel(cancel)?;
@@ -2508,13 +2689,14 @@ fn lab_rank(plan: &ComplementedLevel, axial: f64, cancel: &AtomicBool) -> Result
         score.metric(p.metrics);
     }
     // comparePlan: primero cobertura, luego esquinas >=60 y coste equivalente.
-    // Los avances de referencia (1000/50%/2500/200) son los del HTML; solo
-    // ordenan candidatos, no son parametros CNC ni crean movimientos elevados.
+    // Coste equivalente de comparePlan con avances configurados. La penalizacion
+    // de carga alta no es un tiempo de maquina ni autoriza movimientos elevados.
     // La zona axial alta se mantiene en residual; no se autoriza su retirada.
     let pending = !plan.main.deferred.is_empty() || plan.counts.entry_not_found != 0;
-    let cost = (score.cut + score.slow + 2.0 * score.high) / 1000.0
-        + score.travel / 2500.0
-        + score.entries as f64 * axial / 200.0;
+    let cost = (score.cut + score.slow * (100.0 / feed.reduced_percent - 1.0) + 2.0 * score.high)
+        / feed.nominal_mm_min
+        + score.travel / feed.void_mm_min
+        + score.entries as f64 * axial / feed.entry_mm_min;
     let r = [
         if pending { 1.0 } else { 0.0 },
         plan.residual.unresolved_estimate_mm2,
@@ -2587,8 +2769,61 @@ impl LevelGeometry<'_> {
             }
         }
         check_cancel(cancel)?;
-        best.map(|(p, _)| p)
-            .ok_or_else(|| "No hay candidato Z".to_string())
+        let (mut plan, _) = best.ok_or_else(|| "No hay candidato Z".to_string())?;
+        // Material fresco y exactamente la ruta elegida: no volver a generar
+        // pasadas ni candidatos. Capturar las muestras que realmente se barren.
+        let (z, top, radius) = self.access_context(cancel)?;
+        let s = Settings::new(
+            Context { z, top, radius },
+            EntryParameters {
+                boundary_resolution_mm: entry_params
+                    .boundary_resolution_mm
+                    .max(material_params.boundary_resolution_mm),
+                ..entry_params
+            },
+            entry_limits,
+        )?;
+        let expected = plan.remaining;
+        let expected_residual = plan.residual;
+        let rounding_previews = plan.rounding_replay_previews;
+        let mut domain = self.level_material(material_params, material_limits, cancel)?;
+        let mut budget = Budget::default();
+        let mut capture = FeedCapture::new(params.feed, limits.max_feed_samples);
+        if !lab_replay_slice(
+            &mut plan,
+            &mut domain,
+            s,
+            pass_params.max_step_percent / 100.0,
+            2.0 * radius * material_params.cell_mm,
+            limits,
+            turn_limits,
+            &mut budget,
+            Some(&mut capture),
+            cancel,
+        )? {
+            return Err("La trayectoria seleccionada no es valida al generar avances".into());
+        }
+        if plan.remaining != expected || plan.residual != expected_residual {
+            return Err("Balance de material distinto al generar avances".into());
+        }
+        if capture.schedule.blocks.len() != plan.main.passes.len() + plan.complementary.len() {
+            return Err("Numero de bloques de avance incoherente".into());
+        }
+        let length: f64 = plan
+            .main
+            .passes
+            .iter()
+            .map(|p| p.metrics.length_mm)
+            .chain(plan.complementary.iter().map(|p| p.metrics.length_mm))
+            .sum();
+        if (capture.schedule.length_mm - length).abs() > 1e-8 * length.max(1.0) {
+            return Err("Longitud de avance distinta del barrido confirmado".into());
+        }
+        plan.rounding_replay_previews = rounding_previews;
+        capture.schedule.replay_queries = budget.queries;
+        plan.feed = capture.schedule;
+        check_cancel(cancel)?;
+        Ok(plan)
     }
 
     fn plan_lab_candidate(
@@ -2781,6 +3016,7 @@ impl LevelGeometry<'_> {
             rounding_scale: 0.0,
             rounding_replay_queries: 0,
             rounding_replay_previews: 0,
+            feed: FeedSchedule::new(params.feed),
         };
         // El dominio anterior se descarta: ninguna celda barrida por el
         // recorrido sin redondear puede servir de evidencia en el replay.
@@ -2826,6 +3062,7 @@ impl LevelGeometry<'_> {
                 limits,
                 turn_limits,
                 &mut replay_budget,
+                None,
                 cancel,
             )? {
                 continue;
@@ -2870,6 +3107,7 @@ mod tests {
             max_points_per_path: 2000,
             max_previews: 2000,
             max_residual_samples: 100_000,
+            max_feed_samples: 200_000,
         }
     }
     fn settings() -> Settings {
@@ -2895,6 +3133,102 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn rough_z_contours_effective_feed_hysteresis_across_entries() {
+        let cancel = AtomicBool::new(false);
+        let params = FeedParameters {
+            nominal_mm_min: 800.0,
+            reduced_percent: 40.0,
+            entry_mm_min: 120.0,
+            void_mm_min: 1800.0,
+        };
+        assert!(params.valid());
+        assert!(
+            !(FeedParameters {
+                reduced_percent: 0.0,
+                ..params
+            })
+            .valid()
+        );
+        let report = |x: f64, loads: &[f64]| SweepReport {
+            entry_estimate_mm2: 0.0,
+            samples: loads
+                .iter()
+                .enumerate()
+                .map(|(i, &load_ratio)| LoadSample {
+                    points_mm: [[x + i as f64, 0.0], [x + i as f64 + 1.0, 0.0]],
+                    length_mm: 1.0,
+                    removed_estimate_mm2: load_ratio * 6.0,
+                    load_ratio,
+                })
+                .collect(),
+            removed_estimate_mm2: loads.iter().sum::<f64>() * 6.0,
+            remaining_estimate_mm2: 0.0,
+            remaining_possible_mm2: 0.0,
+            geometry_queries: 0,
+            cell_visits: 0,
+        };
+        let mut capture = FeedCapture::new(params, 5);
+        capture
+            .record(
+                &report(0.0, &[0.42, 0.46]),
+                &[[0.0, 0.0], [2.0, 0.0]],
+                PathStart::AssumeEntry,
+                0.4,
+                &cancel,
+            )
+            .unwrap();
+        // Nueva entrada: no unir 2->10, ni reiniciar el estado reducido.
+        capture
+            .record(
+                &report(10.0, &[0.43, 0.4]),
+                &[[10.0, 0.0], [12.0, 0.0]],
+                PathStart::AssumeEntry,
+                0.4,
+                &cancel,
+            )
+            .unwrap();
+        capture
+            .record(
+                &report(12.0, &[0.96]),
+                &[[12.0, 0.0], [13.0, 0.0]],
+                PathStart::Continue,
+                0.4,
+                &cancel,
+            )
+            .unwrap();
+        let s = &capture.schedule;
+        assert_eq!(s.sample_count, 5);
+        assert_eq!(s.length_mm, 5.0);
+        assert_eq!(s.reduced_length_mm, 3.0);
+        assert_eq!(s.blocks[0].entry_feed_mm_min, Some(120.0));
+        assert_eq!(s.blocks[1].entry_feed_mm_min, Some(120.0));
+        assert_eq!(s.blocks[2].entry_feed_mm_min, None);
+        assert_eq!(s.blocks[1].samples[0].points_mm, [[10.0, 0.0], [11.0, 0.0]]);
+        assert_eq!(s.blocks[1].samples[0].load_ratio, 0.43);
+        assert!(s.blocks[1].samples[0].reduced);
+        assert_eq!(s.replay_queries, 0);
+        assert_eq!(
+            s.blocks
+                .iter()
+                .flat_map(|b| b.samples.iter().map(|q| q.feed_mm_min))
+                .collect::<Vec<_>>(),
+            vec![800.0, 320.0, 320.0, 800.0, 320.0]
+        );
+        assert!((s.level_minutes - (2.0 / 800.0 + 3.0 / 320.0)).abs() < 1e-12);
+        assert!(
+            capture
+                .record(
+                    &report(13.0, &[0.4]),
+                    &[[13.0, 0.0], [14.0, 0.0]],
+                    PathStart::Continue,
+                    0.4,
+                    &cancel
+                )
+                .is_err()
+        );
+    }
+
     #[test]
     fn rough_z_contours_lab_choice_order_and_corner_threshold() {
         let cancel = AtomicBool::new(false);
@@ -3057,6 +3391,7 @@ mod tests {
             SweepReport {
                 entry_estimate_mm2: 0.0,
                 samples: vec![LoadSample {
+                    points_mm: [[0.0, 0.0], [1.0, 0.0]],
                     length_mm: 1.0,
                     removed_estimate_mm2: area,
                     load_ratio: 0.5,
@@ -3844,6 +4179,7 @@ pub(super) fn check_with_real_geometry(g: &mut LevelGeometry<'_>, cancel: &Atomi
             max_points_per_path: 2000,
             max_previews: 2000,
             max_residual_samples: 100_000,
+            max_feed_samples: 200_000,
         };
         let mut counts = ComplementCounts::default();
         let mut budget = Budget::default();
@@ -3862,6 +4198,7 @@ pub(super) fn check_with_real_geometry(g: &mut LevelGeometry<'_>, cancel: &Atomi
                     contour: true,
                     contour_cell_mm: 0.5,
                     recovery_step_percent: 25.0,
+                    feed: FeedParameters::default(),
                 },
                 limits,
                 TurnParameters {

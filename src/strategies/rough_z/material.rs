@@ -37,6 +37,8 @@ pub enum PathStart {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoadSample {
+    /// Extremos exactos del segmento muestreado y confirmado.
+    pub points_mm: [[f64; 2]; 2],
     pub length_mm: f64,
     pub removed_estimate_mm2: f64,
     /// Area nueva estimada / (diametro nominal * longitud). No limitar a 1.
@@ -579,6 +581,7 @@ impl Grid {
                     push(
                         &mut samples,
                         LoadSample {
+                            points_mm: [p, q],
                             length_mm: part.length,
                             removed_estimate_mm2: removed,
                             load_ratio: load,
@@ -1052,6 +1055,11 @@ mod tests {
         close(r.entry_estimate_mm2, 0.0);
         close(r.removed_estimate_mm2, 40.0);
         assert_eq!(r.samples.len(), 48);
+        assert_eq!(r.samples.first().unwrap().points_mm[0], first[0]);
+        assert_eq!(r.samples.last().unwrap().points_mm[1], first[1]);
+        for pair in r.samples.windows(2) {
+            assert_eq!(pair[0].points_mm[1], pair[1].points_mm[0]);
+        }
         for s in &r.samples[10..38] {
             close(s.load_ratio, 1.0);
         }

@@ -193,6 +193,17 @@ impl Material for LevelMaterial<'_, '_> {
     }
 }
 
+// Misma histeresis para seleccionar candidatos y emitir avances efectivos.
+pub(super) fn reduced_state(previous: bool, target: f64, load: f64) -> bool {
+    if load > target + 0.05 {
+        true
+    } else if load <= target {
+        false
+    } else {
+        previous
+    }
+}
+
 pub(super) fn metrics(
     report: &SweepReport,
     target: f64,
@@ -226,11 +237,7 @@ pub(super) fn metrics(
             m.high_mm += s.length_mm;
         }
         for k in 0..2 {
-            if s.load_ratio > target + 0.05 {
-                m.reduced_after[k] = true;
-            } else if s.load_ratio <= target {
-                m.reduced_after[k] = false;
-            }
+            m.reduced_after[k] = reduced_state(m.reduced_after[k], target, s.load_ratio);
             if m.reduced_after[k] {
                 m.slow_mm[k] += s.length_mm;
             }
@@ -563,6 +570,7 @@ mod tests {
         SweepReport {
             entry_estimate_mm2: 0.0,
             samples: vec![LoadSample {
+                points_mm: [[0.0, 0.0], [1.0, 0.0]],
                 length_mm: 1.0,
                 removed_estimate_mm2: area,
                 load_ratio: load,
@@ -628,6 +636,7 @@ mod tests {
             samples: [0.42, 0.46, 0.43, 0.40, 0.96]
                 .into_iter()
                 .map(|load_ratio| super::super::material::LoadSample {
+                    points_mm: [[0.0, 0.0], [1.0, 0.0]],
                     length_mm: 1.0,
                     removed_estimate_mm2: load_ratio * 6.0,
                     load_ratio,
