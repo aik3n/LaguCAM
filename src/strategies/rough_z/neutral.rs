@@ -25,12 +25,46 @@ pub(super) fn convert_layered_plan(
     clearance_z: f64,
     cancel: &AtomicBool,
 ) -> Result<(PlannedToolpath, ValidationReport), String> {
+    convert_layered(plan, floor_z, clearance_z, false, cancel)
+}
+
+/// Conversion exclusiva de vista experimental: admitir residual nominal al alcanzar
+/// el fondo, nunca un prefijo bloqueado ni una secuencia estructuralmente invalida.
+/// El adaptador CAM impone SimulationOnly.
+pub(super) fn convert_planar_preview(
+    plan: &LayeredPlan,
+    floor_z: f64,
+    clearance_z: f64,
+    cancel: &AtomicBool,
+) -> Result<(PlannedToolpath, ValidationReport), String> {
+    convert_layered(plan, floor_z, clearance_z, true, cancel)
+}
+
+fn convert_layered(
+    plan: &LayeredPlan,
+    floor_z: f64,
+    clearance_z: f64,
+    planar_preview: bool,
+    cancel: &AtomicBool,
+) -> Result<(PlannedToolpath, ValidationReport), String> {
     check_cancel(cancel)?;
     match plan.status {
         LayerStatus::ReachedFloor => {}
+        LayerStatus::Incomplete if planar_preview => {}
         LayerStatus::Incomplete => return Err("Desbaste Z incompleto".into()),
         LayerStatus::Blocked { z_mm } => {
-            return Err(format!("Desbaste Z bloqueado en Z={z_mm}"));
+            if let Some(layer) = plan.layers.iter().find(|layer| layer.z_mm == z_mm) {
+                return Err(format!(
+                    "Desbaste Z bloqueado en Z={z_mm:.6}: {} pasadas aplazadas, {} entradas complementarias fallidas, residual sin resolver {:.3} mm2, reserva {:.3} mm2. Ver Diagnostico [CAM Z TRACE].",
+                    layer.deferred,
+                    layer.entry_not_found,
+                    layer.residual.unresolved_estimate_mm2,
+                    layer.residual.reserve_band_estimate_mm2
+                ));
+            }
+            return Err(format!(
+                "Desbaste Z bloqueado en Z={z_mm}. Ver Diagnostico [CAM Z TRACE]."
+            ));
         }
     }
     if !floor_z.is_finite() || !clearance_z.is_finite() || floor_z >= clearance_z {
@@ -249,9 +283,37 @@ mod tests {
         source.status = LayerStatus::Incomplete;
         assert!(convert(&source).unwrap_err().contains("incompleto"));
         source.status = LayerStatus::Blocked { z_mm: 2.0 };
-        assert!(convert(&source).unwrap_err().contains("bloqueado"));
+        source.layers[0].deferred = 3;
+        source.layers[0].entry_not_found = 2;
+        source.layers[0].residual.unresolved_estimate_mm2 = 4.25;
+        let error = convert(&source).unwrap_err();
+        assert!(error.contains("bloqueado"));
+        assert!(error.contains("3 pasadas aplazadas"));
+        assert!(error.contains("2 entradas complementarias fallidas"));
+        assert!(error.contains("4.250 mm2"));
+        source.layers[0].deferred = 0;
+        source.layers[0].entry_not_found = 0;
+        source.layers[0].residual.unresolved_estimate_mm2 = 0.0;
         source.status = LayerStatus::ReachedFloor;
         assert!(convert_layered_plan(&source, 0.0, 10.0, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn rough_z_neutral_planar_preview_accepts_residual_not_blocked() {
+        let c = AtomicBool::new(false);
+        let mut source = fixture();
+        source.status = LayerStatus::Incomplete;
+        source.layers[1].residual.unresolved_estimate_mm2 = 2.5;
+        assert!(convert(&source).is_err());
+        let (path, report) = convert_planar_preview(&source, 1.0, 10.0, &c).unwrap();
+        assert_eq!(path.moves.len(), source.moves.len());
+        assert!(report.is_structurally_valid());
+        assert!(convert_planar_preview(&source, 0.0, 10.0, &c).is_err());
+        source.layers[0].deferred = 1;
+        assert!(convert_planar_preview(&source, 1.0, 10.0, &c).is_err());
+        source.layers[0].deferred = 0;
+        source.status = LayerStatus::Blocked { z_mm: 2.0 };
+        assert!(convert_planar_preview(&source, 1.0, 10.0, &c).is_err());
     }
 
     #[test]

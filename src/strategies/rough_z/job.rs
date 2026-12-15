@@ -6,12 +6,15 @@ use super::{
         contours::{ComplementLimits, ComplementParameters},
         entries::{EntryFallback, EntryLimits, EntryParameters},
         material::{MaterialLimits, MaterialParameters},
-        multilevel::{LayerLimits, LayerParameters, LayeredPlan, plan_layered},
+        multilevel::{
+            LayerLimits, LayerParameters, LayeredPlan, measure_slice_probe, plan_layered,
+        },
         passes::{PassAxis, PassLimits, PassParameters},
         planning::{PassSense, PlanningLimits},
         turns::{TurnLimits, TurnParameters},
+        with_trace_sink,
     },
-    rough_z_neutral::convert_layered_plan,
+    rough_z_neutral::{convert_layered_plan, convert_planar_preview},
     rough_z_params::{RoughZCalculationInputs, RoughZDirection, RoughZEntry, RoughZSense},
     rough_z_physical::RoughZPhysicalInputs,
 };
@@ -224,7 +227,7 @@ fn limits(
     let engine_bytes = budget.checked_sub(reserve)
         .filter(|&b| b >= MIN_ENGINE_BYTES)
         .ok_or_else(|| format!("Presupuesto de memoria Z insuficiente: {} celdas, reserva estimada {} MiB + motor minimo 32 MiB; disponibles {} MiB", cells, reserve.div_ceil(MIB), budget / MIB))?;
-    eprintln!(
+    crate::diagnostics::record(format!(
         "[CAM Z BUDGET] heights={}x{} cells={} contour_cells={} rows={} levels={} scale={} total_scale={} planning_MiB={} engine_MiB={}",
         nx,
         ny,
@@ -236,7 +239,7 @@ fn limits(
         total_scale,
         reserve.div_ceil(MIB),
         engine_bytes / MIB
-    );
+    ));
     Ok((
         ContactEngineLimits {
             max_triangles: triangles as usize,
@@ -294,7 +297,22 @@ fn finish(
     conditions: CuttingConditions,
     cancel: &AtomicBool,
 ) -> Result<CamResult, String> {
-    let (linked, validation) = convert_layered_plan(&plan, floor_z, clearance_z, cancel)?;
+    finish_with_mode(plan, floor_z, clearance_z, conditions, false, cancel)
+}
+
+fn finish_with_mode(
+    plan: LayeredPlan,
+    floor_z: f64,
+    clearance_z: f64,
+    conditions: CuttingConditions,
+    planar_preview: bool,
+    cancel: &AtomicBool,
+) -> Result<CamResult, String> {
+    let (linked, validation) = if planar_preview {
+        convert_planar_preview(&plan, floor_z, clearance_z, cancel)?
+    } else {
+        convert_layered_plan(&plan, floor_z, clearance_z, cancel)?
+    };
     // Solo diagnosticos pequenos; no publicar la rejilla nominal de material ni
     // una segunda copia de la trayectoria. El simulador recibe NC interpretado.
     let details = RoughZResultDetails {
@@ -383,14 +401,118 @@ pub(super) fn start(
             if !provenance.source_samples_current() {
                 return Err("El STL cambio antes del calculo Z".into());
             }
-            let plan = plan_layered(
-                &physical.source_path,
-                physical.affine,
-                physical.level_inputs(),
-                engine,
-                params,
-                limits,
-                cancel,
+            // Modo optativo 2D: publicar vista experimental, nunca NC exportable.
+            // Mantener la ruta continua original cuando no se activa.
+            let planar_preview = std::env::var("LAGUCAM_Z_PLANAR").ok().as_deref() == Some("1");
+            if planar_preview || std::env::var("LAGUCAM_Z_SLICE_PROBE").ok().as_deref() == Some("1")
+            {
+                let probe = with_trace_sink(
+                    |line| crate::diagnostics::record(line),
+                    || {
+                        measure_slice_probe(
+                            &physical.source_path,
+                            physical.affine,
+                            physical.level_inputs(),
+                            params,
+                            limits,
+                            planar_preview,
+                            cancel,
+                        )
+                    },
+                );
+                match probe {
+                    Ok((svg, layered)) => {
+                        if planar_preview && !provenance.source_samples_current() {
+                            return Err("El STL cambio durante la vista 2D".into());
+                        }
+                        if let Some(path) = std::env::var_os("LAGUCAM_Z_SLICE_SVG") {
+                            let path = std::path::PathBuf::from(path);
+                            let saved = (|| -> Result<(), String> {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err("Ensayo cancelado".into());
+                                }
+                                if !path.is_absolute()
+                                    || path.extension().and_then(|v| v.to_str()) != Some("svg")
+                                {
+                                    return Err(
+                                        "Ruta SVG absoluta con extension .svg requerida".into()
+                                    );
+                                }
+                                let mut output = std::fs::OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .open(&path)
+                                    .map_err(|e| e.to_string())?;
+                                std::io::Write::write_all(&mut output, svg.as_bytes())
+                                    .map_err(|e| e.to_string())?;
+                                Ok(())
+                            })();
+                            match saved {
+                                Ok(()) => {
+                                    crate::diagnostics::record(format!(
+                                        "[CAM Z TRACE] SLICE_VIEW {}",
+                                        path.display()
+                                    ));
+                                    // SVG auxiliar, no es la fuente de la trayectoria publicada.
+                                }
+                                Err(error) => {
+                                    crate::diagnostics::record(format!(
+                                        "[CAM Z TRACE] SLICE_VIEW_ERROR {error}"
+                                    ));
+                                }
+                            }
+                        }
+                        if planar_preview {
+                            let plan = layered.ok_or("Falta trayectoria multinivel 2D")?;
+                            let residual: f64 = plan
+                                .layers
+                                .iter()
+                                .map(|l| l.residual.unresolved_estimate_mm2)
+                                .sum();
+                            phases.advance(1);
+                            let outcome = finish_with_mode(
+                                plan,
+                                physical.floor_z,
+                                physical.clearance_z,
+                                conditions,
+                                true,
+                                cancel,
+                            )?;
+                            if !provenance.source_samples_current() {
+                                return Err("El STL cambio durante la vista 2D".into());
+                            }
+                            crate::diagnostics::record(format!(
+                                "[CAM Z TRACE] PLANAR_PUBLISH levels={} moves={} residual_sum_mm2={residual:.6} policy=SimulationOnly collision_check=none",
+                                match &outcome.details {
+                                    StrategyResultDetails::RoughZ(d) => d.levels,
+                                    _ => 0,
+                                },
+                                outcome.linked.moves.len()
+                            ));
+                            return Ok(outcome);
+                        }
+                    }
+                    Err(error) => {
+                        crate::diagnostics::record(format!("[CAM Z TRACE] SLICE_ERROR {error}"));
+                        if planar_preview || cancel.load(Ordering::Relaxed) {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            let plan = with_trace_sink(
+                |line| crate::diagnostics::record(line),
+                || {
+                    plan_layered(
+                        &physical.source_path,
+                        physical.affine,
+                        physical.level_inputs(),
+                        engine,
+                        params,
+                        limits,
+                        cancel,
+                    )
+                },
             )?;
             phases.advance(1);
             let outcome = finish(
@@ -646,6 +768,12 @@ mod tests {
         assert_eq!(result.export_policy, NcExportPolicy::SimulationOnly);
         assert_eq!(result.linked.moves[1].feed_mm_min, Some(617.0));
         assert!(result.linked.moves[2].stop_after);
+        let mut preview = nominal(LayerStatus::Incomplete);
+        preview.layers[0].residual.unresolved_estimate_mm2 = 2.5;
+        let preview = finish_with_mode(preview, 0.0, 10.0, conditions(), true, &token).unwrap();
+        assert!(preview.is_simulation_eligible());
+        assert!(!preview.is_nc_eligible());
+        assert_eq!(preview.export_policy, NcExportPolicy::SimulationOnly);
         assert!(
             matches!(result.details, StrategyResultDetails::RoughZ(ref d) if d.levels == 1 && d.main_passes == 1)
         );

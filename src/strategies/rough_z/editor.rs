@@ -97,10 +97,14 @@ pub(crate) fn show_strategy_fields(
                 });
             ui.label("");
             ui.end_row();
-            percent_field(ui, "Paso lateral máximo:", &mut p.max_step_percent, 100.0,
-                ("rough_z_step_help", "Porcentaje del diámetro nominal de fresa. Es el paso lateral máximo de las pasadas principales; el planificador puede usar pasos menores."));
-            length_field(ui, units, "Paso axial máximo:", &mut p.max_axial_mm,
-                ("rough_z_axial_help", "Descenso máximo por nivel. El último nivel puede tener un paso menor. No certifica la capacidad axial de la herramienta."));
+            operation_editor_label(ui, "Paso lateral:");
+            ui.add_sized([112.0, 24.0], egui::DragValue::new(&mut p.max_step_percent).speed(1.0).range(0.0..=100.0));
+            ui.label("%");
+            ui.end_row();
+            operation_editor_label(ui, "Paso axial:");
+            units.drag_mm_sized(ui, &mut p.max_axial_mm, 0.1, None, 112.0);
+            ui.label(units.symbol());
+            ui.end_row();
             length_field(ui, units, "Sobrematerial XYZ:", &mut p.allowance_mm,
                 ("rough_z_allowance_help", "Material protegido para operaciones posteriores, aplicado radial y axialmente con el mismo valor."));
             operation_editor_label(ui, "Contorno complementario:");

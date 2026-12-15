@@ -752,6 +752,7 @@ impl LevelMaterial<'_, '_> {
 
     /// Dos pasadas hipoteticas independientes, con material actualizado entre
     /// ellas y restauracion al terminar. No se mecaniza el hueco entre ambas.
+    #[cfg(test)]
     pub(super) fn preview_independent_pair(
         &mut self,
         first: [[f64; 2]; 2],
@@ -771,6 +772,7 @@ impl LevelMaterial<'_, '_> {
 
     /// Consultar la misma geometria vinculada al material de este nivel.
     /// No modifica material ni convierte un candidato en movimiento.
+    #[cfg(test)]
     pub(super) fn classify_link_segment(
         &mut self,
         a: [f64; 2],
@@ -790,6 +792,18 @@ impl LevelMaterial<'_, '_> {
         cut_top: f64,
         cancel: &AtomicBool,
     ) -> Result<(CenterClass, bool), String> {
+        if let Some(section) = &self.geometry.planar {
+            let class = section.classify(
+                a,
+                b,
+                0.0,
+                self.geometry.level.inputs.radial_reserve_mm,
+                cancel,
+            )?;
+            // En la vista 2D cada capa empieza en el techo del paso nominal.
+            let axial = self.geometry.level.material.max_upper_z <= cut_top;
+            return Ok((class, axial));
+        }
         let (p, extra) = super::passes::segment_envelope(a, b)?;
         let class = self.geometry.classify_region(p, extra, cancel)?;
         if !matches!(class, CenterClass::PossibleCut | CenterClass::Transit) {
@@ -869,6 +883,19 @@ impl LevelMaterial<'_, '_> {
         let &(a, b) = self.grid.sweeps.last()?;
         (a != b && self.grid.position == Some(b)).then_some([a, b])
     }
+    pub(super) fn planar_contours(
+        &self,
+        reserve: f64,
+        max_points: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<Vec<[f64; 2]>>>, String> {
+        self.geometry
+            .planar
+            .as_ref()
+            .map(|section| section.contours(reserve, max_points, cancel))
+            .transpose()
+    }
+
     pub(super) fn nominal_radius_mm(&self) -> f64 {
         self.grid.radius
     }
@@ -914,7 +941,9 @@ impl LevelMaterial<'_, '_> {
                 if i % 4096 == 0 {
                     check_cancel(cancel)?;
                 }
-                blocked |= obstacle.max[2] >= input.z_mm && Rect::of(obstacle).touches(p, 0.0);
+                let present = obstacle.max[2] >= input.z_mm
+                    && (geometry.planar.is_none() || obstacle.min[2] <= input.z_mm);
+                blocked |= present && Rect::of(obstacle).touches(p, 0.0);
             }
             if blocked {
                 out.blocked_estimate_mm2 += cell.area;
@@ -929,6 +958,9 @@ impl LevelMaterial<'_, '_> {
                 {
                     return Err("Consulta de residual fuera de rango".into());
                 }
+                if let Some(section) = &geometry.planar {
+                    return section.model_blocked(p, p, r + input.allowance_mm, cancel);
+                }
                 let q = ContactQuery {
                     x_model: p[0],
                     y_model: p[1],
@@ -939,6 +971,8 @@ impl LevelMaterial<'_, '_> {
                 };
                 let h = geometry
                     .solver
+                    .as_mut()
+                    .ok_or("Falta solver STL de residual")?
                     .solve(q, cancel)
                     .map_err(|e| e.to_string())?
                     .tip_z_model;

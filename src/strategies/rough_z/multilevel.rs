@@ -15,6 +15,7 @@ use super::{
     LevelGeometry, LevelInputs, Material, MaterialInput, Rect, cell_envelope, check_cancel,
     valid_bounds,
 };
+use super::{TracePhase, trace_line};
 use std::{ops::Range, path::Path, sync::atomic::AtomicBool};
 
 type XY = [f64; 2];
@@ -137,6 +138,1726 @@ fn levels(
         previous = z;
     }
     Ok(out)
+}
+
+// Ensayo de coste del seccionado, no un dominio geometrico certificado.
+// Se conserva la geometria original del planificador Z.
+#[derive(Debug, PartialEq)]
+enum ProbeCut {
+    Empty,
+    Tangent,
+    Coplanar,
+    Segment([[f64; 2]; 2]),
+}
+
+fn probe_cut(triangle: [[f64; 3]; 3], z: f64) -> Result<ProbeCut, String> {
+    if triangle.iter().all(|p| p[2] == z) {
+        return Ok(ProbeCut::Coplanar);
+    }
+    let mut points = [[0.0; 2]; 3];
+    let mut n = 0;
+    let mut add_point = |p: [f64; 2]| -> Result<(), String> {
+        if !p.iter().all(|v| v.is_finite()) {
+            return Err("Interseccion STL no finita".into());
+        }
+        if !points[..n].contains(&p) {
+            if n == points.len() {
+                return Err("Interseccion STL incoherente".into());
+            }
+            points[n] = p;
+            n += 1;
+        }
+        Ok(())
+    };
+    for p in triangle {
+        if p[2] == z {
+            add_point([p[0], p[1]])?;
+        }
+    }
+    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+        let (mut a, mut b) = (triangle[i], triangle[j]);
+        if a[2] > b[2] {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if a[2] < z && z < b[2] {
+            // Orden canonico: dos caras que comparten arista producen el
+            // mismo punto sin depender del sentido del triangulo.
+            let t = (z - a[2]) / (b[2] - a[2]);
+            add_point([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])?;
+        }
+    }
+    match n {
+        0 => Ok(ProbeCut::Empty),
+        1 => Ok(ProbeCut::Tangent),
+        2 => Ok(ProbeCut::Segment([points[0], points[1]])),
+        _ => Err("Interseccion STL con mas de dos extremos".into()),
+    }
+}
+
+#[derive(Default)]
+struct ProbeSection {
+    endpoints: Vec<[u64; 2]>,
+    tangencies: usize,
+    coplanar: usize,
+}
+
+// Topologia de diagnostico: igualdad exacta de extremos, sin soldar huecos.
+// Cada arista se consume una sola vez. Las bifurcaciones no se atraviesan.
+struct ProbeChain {
+    vertices: Vec<usize>,
+    closed: bool,
+}
+struct ProbeTopology {
+    points: Vec<[u64; 2]>,
+    adjacency: Vec<Vec<usize>>,
+    edges: Vec<[usize; 2]>,
+    chains: Vec<ProbeChain>,
+}
+fn probe_topology(endpoints: &[[u64; 2]], cancel: &AtomicBool) -> Result<ProbeTopology, String> {
+    use std::collections::BTreeMap;
+    if endpoints.len() % 2 != 0 {
+        return Err("Extremos STL sin pareja".into());
+    }
+    let mut ids = BTreeMap::new();
+    let mut points = Vec::new();
+    let mut adjacency: Vec<Vec<usize>> = Vec::new();
+    let mut edges = Vec::new();
+    for segment in endpoints.chunks_exact(2) {
+        check_cancel(cancel)?;
+        let mut edge = [0; 2];
+        for (i, &point) in segment.iter().enumerate() {
+            let id = *ids.entry(point).or_insert_with(|| {
+                let id = points.len();
+                points.push(point);
+                adjacency.push(Vec::new());
+                id
+            });
+            edge[i] = id;
+            adjacency[id].push(edges.len());
+        }
+        edges.push(edge);
+    }
+    drop(ids);
+    let mut used = vec![false; edges.len()];
+    let mut chains = Vec::new();
+    for closed_pass in [false, true] {
+        for start in 0..points.len() {
+            check_cancel(cancel)?;
+            if (adjacency[start].len() == 2) != closed_pass {
+                continue;
+            }
+            for &first in &adjacency[start] {
+                if used[first] {
+                    continue;
+                }
+                let mut vertices = vec![start];
+                let mut vertex = start;
+                let mut edge = first;
+                loop {
+                    check_cancel(cancel)?;
+                    if used[edge] {
+                        return Err("Arista STL recorrida dos veces".into());
+                    }
+                    used[edge] = true;
+                    let [a, b] = edges[edge];
+                    vertex = if a == vertex {
+                        b
+                    } else if b == vertex {
+                        a
+                    } else {
+                        return Err("Incidencia STL incoherente".into());
+                    };
+                    vertices.push(vertex);
+                    if vertex == start || adjacency[vertex].len() != 2 {
+                        break;
+                    }
+                    let Some(next) = adjacency[vertex].iter().copied().find(|&e| !used[e]) else {
+                        break;
+                    };
+                    edge = next;
+                }
+                // Un ciclo de dos aristas duplicadas no es un anillo poligonal.
+                let closed = closed_pass && vertex == start && vertices.len() >= 4;
+                chains.push(ProbeChain { vertices, closed });
+            }
+        }
+    }
+    if used.iter().any(|&v| !v) {
+        return Err("Aristas STL sin recorrer".into());
+    }
+    Ok(ProbeTopology {
+        points,
+        adjacency,
+        edges,
+        chains,
+    })
+}
+
+// Ensayo 2D: un offset es la union del interior par-impar, las bandas de
+// arista y los discos de vertice. No se aproxima por celdas ni se genera NC.
+struct ProbeOffset {
+    edges: Vec<[XY; 2]>,
+    strips: Vec<[XY; 4]>,
+    vertices: Vec<XY>,
+    boxes: Vec<([f64; 2], [f64; 2])>,
+    radius: f64,
+    tool_radius: f64,
+}
+
+fn probe_section_obstacle(b: Bounds, z: f64) -> bool {
+    b.min[2] <= z && z <= b.max[2]
+}
+
+fn probe_prepare_offset(
+    topology: &ProbeTopology,
+    inputs: LevelInputs<'_>,
+    z: f64,
+    swap: bool,
+    radius: f64,
+    tool_radius: f64,
+    cancel: &AtomicBool,
+) -> Result<ProbeOffset, String> {
+    if !positive(radius)
+        || !positive(tool_radius)
+        || !radius.powi(2).is_finite()
+        || !tool_radius.powi(2).is_finite()
+    {
+        return Err("Radio 2D no representable".into());
+    }
+    let xy = |p: XY| if swap { [p[1], p[0]] } else { p };
+    let mut offset = ProbeOffset {
+        edges: Vec::new(),
+        strips: Vec::new(),
+        vertices: Vec::new(),
+        boxes: Vec::new(),
+        radius,
+        tool_radius,
+    };
+    for chain in &topology.chains {
+        check_cancel(cancel)?;
+        if !chain.closed {
+            return Err("Seccion abierta o ramificada".into());
+        }
+        for ids in chain.vertices.windows(2) {
+            check_cancel(cancel)?;
+            let a = xy(topology.points[ids[0]].map(f64::from_bits));
+            let b = xy(topology.points[ids[1]].map(f64::from_bits));
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let len = d[0].hypot(d[1]);
+            if !positive(len) {
+                return Err("Arista 2D degenerada".into());
+            }
+            let n = [-d[1] / len * radius, d[0] / len * radius];
+            let strip = [
+                [a[0] + n[0], a[1] + n[1]],
+                [b[0] + n[0], b[1] + n[1]],
+                [b[0] - n[0], b[1] - n[1]],
+                [a[0] - n[0], a[1] - n[1]],
+            ];
+            if !strip.iter().flatten().all(|v| v.is_finite()) {
+                return Err("Banda 2D no finita".into());
+            }
+            offset.edges.push([a, b]);
+            offset.strips.push(strip);
+            offset.vertices.push(a);
+        }
+    }
+    for &b in inputs.obstacles {
+        check_cancel(cancel)?;
+        if probe_section_obstacle(b, z) {
+            offset
+                .boxes
+                .push((xy([b.min[0], b.min[1]]), xy([b.max[0], b.max[1]])));
+        }
+    }
+    Ok(offset)
+}
+
+fn probe_crossing(a: XY, b: XY, y: f64) -> Option<f64> {
+    if (a[1] > y) != (b[1] > y) {
+        Some(a[0] + (b[0] - a[0]) * ((y - a[1]) / (b[1] - a[1])))
+    } else {
+        None
+    }
+}
+
+fn probe_union_intervals(intervals: &mut Vec<XY>) -> Result<(), String> {
+    if intervals.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("Intervalo 2D no finito".into());
+    }
+    intervals.retain(|v| v[1] >= v[0]);
+    intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let mut n = 0;
+    for i in 0..intervals.len() {
+        let v = intervals[i];
+        if n > 0 && v[0] <= intervals[n - 1][1] {
+            intervals[n - 1][1] = intervals[n - 1][1].max(v[1]);
+        } else {
+            intervals[n] = v;
+            n += 1;
+        }
+    }
+    intervals.truncate(n);
+    Ok(())
+}
+
+impl ProbeOffset {
+    fn intervals(
+        &self,
+        y: f64,
+        crossings: &mut Vec<f64>,
+        out: &mut Vec<XY>,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        crossings.clear();
+        out.clear();
+        for &[a, b] in &self.edges {
+            check_cancel(cancel)?;
+            if let Some(x) = probe_crossing(a, b, y) {
+                crossings.push(x);
+            }
+        }
+        if crossings.len() % 2 != 0 || crossings.iter().any(|v| !v.is_finite()) {
+            return Err("Paridad de seccion 2D invalida".into());
+        }
+        crossings.sort_unstable_by(f64::total_cmp);
+        for pair in crossings.chunks_exact(2) {
+            out.push([pair[0], pair[1]]);
+        }
+        for strip in &self.strips {
+            check_cancel(cancel)?;
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for i in 0..4 {
+                let a = strip[i];
+                let b = strip[(i + 1) % 4];
+                if a[1] == y {
+                    lo = lo.min(a[0]);
+                    hi = hi.max(a[0]);
+                }
+                if let Some(x) = probe_crossing(a, b, y) {
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+            }
+            if lo <= hi {
+                out.push([lo, hi]);
+            }
+        }
+        for &v in &self.vertices {
+            check_cancel(cancel)?;
+            let dy = (y - v[1]).abs();
+            if dy <= self.radius {
+                let dx = ((self.radius - dy) * (self.radius + dy)).sqrt();
+                out.push([v[0] - dx, v[0] + dx]);
+            }
+        }
+        for &(lo, hi) in &self.boxes {
+            check_cancel(cancel)?;
+            let dy = (lo[1] - y).max(y - hi[1]).max(0.0);
+            if dy <= self.tool_radius {
+                let dx = ((self.tool_radius - dy) * (self.tool_radius + dy)).sqrt();
+                out.push([lo[0] - dx, hi[0] + dx]);
+            }
+        }
+        probe_union_intervals(out)
+    }
+}
+
+fn probe_offset_rows(
+    offset: &ProbeOffset,
+    inputs: LevelInputs<'_>,
+    swap: bool,
+    pitch: f64,
+    cancel: &AtomicBool,
+) -> Result<(usize, usize), String> {
+    let axis = if swap { 0 } else { 1 };
+    let lo = inputs.operation.min[axis];
+    let hi = inputs.operation.max[axis];
+    let count = ((hi - lo) / pitch).ceil().max(1.0);
+    let work = offset
+        .edges
+        .len()
+        .saturating_mul(3)
+        .saturating_add(offset.boxes.len())
+        .max(1);
+    if !positive(pitch)
+        || !count.is_finite()
+        || count > 10_000.0
+        || (count as usize).saturating_mul(work) > 10_000_000
+    {
+        return Err("Presupuesto de filas de ensayo 2D agotado".into());
+    }
+    let rows = count as usize;
+    let mut crossings = Vec::new();
+    let mut intervals = Vec::new();
+    let mut blocked = 0;
+    for row in 0..rows {
+        check_cancel(cancel)?;
+        let y = lo + (hi - lo) * ((row as f64 + 0.5) / rows as f64);
+        offset.intervals(y, &mut crossings, &mut intervals, cancel)?;
+        let axis = 1 - axis;
+        blocked += intervals
+            .iter()
+            .filter(|v| v[1] >= inputs.operation.min[axis] && v[0] <= inputs.operation.max[axis])
+            .count();
+    }
+    Ok((rows, blocked))
+}
+
+#[test]
+fn rough_z_slice_probe_offset_intervals() {
+    let c = AtomicBool::new(false);
+    let mut offset = ProbeOffset {
+        edges: vec![],
+        strips: vec![],
+        vertices: vec![],
+        boxes: vec![([0.0, 0.0], [10.0, 10.0])],
+        radius: 2.0,
+        tool_radius: 2.0,
+    };
+    let mut cross = Vec::new();
+    let mut out = Vec::new();
+    offset.intervals(5.0, &mut cross, &mut out, &c).unwrap();
+    assert_eq!(out, vec![[-2.0, 12.0]]);
+    offset.intervals(-2.0, &mut cross, &mut out, &c).unwrap();
+    assert_eq!(out, vec![[0.0, 10.0]]);
+    offset.intervals(-3.0, &mut cross, &mut out, &c).unwrap();
+    assert!(out.is_empty());
+    offset.boxes.clear();
+    offset.edges = vec![
+        [[0.0, 0.0], [10.0, 0.0]],
+        [[10.0, 0.0], [10.0, 10.0]],
+        [[10.0, 10.0], [0.0, 10.0]],
+        [[0.0, 10.0], [0.0, 0.0]],
+    ];
+    offset.strips = vec![
+        [[8.0, 0.0], [12.0, 0.0], [12.0, 10.0], [8.0, 10.0]],
+        [[-2.0, 0.0], [2.0, 0.0], [2.0, 10.0], [-2.0, 10.0]],
+    ];
+    offset.vertices = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+    offset.intervals(5.0, &mut cross, &mut out, &c).unwrap();
+    assert_eq!(out, vec![[-2.0, 12.0]]);
+    offset.edges.extend([
+        [[4.0, 4.0], [6.0, 4.0]],
+        [[6.0, 4.0], [6.0, 6.0]],
+        [[6.0, 6.0], [4.0, 6.0]],
+        [[4.0, 6.0], [4.0, 4.0]],
+    ]);
+    offset.intervals(5.0, &mut cross, &mut out, &c).unwrap();
+    assert_eq!(out, vec![[-2.0, 4.0], [6.0, 12.0]]); // parity before adding inner boundary bands
+    assert!(
+        offset
+            .intervals(5.0, &mut cross, &mut out, &AtomicBool::new(true))
+            .is_err()
+    );
+}
+
+#[test]
+fn rough_z_slice_probe_prepared_offsets_xy_and_obstacles() {
+    let c = AtomicBool::new(false);
+    let q = |x: f64, y: f64| [x.to_bits(), y.to_bits()];
+    let (a, b, d, e) = (q(0.0, 0.0), q(10.0, 0.0), q(10.0, 6.0), q(0.0, 6.0));
+    let topology = probe_topology(&[a, b, b, d, d, e, e, a], &c).unwrap();
+    let stock = Bounds {
+        min: [-20.0, -20.0, -2.0],
+        max: [30.0, 30.0, 2.0],
+    };
+    let obstacles = [
+        Bounds {
+            min: [20.0, 0.0, -1.0],
+            max: [22.0, 6.0, 1.0],
+        },
+        Bounds {
+            min: [25.0, 0.0, 1.0],
+            max: [27.0, 6.0, 2.0],
+        },
+    ];
+    let inputs = LevelInputs {
+        stock,
+        operation: stock,
+        workspace: AreaXY {
+            x_min: -20.0,
+            x_max: 30.0,
+            y_min: -20.0,
+            y_max: 30.0,
+        },
+        obstacles: &obstacles,
+        cutter: CutterGeometry::Flat {
+            diameter_model: 2.0,
+        },
+        allowance_mm: 0.5,
+        radial_reserve_mm: 0.5,
+        z_mm: 0.0,
+        material: MaterialInput::Original,
+    };
+    let mut cross = Vec::new();
+    let mut out = Vec::new();
+    let offset = probe_prepare_offset(&topology, inputs, 0.0, false, 2.0, 1.0, &c).unwrap();
+    assert_eq!(offset.boxes.len(), 1);
+    offset.intervals(3.0, &mut cross, &mut out, &c).unwrap();
+    assert_eq!(out, vec![[-2.0, 12.0], [19.0, 23.0]]);
+    offset.intervals(-2.0, &mut cross, &mut out, &c).unwrap();
+    assert_eq!(out, vec![[0.0, 10.0]]);
+    assert_eq!(
+        probe_offset_rows(&offset, inputs, false, 2.0, &c)
+            .unwrap()
+            .0,
+        25
+    );
+    let swapped = probe_prepare_offset(&topology, inputs, 0.0, true, 1.5, 1.0, &c).unwrap();
+    swapped.intervals(5.0, &mut cross, &mut out, &c).unwrap();
+    assert_eq!(out, vec![[-1.5, 7.5]]);
+    assert!(
+        probe_prepare_offset(
+            &probe_topology(&[a, b], &c).unwrap(),
+            inputs,
+            0.0,
+            false,
+            2.0,
+            1.0,
+            &c
+        )
+        .is_err()
+    );
+}
+
+// Backend XY experimental del laboratorio HTML. No hay proyeccion superior,
+// contacto STL ni publicacion de un resultado CAM/NC. El planificador conserva
+// sus candidatos, estado nominal de material, entradas, enlaces y avances.
+const PLANAR_EPS: f64 = 1e-6;
+
+pub(super) struct PlanarSection {
+    rings: Vec<Vec<XY>>,
+    edges: Vec<[XY; 2]>,
+    model_box: Option<Rect>,
+    obstacles: Vec<Rect>,
+    exterior: Vec<Rect>,
+    material: Rect,
+    workspace: Rect,
+    offset: ProbeOffset,
+    axis: super::passes::PassAxis,
+    tool: f64,
+    allowance: f64,
+}
+
+fn xy_sub(a: XY, b: XY) -> XY {
+    [a[0] - b[0], a[1] - b[1]]
+}
+fn xy_add(a: XY, b: XY) -> XY {
+    [a[0] + b[0], a[1] + b[1]]
+}
+fn xy_mul(a: XY, s: f64) -> XY {
+    [a[0] * s, a[1] * s]
+}
+fn xy_dot(a: XY, b: XY) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+fn xy_cross(a: XY, b: XY) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+fn xy_len(a: XY) -> f64 {
+    a[0].hypot(a[1])
+}
+fn planar_point_distance2(p: XY, a: XY, b: XY) -> f64 {
+    let v = xy_sub(b, a);
+    let l = xy_dot(v, v);
+    let t = if l > 0.0 {
+        (xy_dot(xy_sub(p, a), v) / l).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let d = xy_sub(p, xy_add(a, xy_mul(v, t)));
+    xy_dot(d, d)
+}
+// Traduccion de segd2 del HTML: interseccion y distancia a extremos.
+fn planar_segment_distance2(a: XY, b: XY, c: XY, d: XY) -> f64 {
+    let u = xy_sub(b, a);
+    let v = xy_sub(d, c);
+    let w = xy_sub(c, a);
+    let k = xy_cross(u, v);
+    if k != 0.0 {
+        let t = xy_cross(w, v) / k;
+        let s = xy_cross(w, u) / k;
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&s) {
+            return 0.0;
+        }
+    }
+    planar_point_distance2(a, c, d)
+        .min(planar_point_distance2(b, c, d))
+        .min(planar_point_distance2(c, a, b))
+        .min(planar_point_distance2(d, a, b))
+}
+fn planar_rect_edges(r: Rect) -> [[XY; 2]; 4] {
+    let a = r.min;
+    let c = r.max;
+    let b = [c[0], a[1]];
+    let d = [a[0], c[1]];
+    [[a, b], [b, c], [c, d], [d, a]]
+}
+fn planar_rect_distance2(r: Rect, a: XY, b: XY) -> f64 {
+    if r.contains_disk(a, 0.0) || r.contains_disk(b, 0.0) {
+        return 0.0;
+    }
+    planar_rect_edges(r)
+        .iter()
+        .map(|&[c, d]| planar_segment_distance2(a, b, c, d))
+        .fold(f64::INFINITY, f64::min)
+}
+fn planar_near_box(r: Rect, a: XY, b: XY, d: f64) -> bool {
+    (0..2).all(|i| a[i].min(b[i]) - d <= r.max[i] && a[i].max(b[i]) + d >= r.min[i])
+}
+fn planar_inside_ring(p: XY, ring: &[XY]) -> bool {
+    ring.windows(2).fold(false, |inside, e| {
+        inside ^ probe_crossing(e[0], e[1], p[1]).is_some_and(|x| p[0] < x)
+    })
+}
+fn planar_rect_ring(r: Rect) -> Vec<XY> {
+    vec![
+        r.min,
+        [r.max[0], r.min[1]],
+        r.max,
+        [r.min[0], r.max[1]],
+        r.min,
+    ]
+}
+
+impl PlanarSection {
+    fn new(
+        topology: &ProbeTopology,
+        inputs: LevelInputs<'_>,
+        axis: super::passes::PassAxis,
+        tool: f64,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let mut rings = Vec::new();
+        let mut edges = Vec::new();
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for chain in &topology.chains {
+            check_cancel(cancel)?;
+            if !chain.closed {
+                return Err("Plan 2D: seccion abierta".into());
+            }
+            let ring: Vec<XY> = chain
+                .vertices
+                .iter()
+                .map(|&i| topology.points[i].map(f64::from_bits))
+                .collect();
+            for e in ring.windows(2) {
+                check_cancel(cancel)?;
+                edges.push([e[0], e[1]]);
+                for i in 0..2 {
+                    lo[i] = lo[i].min(e[0][i]);
+                    hi[i] = hi[i].max(e[0][i]);
+                }
+            }
+            let area: f64 = ring.windows(2).map(|e| xy_cross(e[0], e[1])).sum();
+            if !area.is_finite() || area == 0.0 {
+                return Err("Plan 2D: anillo sin area".into());
+            }
+            rings.push(ring);
+        }
+        let model_box = (!edges.is_empty()).then_some(Rect { min: lo, max: hi });
+        let stock = Rect::of(inputs.stock);
+        let material = stock
+            .intersection(Rect::of(inputs.operation))
+            .ok_or("Plan 2D: area XY vacia")?;
+        // Material del bruto fuera de la operacion: no tratarlo como vacio.
+        let exterior = [
+            Rect {
+                min: stock.min,
+                max: [material.min[0], stock.max[1]],
+            },
+            Rect {
+                min: [material.max[0], stock.min[1]],
+                max: stock.max,
+            },
+            Rect {
+                min: [material.min[0], stock.min[1]],
+                max: [material.max[0], material.min[1]],
+            },
+            Rect {
+                min: [material.min[0], material.max[1]],
+                max: [material.max[0], stock.max[1]],
+            },
+        ]
+        .into_iter()
+        .filter(|r| (0..2).all(|i| r.min[i] < r.max[i]))
+        .collect();
+        let obstacles = inputs
+            .obstacles
+            .iter()
+            .copied()
+            .filter(|&b| probe_section_obstacle(b, inputs.z_mm))
+            .map(Rect::of)
+            .collect();
+        let offset = probe_prepare_offset(
+            topology,
+            inputs,
+            inputs.z_mm,
+            matches!(axis, super::passes::PassAxis::Y),
+            tool + inputs.allowance_mm + inputs.radial_reserve_mm,
+            tool,
+            cancel,
+        )?;
+        Ok(Self {
+            rings,
+            edges,
+            model_box,
+            obstacles,
+            exterior,
+            material,
+            workspace: Rect::area(inputs.workspace),
+            offset,
+            axis,
+            tool,
+            allowance: inputs.allowance_mm,
+        })
+    }
+    pub(super) fn model_blocked(
+        &self,
+        a: XY,
+        b: XY,
+        r: f64,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        check_cancel(cancel)?;
+        if !self.model_box.is_some_and(|q| planar_near_box(q, a, b, r)) {
+            return Ok(false);
+        }
+        // Interior par-impar, como slicePoly/inside del HTML. Las bandas se
+        // comprueban por distancia exacta a cada segmento, no por envolvente.
+        let inside = |p: XY| {
+            self.rings
+                .iter()
+                .fold(false, |v, ring| v ^ planar_inside_ring(p, ring))
+        };
+        if inside(a) || inside(b) {
+            return Ok(true);
+        }
+        let rr = (r - PLANAR_EPS).max(0.0).powi(2);
+        for &[c, d] in &self.edges {
+            check_cancel(cancel)?;
+            if (0..2)
+                .any(|i| a[i].max(b[i]) + r < c[i].min(d[i]) || a[i].min(b[i]) - r > c[i].max(d[i]))
+            {
+                continue;
+            }
+            let distance = planar_segment_distance2(a, b, c, d);
+            if distance < rr || distance == 0.0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    pub(super) fn classify(
+        &self,
+        a: XY,
+        b: XY,
+        extra: f64,
+        reserve: f64,
+        cancel: &AtomicBool,
+    ) -> Result<super::CenterClass, String> {
+        use super::CenterClass;
+        check_cancel(cancel)?;
+        let r = self.tool + extra;
+        if !r.is_finite()
+            || r <= 0.0
+            || !reserve.is_finite()
+            || reserve < 0.0
+            || a.into_iter().chain(b).any(|v| !v.is_finite())
+        {
+            return Err("Plan 2D: consulta no finita".into());
+        }
+        let rr = (r - PLANAR_EPS).max(0.0).powi(2);
+        if [a, b]
+            .iter()
+            .any(|&p| !self.workspace.contains_disk(p, (r - PLANAR_EPS).max(0.0)))
+        {
+            return Ok(CenterClass::OutsideWorkspace);
+        }
+        for &q in &self.obstacles {
+            check_cancel(cancel)?;
+            if planar_near_box(q, a, b, r) && planar_rect_distance2(q, a, b) < rr {
+                return Ok(CenterClass::Obstacle);
+            }
+        }
+        if self.model_blocked(a, b, r + self.allowance + reserve, cancel)? {
+            return Ok(CenterClass::ProtectedModel);
+        }
+        for &q in &self.exterior {
+            check_cancel(cancel)?;
+            if planar_near_box(q, a, b, r) && planar_rect_distance2(q, a, b) < rr {
+                return Ok(CenterClass::OutsideOperationMaterial);
+            }
+        }
+        Ok(
+            if planar_near_box(self.material, a, b, r)
+                && planar_rect_distance2(self.material, a, b) <= (r + PLANAR_EPS).powi(2)
+            {
+                CenterClass::PossibleCut
+            } else {
+                CenterClass::Transit
+            },
+        )
+    }
+    // buildPassGraph / sections: intervalo del bruto dilatado, interseccion
+    // con el espacio de trabajo, resta de offsets analiticos y adyacencias.
+    pub(super) fn graph(
+        &self,
+        bounds: Option<Rect>,
+        params: PassParameters,
+        limits: PassLimits,
+        cancel: &AtomicBool,
+    ) -> Result<super::passes::PassGraph, String> {
+        use super::passes::{PassGraph, PassInterval, PassRow, build_edges};
+        let mut graph = PassGraph {
+            axis: params.axis,
+            pitch_mm: None,
+            rows: Vec::new(),
+            edges: Vec::new(),
+            queries: 0,
+        };
+        let Some(bounds) = bounds else {
+            return Ok(graph);
+        };
+        if params.axis != self.axis {
+            return Err("Plan 2D: eje distinto al offset preparado".into());
+        }
+        let along = if matches!(params.axis, super::passes::PassAxis::X) {
+            0
+        } else {
+            1
+        };
+        let across = 1 - along;
+        let max_pitch = 2.0 * self.tool * params.max_step_percent / 100.0;
+        let width = bounds.max[across] - bounds.min[across];
+        let count = (width / max_pitch).ceil().max(1.0);
+        if !positive(max_pitch)
+            || !count.is_finite()
+            || count > limits.max_rows as f64
+            || count >= usize::MAX as f64
+        {
+            return Err("Plan 2D: presupuesto de filas".into());
+        }
+        let count = count as usize;
+        let cost = self
+            .offset
+            .edges
+            .len()
+            .saturating_mul(3)
+            .saturating_add(self.offset.boxes.len())
+            .saturating_add(self.exterior.len())
+            .max(1);
+        if count.saturating_mul(cost) > limits.max_queries {
+            return Err("Plan 2D: presupuesto de intersecciones".into());
+        }
+        let pitch = width / count as f64;
+        graph.pitch_mm = Some(pitch);
+        let mut crossings = Vec::new();
+        let mut excluded = Vec::new();
+        for j in 0..count {
+            check_cancel(cancel)?;
+            let y = bounds.min[across] + (j as f64 + 0.5) * pitch;
+            let mut row = PassRow {
+                across_mm: y,
+                intervals: Vec::new(),
+                uncertified: Vec::new(),
+            };
+            let dy = (self.material.min[across] - y)
+                .max(y - self.material.max[across])
+                .max(0.0);
+            if dy <= self.tool {
+                let dx = ((self.tool - dy) * (self.tool + dy)).sqrt();
+                let lo = (self.material.min[along] - dx).max(bounds.min[along]);
+                let hi = (self.material.max[along] + dx).min(bounds.max[along]);
+                self.offset
+                    .intervals(y, &mut crossings, &mut excluded, cancel)?;
+                for &q in &self.exterior {
+                    let dy = (q.min[across] - y).max(y - q.max[across]).max(0.0);
+                    if dy <= self.tool {
+                        let dx = ((self.tool - dy) * (self.tool + dy)).sqrt();
+                        excluded.push([q.min[along] - dx, q.max[along] + dx]);
+                    }
+                }
+                probe_union_intervals(&mut excluded)?;
+                let mut cursor = lo;
+                for &[a, b] in &excluded {
+                    if b <= cursor {
+                        continue;
+                    }
+                    if a >= hi {
+                        break;
+                    }
+                    if a - cursor > PLANAR_EPS {
+                        row.intervals.push(PassInterval {
+                            along_mm: [cursor, a.min(hi)],
+                            possible_cut: true,
+                        });
+                    }
+                    cursor = cursor.max(b);
+                    if cursor >= hi {
+                        break;
+                    }
+                }
+                if hi - cursor > PLANAR_EPS {
+                    row.intervals.push(PassInterval {
+                        along_mm: [cursor, hi],
+                        possible_cut: true,
+                    });
+                }
+            }
+            graph.rows.push(row);
+        }
+        graph.queries = count.saturating_mul(cost);
+        graph.edges = build_edges(&graph.rows, limits, cancel)?;
+        Ok(graph)
+    }
+    pub(super) fn contours(
+        &self,
+        reserve: f64,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Vec<XY>>, String> {
+        let mut paths = Vec::new();
+        for (i, ring) in self.rings.iter().enumerate() {
+            check_cancel(cancel)?;
+            // En vez de asumir orientacion del STL, anidamiento par-impar.
+            let hole = self
+                .rings
+                .iter()
+                .enumerate()
+                .filter(|(j, r)| *j != i && planar_inside_ring(ring[0], r))
+                .count()
+                % 2
+                == 1;
+            paths.push(planar_offset_ring(
+                ring,
+                self.tool + self.allowance + reserve,
+                hole,
+                limit,
+                cancel,
+            )?);
+        }
+        for &r in &self.obstacles {
+            paths.push(planar_offset_ring(
+                &planar_rect_ring(r),
+                self.tool,
+                false,
+                limit,
+                cancel,
+            )?);
+        }
+        Ok(paths)
+    }
+}
+
+// Portado directo de offsetRing del HTML: esquinas convexas por cuerdas
+// exteriores de arco; concavas por interseccion de rectas desplazadas.
+fn planar_offset_ring(
+    ring: &[XY],
+    offset: f64,
+    hole: bool,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<XY>, String> {
+    if ring.len() < 4 || ring.first() != ring.last() || !positive(offset) {
+        return Err("Plan 2D: anillo de offset invalido".into());
+    }
+    let pts = &ring[..ring.len() - 1];
+    let area: f64 = ring.windows(2).map(|e| xy_cross(e[0], e[1])).sum();
+    if !area.is_finite() || area == 0.0 {
+        return Err("Plan 2D: anillo sin area".into());
+    }
+    let side = if hole { -area.signum() } else { area.signum() };
+    let mut out = Vec::new();
+    for i in 0..pts.len() {
+        check_cancel(cancel)?;
+        let q = pts[i];
+        let a = pts[(i + pts.len() - 1) % pts.len()];
+        let b = pts[(i + 1) % pts.len()];
+        let u = xy_sub(q, a);
+        let v = xy_sub(b, q);
+        let lu = xy_len(u);
+        let lv = xy_len(v);
+        if !positive(lu) || !positive(lv) {
+            return Err("Plan 2D: arista degenerada".into());
+        }
+        let u = xy_mul(u, 1.0 / lu);
+        let v = xy_mul(v, 1.0 / lv);
+        let n = [u[1] * side, -u[0] * side];
+        let m = [v[1] * side, -v[0] * side];
+        let turn = xy_cross(u, v).atan2(xy_dot(u, v));
+        if turn * side > 1e-8 {
+            let t = n[1].atan2(n[0]);
+            let count = (turn.abs() / 0.055).ceil().max(1.0) as usize;
+            let rr = offset / (turn.abs() / (2.0 * count as f64)).cos() + 1e-5;
+            if out.len().saturating_add(count + 2) > limit {
+                return Err("Plan 2D: presupuesto de puntos de contorno".into());
+            }
+            for j in 0..=count {
+                let z = t + turn * j as f64 / count as f64;
+                out.push(xy_add(q, [rr * z.cos(), rr * z.sin()]));
+            }
+        } else {
+            if out.len().saturating_add(2) > limit {
+                return Err("Plan 2D: presupuesto de puntos de contorno".into());
+            }
+            let x = xy_add(q, xy_mul(n, offset + 1e-5));
+            let y = xy_add(q, xy_mul(m, offset + 1e-5));
+            let d = xy_cross(u, v);
+            out.push(if d.abs() < 1e-9 {
+                x
+            } else {
+                xy_add(x, xy_mul(u, xy_cross(xy_sub(y, x), v) / d))
+            });
+        }
+    }
+    if out.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("Plan 2D: offset no finito".into());
+    }
+    out.push(out[0]);
+    Ok(out)
+}
+
+#[test]
+fn rough_z_planar_html_square_and_graph() {
+    let c = AtomicBool::new(false);
+    let q = |x: f64, y: f64| [x.to_bits(), y.to_bits()];
+    let (a, b, d, e) = (q(4.0, 4.0), q(8.0, 4.0), q(8.0, 8.0), q(4.0, 8.0));
+    let topology = probe_topology(&[a, b, b, d, d, e, e, a], &c).unwrap();
+    let stock = Bounds {
+        min: [0.0, 0.0, -2.0],
+        max: [12.0, 12.0, 0.0],
+    };
+    let input = LevelInputs {
+        stock,
+        operation: stock,
+        workspace: AreaXY {
+            x_min: -5.0,
+            x_max: 17.0,
+            y_min: -5.0,
+            y_max: 17.0,
+        },
+        obstacles: &[],
+        cutter: CutterGeometry::Flat {
+            diameter_model: 2.0,
+        },
+        allowance_mm: 0.0,
+        radial_reserve_mm: 0.0,
+        z_mm: -1.0,
+        material: MaterialInput::Original,
+    };
+    for axis in [super::passes::PassAxis::X, super::passes::PassAxis::Y] {
+        let s = PlanarSection::new(&topology, input, axis, 1.0, &c).unwrap();
+        assert_eq!(
+            s.classify([3.0, 4.0], [3.0, 8.0], 0.0, 0.0, &c).unwrap(),
+            super::CenterClass::PossibleCut
+        );
+        assert_eq!(
+            s.classify([2.0, 6.0], [10.0, 6.0], 0.0, 0.0, &c).unwrap(),
+            super::CenterClass::ProtectedModel
+        );
+        let level = Level::new(input, &c).unwrap();
+        let g = s
+            .graph(
+                super::passes::scan_bounds(&level).unwrap(),
+                PassParameters {
+                    axis,
+                    max_step_percent: 100.0,
+                    boundary_resolution_mm: 0.05,
+                },
+                PassLimits {
+                    max_rows: 100,
+                    max_queries: 10000,
+                    max_edges: 1000,
+                },
+                &c,
+            )
+            .unwrap();
+        assert_eq!(g.rows.len(), 7);
+        assert_eq!(g.rows[3].intervals.len(), 2);
+        assert_eq!(g.rows[3].intervals[0].along_mm, [-1.0, 3.0]);
+        assert_eq!(g.rows[3].intervals[1].along_mm, [9.0, 13.0]);
+        for path in s.contours(0.0, 1000, &c).unwrap() {
+            assert_eq!(path.first(), path.last());
+            for e in path.windows(2) {
+                assert!(!s.model_blocked(e[0], e[1], 1.0, &c).unwrap());
+            }
+        }
+    }
+}
+
+fn probe_svg_panel(
+    svg: &mut String,
+    topology: &ProbeTopology,
+    inputs: LevelInputs<'_>,
+    index: usize,
+    z: f64,
+    radii: Option<[f64; 3]>,
+    plan: Option<&ComplementedLevel>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let x = 20.0 + (index % 3) as f64 * 390.0;
+    let y = 90.0 + (index / 3) as f64 * 395.0;
+    // Escala XY comun del bruto en todas las vistas.
+    let mut lo = [inputs.stock.min[0], inputs.stock.min[1]];
+    let mut hi = [inputs.stock.max[0], inputs.stock.max[1]];
+    // Recorte visual al bruto mediante clipPath; no altera las cadenas.
+    let span = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+    if !span.is_finite() || span <= 0.0 {
+        return Err("Vista STL sin extension XY".into());
+    }
+    let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+    lo = [mid[0] - span * 0.5, mid[1] - span * 0.5];
+    hi = [mid[0] + span * 0.5, mid[1] + span * 0.5];
+    let project = |p: [f64; 2]| -> [f64; 2] {
+        [
+            x + 15.0 + 350.0 * ((p[0] - lo[0]) / span),
+            y + 35.0 + 350.0 * ((hi[1] - p[1]) / span),
+        ]
+    };
+    let rect = |b: Bounds| {
+        let a = project([b.min[0], b.max[1]]);
+        let c = project([b.max[0], b.min[1]]);
+        [a[0], a[1], c[0] - a[0], c[1] - a[1]]
+    };
+    let closed = topology.chains.iter().filter(|c| c.closed).count();
+    let other = topology.chains.len() - closed;
+    write!(svg, "<rect x='{x}' y='{y}' width='380' height='390' rx='5' fill='#fff' stroke='#cbd5e1'/><text x='{}' y='{}' font-size='13' fill='#172554'>Nivel {} · Z={z:.4} · ciclos {closed} · otros {other}</text><clipPath id='p{index}'><rect x='{}' y='{}' width='350' height='350'/></clipPath><g clip-path='url(#p{index})'>", x+12.0, y+21.0, index+1, x+15.0, y+35.0).unwrap();
+    let [a, b, w, h] = rect(inputs.stock);
+    write!(svg,"<rect x='{a:.3}' y='{b:.3}' width='{w:.3}' height='{h:.3}' fill='#f1f5f9' stroke='#64748b'/>").unwrap();
+    let [a, b, w, h] = rect(inputs.operation);
+    write!(svg,"<rect x='{a:.3}' y='{b:.3}' width='{w:.3}' height='{h:.3}' fill='none' stroke='#64748b' stroke-dasharray='4 3'/>").unwrap();
+    if let Some([tool, finish, rough]) = radii {
+        // SVG muestra la misma union geometrica de interior y banda circular.
+        // No se utiliza el SVG para consultas ni como poligono booleano.
+        let mut path = String::new();
+        for chain in &topology.chains {
+            check_cancel(cancel)?;
+            if !chain.closed {
+                continue;
+            }
+            for (j, &id) in chain.vertices.iter().enumerate() {
+                check_cancel(cancel)?;
+                let [a, b] = project(topology.points[id].map(f64::from_bits));
+                let command = if j == 0 { 'M' } else { 'L' };
+                write!(path, "{command}{a:.6},{b:.6} ").unwrap();
+            }
+            path.push_str("Z ");
+        }
+        if !path.is_empty() {
+            for (r, color) in [(rough, "#fbbf24"), (finish, "#93c5fd")] {
+                let width = 2.0 * r * 350.0 / span;
+                if !width.is_finite() {
+                    return Err("Offset SVG no representable".into());
+                }
+                write!(svg,"<path d='{path}' fill='{color}' fill-rule='evenodd' stroke='{color}' stroke-width='{width:.6}' stroke-linecap='round' stroke-linejoin='round'/>").unwrap();
+            }
+            write!(svg, "<path d='{path}' fill='#64748b' fill-rule='evenodd'/>").unwrap();
+        }
+        for &obstacle in inputs.obstacles {
+            check_cancel(cancel)?;
+            if !probe_section_obstacle(obstacle, z) {
+                continue;
+            }
+            let [a, b, w, h] = rect(obstacle);
+            let width = 2.0 * tool * 350.0 / span;
+            write!(svg,"<rect x='{a:.3}' y='{b:.3}' width='{w:.3}' height='{h:.3}' fill='#fca5a5' stroke='#fca5a5' stroke-width='{width:.6}' stroke-linejoin='round'/>").unwrap();
+        }
+    } else {
+        write!(
+            svg,
+            "<text x='{}' y='{}' font-size='12' fill='#b91c1c'>Offsets no evaluados</text>",
+            x + 22.0,
+            y + 52.0
+        )
+        .unwrap();
+    }
+    for &obstacle in inputs.obstacles {
+        check_cancel(cancel)?;
+        if probe_section_obstacle(obstacle, z) {
+            let [a, b, w, h] = rect(obstacle);
+            write!(svg,"<rect x='{a:.3}' y='{b:.3}' width='{w:.3}' height='{h:.3}' fill='#ef4444' fill-opacity='.35' stroke='#b91c1c'/>").unwrap();
+        }
+    }
+    for chain in &topology.chains {
+        check_cancel(cancel)?;
+        let color = if chain.closed { "#1d4ed8" } else { "#d97706" };
+        write!(
+            svg,
+            "<polyline fill='none' stroke='{color}' stroke-width='1.5' points='"
+        )
+        .unwrap();
+        for &id in &chain.vertices {
+            check_cancel(cancel)?;
+            let [a, b] = project(topology.points[id].map(f64::from_bits));
+            if !a.is_finite() || !b.is_finite() {
+                return Err("Coordenada SVG no representable".into());
+            }
+            write!(svg, "{a:.3},{b:.3} ").unwrap();
+        }
+        svg.push_str("'/>");
+    }
+    for (id, edges) in topology.adjacency.iter().enumerate() {
+        check_cancel(cancel)?;
+        if edges.len() == 2 {
+            continue;
+        }
+        let [a, b] = project(topology.points[id].map(f64::from_bits));
+        let color = if edges.len() == 1 {
+            "#d97706"
+        } else {
+            "#be185d"
+        };
+        write!(
+            svg,
+            "<circle cx='{a:.3}' cy='{b:.3}' r='3' fill='{color}'/>"
+        )
+        .unwrap();
+    }
+    if let Some(plan) = plan {
+        // Vista de la trayectoria seleccionada (no NC). Entradas proyectadas
+        // a XY, enlaces y pasadas reales del planificador, no intervalos brutos.
+        let mut draw =
+            |points: &[XY], color: &str, width: f64, dashed: bool| -> Result<(), String> {
+                check_cancel(cancel)?;
+                if points.len() < 2 {
+                    return Ok(());
+                }
+                write!(
+                    svg,
+                    "<polyline fill='none' stroke='{color}' stroke-width='{width}'{} points='",
+                    if dashed {
+                        " stroke-dasharray='3 2'"
+                    } else {
+                        ""
+                    }
+                )
+                .unwrap();
+                for &point in points {
+                    check_cancel(cancel)?;
+                    let [a, b] = project(point);
+                    write!(svg, "{a:.3},{b:.3} ").unwrap();
+                }
+                svg.push_str("'/>");
+                Ok(())
+            };
+        for pass in &plan.main.passes {
+            if let Some(e) = &pass.entry {
+                let points: Vec<_> = e.points.iter().map(|&v| xy(v)).collect();
+                draw(&points, "#7c3aed", 1.1, true)?;
+            }
+            if let Some(l) = &pass.link_from_previous {
+                draw(&l.points, "#0d9488", 1.1, false)?;
+            }
+            draw(&pass.points, "#14532d", 0.8, false)?;
+        }
+        for path in &plan.complementary {
+            match &path.access {
+                ComplementAccess::Entry(e) => {
+                    let points: Vec<_> = e.points.iter().map(|&v| xy(v)).collect();
+                    draw(&points, "#7c3aed", 1.1, true)?;
+                }
+                ComplementAccess::Link { link, .. } => draw(&link.points, "#0d9488", 1.1, false)?,
+                ComplementAccess::StoppedLink { points, .. } => draw(points, "#0d9488", 1.1, true)?,
+            }
+            draw(&path.points, "#0369a1", 1.4, false)?;
+        }
+    }
+    svg.push_str("</g>");
+    Ok(())
+}
+
+#[test]
+fn rough_z_slice_probe_topology_preserves_open_and_closed_edges() {
+    let c = AtomicBool::new(false);
+    let p = |x: f64, y: f64| [x.to_bits(), y.to_bits()];
+    let (a, b, d, e) = (p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0));
+    let (f, g, h) = (p(2.0, 0.0), p(3.0, 0.0), p(4.0, 0.0));
+    let t = probe_topology(&[a, b, d, e, b, d, e, a, f, g, g, h], &c).unwrap();
+    assert_eq!(t.chains.iter().filter(|v| v.closed).count(), 1);
+    assert_eq!(t.chains.iter().filter(|v| !v.closed).count(), 1);
+    assert_eq!(
+        t.chains.iter().map(|v| v.vertices.len() - 1).sum::<usize>(),
+        t.edges.len()
+    );
+    assert_eq!(t.adjacency.iter().filter(|v| v.len() == 1).count(), 2);
+    let branch = probe_topology(&[a, b, b, d, b, e], &c).unwrap();
+    assert_eq!(branch.chains.len(), 3);
+    assert!(branch.chains.iter().all(|v| !v.closed));
+    let duplicate = probe_topology(&[a, b, b, a], &c).unwrap();
+    assert!(!duplicate.chains[0].closed);
+    assert!(probe_topology(&[a], &c).is_err());
+    assert!(probe_topology(&[a, b], &AtomicBool::new(true)).is_err());
+}
+
+// Ensayo de interseccion y reconstruccion de cadenas por igualdad exacta.
+// No se cierran huecos, no se proyecta el volumen superior ni se certifican poligonos.
+// La vista SVG no interviene en la trayectoria.
+pub(crate) fn measure_slice_probe(
+    path: &Path,
+    affine: GeometryAffine,
+    inputs: LevelInputs<'_>,
+    p: LayerParameters,
+    limits: LayerLimits,
+    planar_preview: bool,
+    cancel: &AtomicBool,
+) -> Result<(String, Option<LayeredPlan>), String> {
+    use std::{
+        fs::OpenOptions,
+        io::{BufReader, Read},
+        time::Instant,
+    };
+    check_cancel(cancel)?;
+    if !matches!(inputs.material, MaterialInput::Original) {
+        return Err("Ensayo de seccionado: solo bruto original".into());
+    }
+    let targets = levels(
+        inputs.stock.max[2].min(inputs.operation.max[2]),
+        inputs.stock.min[2].max(inputs.operation.min[2]),
+        p.entries.max_axial_mm,
+        limits.max_levels,
+        cancel,
+    )?;
+    let mut sections = Vec::new();
+    sections
+        .try_reserve_exact(targets.len())
+        .map_err(|_| "Memoria insuficiente para ensayo STL")?;
+    sections.resize_with(targets.len(), ProbeSection::default);
+    let started = Instant::now();
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut header = [0_u8; 84];
+    reader.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let triangles = u32::from_le_bytes(header[80..84].try_into().unwrap());
+    if triangles == 0 || size != 84 + 50 * u64::from(triangles) {
+        return Err("STL binario con longitud invalida para el ensayo".into());
+    }
+    trace_line(format_args!(
+        "SLICE_BEGIN triangles={triangles} levels={} axial_mm={} mode=raw_intersection",
+        targets.len(),
+        p.entries.max_axial_mm
+    ));
+    // Acotar la memoria temporal: hasta 524288 extremos (8 MiB de datos,
+    // mas capacidad reservada por Vec). Nunca degradar la geometria CAM.
+    const MAX_ENDPOINTS: usize = 524_288;
+    let mut endpoint_count = 0_usize;
+    let mut record = [0_u8; 50];
+    for _ in 0..triangles {
+        check_cancel(cancel)?;
+        reader.read_exact(&mut record).map_err(|e| e.to_string())?;
+        let mut tri = [[0.0; 3]; 3];
+        for (i, vertex) in tri.iter_mut().enumerate() {
+            let point = std::array::from_fn(|axis| {
+                let offset = 12 + i * 12 + axis * 4;
+                f64::from(f32::from_le_bytes(
+                    record[offset..offset + 4].try_into().unwrap(),
+                ))
+            });
+            *vertex = affine
+                .transform_point(point)
+                .map_err(|e| format!("Transformacion STL: {e:?}"))?;
+        }
+        let lo = tri[0][2].min(tri[1][2]).min(tri[2][2]);
+        let hi = tri[0][2].max(tri[1][2]).max(tri[2][2]);
+        let first = targets.partition_point(|&z| z > hi);
+        let end = targets.partition_point(|&z| z >= lo);
+        for i in first..end {
+            check_cancel(cancel)?;
+            let section = &mut sections[i];
+            match probe_cut(tri, targets[i])? {
+                ProbeCut::Empty => {}
+                ProbeCut::Tangent => section.tangencies += 1,
+                ProbeCut::Coplanar => section.coplanar += 1,
+                ProbeCut::Segment(points) => {
+                    if endpoint_count > MAX_ENDPOINTS - 2 {
+                        return Err("Ensayo STL: limite de extremos alcanzado".into());
+                    }
+                    section
+                        .endpoints
+                        .try_reserve(2)
+                        .map_err(|_| "Memoria insuficiente para extremos STL")?;
+                    for point in points {
+                        section
+                            .endpoints
+                            .push(point.map(|v| if v == 0.0 { 0 } else { v.to_bits() }));
+                    }
+                    endpoint_count += 2;
+                }
+            }
+        }
+    }
+    let cut_s = started.elapsed().as_secs_f64();
+    let mut planar_s = 0.0;
+    let mut planar_levels = 0_usize;
+    let mut planar_passes = 0_usize;
+    let mut planar_complements = 0_usize;
+    let mut planar_deferred = 0_usize;
+    let mut previous = inputs.stock.max[2].min(inputs.operation.max[2]);
+    let mut planar_heights = if planar_preview {
+        Some(Heights::new(
+            inputs,
+            p.material.cell_mm,
+            limits.material.max_cells,
+            cancel,
+        )?)
+    } else {
+        None
+    };
+    let mut planar_budget = Budget {
+        cells: 0,
+        queries: 0,
+        limits,
+    };
+    let mut planar_out = Execution {
+        start: None,
+        position: None,
+        moves: Vec::new(),
+        raised: 0,
+        global: 0,
+        cap: limits.max_moves,
+    };
+    let mut planar_records = Vec::new();
+    let mut planar_status = LayerStatus::ReachedFloor;
+    let mut topology_s = 0.0;
+    let mut render_s = 0.0;
+    let mut reserved_bytes = 0_usize;
+    let mut total_closed = 0_usize;
+    let mut total_other = 0_usize;
+    let mut offset_prepare_s = 0.0;
+    let mut offset_rows_s = 0.0;
+    let mut offset_levels = 0_usize;
+    let tool = match inputs.cutter {
+        CutterGeometry::Flat { diameter_model }
+        | CutterGeometry::BullNose { diameter_model, .. } => diameter_model * 0.5,
+        _ => return Err("Ensayo 2D: fresa no soportada".into()),
+    };
+    let finish = tool + inputs.allowance_mm;
+    let rough = finish + inputs.radial_reserve_mm;
+    let pitch = 2.0 * tool * p.passes.max_step_percent / 100.0;
+    if !positive(tool)
+        || !positive(finish)
+        || !positive(rough)
+        || !positive(pitch)
+        || finish < tool
+        || rough < finish
+    {
+        return Err("Parametros de offset 2D invalidos".into());
+    }
+    let swap = matches!(p.passes.axis, super::passes::PassAxis::Y);
+    trace_line(format_args!(
+        "SLICE_OFFSET_BEGIN tool_radius={tool} finish_radius={finish} rough_radius={rough} pitch_mm={pitch} axis={:?} projection=none",
+        p.passes.axis
+    ));
+    let height = 100 + 395 * targets.len().div_ceil(3);
+    let mut svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='1190' height='{height}' viewBox='0 0 1190 {height}' font-family='sans-serif'><rect width='100%' height='100%' fill='#e2e8f0'/><text x='20' y='32' font-size='22' font-weight='bold' fill='#172554'>LaguCAM · Offsets de secciones horizontales</text><text x='20' y='57' font-size='13' fill='#334155'>Gris: modelo · Azul claro: radio + sobrematerial · Amarillo: reserva lateral · Rojo: obstáculos de la sección + radio</text><text x='20' y='75' font-size='12' fill='#334155'>Radio={tool:.3} mm · offset final={finish:.3} · offset desbaste={rough:.3} · Sin proyección superior ni control de colisiones</text>"
+    );
+    for (i, (section, &z)) in sections.iter().zip(&targets).enumerate() {
+        check_cancel(cancel)?;
+        let t = Instant::now();
+        reserved_bytes = reserved_bytes.saturating_add(
+            section
+                .endpoints
+                .capacity()
+                .saturating_mul(std::mem::size_of::<[u64; 2]>()),
+        );
+        let topology = probe_topology(&section.endpoints, cancel)?;
+        let segments = topology.edges.len();
+        let open = topology.adjacency.iter().filter(|v| v.len() == 1).count();
+        let degree_two = topology.adjacency.iter().filter(|v| v.len() == 2).count();
+        let junctions = topology.adjacency.iter().filter(|v| v.len() > 2).count();
+        let closed = topology.chains.iter().filter(|v| v.closed).count();
+        let other = topology.chains.len() - closed;
+        let relevant_obstacles = inputs
+            .obstacles
+            .iter()
+            .filter(|b| probe_section_obstacle(**b, z))
+            .count();
+        total_closed += closed;
+        total_other += other;
+        let elapsed = t.elapsed().as_secs_f64();
+        topology_s += elapsed;
+        trace_line(format_args!(
+            "SLICE_CUT level={}/{} z={z} segments={segments} tangent={} coplanar={} degree_two={degree_two} open={open} junctions={junctions} obstacles_in_section={relevant_obstacles}",
+            i + 1,
+            targets.len(),
+            section.tangencies,
+            section.coplanar
+        ));
+        trace_line(format_args!(
+            "SLICE_TOPOLOGY level={}/{} z={z} closed_cycles={closed} other_chains={other} reconstruct_s={elapsed:.6}",
+            i + 1,
+            targets.len()
+        ));
+        if open == 2 {
+            let mut ends = topology
+                .adjacency
+                .iter()
+                .enumerate()
+                .filter(|(_, edges)| edges.len() == 1)
+                .map(|(id, _)| topology.points[id].map(f64::from_bits));
+            if let (Some(a), Some(b)) = (ends.next(), ends.next()) {
+                let gap = (a[0] - b[0]).hypot(a[1] - b[1]);
+                trace_line(format_args!(
+                    "SLICE_GAP z={z} a={a:?} b={b:?} distance_mm={gap:.12}"
+                ));
+            }
+        }
+        let radii = if other != 0 || section.coplanar != 0 || section.tangencies != 0 {
+            trace_line(format_args!(
+                "SLICE_OFFSET_SKIP z={z} other_chains={other} coplanar={} tangent={}",
+                section.coplanar, section.tangencies
+            ));
+            None
+        } else {
+            let evaluated = (|| -> Result<(), String> {
+                let stages = if rough == finish {
+                    vec![("both", finish)]
+                } else {
+                    vec![("rough", rough), ("finish", finish)]
+                };
+                for (kind, r) in stages {
+                    let t = Instant::now();
+                    let offset = probe_prepare_offset(&topology, inputs, z, swap, r, tool, cancel)?;
+                    let prepare = t.elapsed().as_secs_f64();
+                    offset_prepare_s += prepare;
+                    let t = Instant::now();
+                    let (rows, intervals) =
+                        probe_offset_rows(&offset, inputs, swap, pitch, cancel)?;
+                    let elapsed = t.elapsed().as_secs_f64();
+                    offset_rows_s += elapsed;
+                    trace_line(format_args!(
+                        "SLICE_OFFSET z={z} kind={kind} radius_mm={r} edges={} strips={} disks={} obstacles={} rows={rows} excluded_intervals={intervals} prepare_s={prepare:.6} rows_s={elapsed:.6}",
+                        offset.edges.len(),
+                        offset.strips.len(),
+                        offset.vertices.len(),
+                        offset.boxes.len()
+                    ));
+                }
+                Ok(())
+            })();
+            match evaluated {
+                Ok(()) => {
+                    offset_levels += 1;
+                    Some([tool, finish, rough])
+                }
+                Err(error) => {
+                    check_cancel(cancel)?;
+                    trace_line(format_args!("SLICE_OFFSET_SKIP z={z} error={error}"));
+                    None
+                }
+            }
+        };
+        let plan = if planar_preview {
+            if radii.is_none() {
+                return Err(format!(
+                    "Plan 2D: seccion Z={z} no apta; no se publica trayectoria"
+                ));
+            }
+            let t = Instant::now();
+            let mut stock = inputs.stock;
+            stock.max[2] = previous;
+            let mut operation = inputs.operation;
+            operation.max[2] = previous;
+            // Igual que planSlice: material nominal independiente por seccion.
+            // Las alturas de material barrido se conservan solo para los traslados.
+            // No proyectar geometria superior ni verificar colisiones.
+            let local = LevelInputs {
+                stock,
+                operation,
+                z_mm: z,
+                material: MaterialInput::Original,
+                ..inputs
+            };
+            let planar = PlanarSection::new(&topology, local, p.passes.axis, tool, cancel)?;
+            let mut geometry = LevelGeometry {
+                level: Level::new(local, cancel)?,
+                solver: None,
+                planar: Some(planar),
+            };
+            let plan = geometry.plan_complemented_level(
+                p.passes,
+                limits.passes,
+                p.material,
+                limits.material,
+                p.sense,
+                limits.planning,
+                p.turns,
+                limits.turns,
+                p.entries,
+                limits.entries,
+                p.complements,
+                limits.complements,
+                cancel,
+            )?;
+            let elapsed = t.elapsed().as_secs_f64();
+            planar_s += elapsed;
+            planar_levels += 1;
+            planar_passes += plan.main.passes.len();
+            planar_complements += plan.complementary.len();
+            planar_deferred += plan.main.deferred.len() + plan.counts.entry_not_found;
+            trace_line(format_args!(
+                "PLANAR_LEVEL level={}/{} z={z} selected={} passes={} complements={} deferred={} entry_not_found={} residual_mm2={:.6} contour_cells={} elapsed_s={elapsed:.6}",
+                i + 1,
+                targets.len(),
+                plan.selected_lab_candidate + 1,
+                plan.main.passes.len(),
+                plan.complementary.len(),
+                plan.main.deferred.len(),
+                plan.counts.entry_not_found,
+                plan.residual.unresolved_estimate_mm2,
+                plan.counts.grid_cells
+            ));
+            if plan.main.deferred.len() != 0 || plan.counts.entry_not_found != 0 {
+                return Err(format!(
+                    "Plan 2D bloqueado en Z={z}: pasadas pendientes={}, entradas fallidas={}",
+                    plan.main.deferred.len(),
+                    plan.counts.entry_not_found
+                ));
+            }
+            let unresolved = plan.residual.unresolved_estimate_mm2 > 0.0
+                || (p.complements.contour && plan.residual.reserve_band_estimate_mm2 > 0.0);
+            if unresolved {
+                planar_status = LayerStatus::Incomplete;
+            }
+            let begin = planar_out.moves.len();
+            let t = Instant::now();
+            let step = previous - z;
+            execute(
+                &plan,
+                &mut geometry,
+                planar_heights
+                    .as_mut()
+                    .ok_or("Faltan alturas nominales 2D")?,
+                z,
+                step,
+                p,
+                &mut planar_budget,
+                &mut planar_out,
+                cancel,
+            )?;
+            push(
+                &mut planar_records,
+                LayerRecord {
+                    z_mm: z,
+                    step_mm: step,
+                    moves: begin..planar_out.moves.len(),
+                    main_passes: plan.main.passes.len(),
+                    complements: plan.complementary.len(),
+                    deferred: plan.main.deferred.len(),
+                    entry_not_found: plan.counts.entry_not_found,
+                    remaining: plan.remaining,
+                    residual: plan.residual,
+                },
+            )?;
+            trace_line(format_args!(
+                "PLANAR_XYZ level={}/{} z={z} moves={} total_moves={} elapsed_s={:.6}",
+                i + 1,
+                targets.len(),
+                planar_out.moves.len() - begin,
+                planar_out.moves.len(),
+                t.elapsed().as_secs_f64()
+            ));
+            Some(plan)
+        } else {
+            None
+        };
+        previous = z;
+        let t = Instant::now();
+        probe_svg_panel(
+            &mut svg,
+            &topology,
+            inputs,
+            i,
+            z,
+            radii,
+            plan.as_ref(),
+            cancel,
+        )?;
+        render_s += t.elapsed().as_secs_f64();
+    }
+    svg.push_str("</svg>");
+    let layered = if let Some(heights) = planar_heights {
+        if let Some(pos) = planar_out.position {
+            planar_out.stop();
+            planar_out.move_to(
+                xyz(xy(pos), p.entries.approach_z_mm),
+                MoveKind::Lift,
+                p.complements.feed.void_mm_min,
+                true,
+                cancel,
+            )?;
+            if let Some(last) = planar_records.last_mut() {
+                last.moves.end = planar_out.moves.len();
+            }
+        }
+        check_cancel(cancel)?;
+        let residual: f64 = planar_records
+            .iter()
+            .map(|l| l.residual.unresolved_estimate_mm2)
+            .sum();
+        trace_line(format_args!(
+            "PLANAR_END levels={planar_levels}/{} passes={planar_passes} complements={planar_complements} deferred={planar_deferred} moves={} residual_sum_mm2={residual:.6} status={:?} planning_s={planar_s:.6} total_s={:.6} publication=pending_neutral",
+            targets.len(),
+            planar_out.moves.len(),
+            planar_status,
+            started.elapsed().as_secs_f64()
+        ));
+        Some(LayeredPlan {
+            start_mm: planar_out.start,
+            moves: planar_out.moves,
+            layers: planar_records,
+            status: planar_status,
+            height_cells: heights.dims,
+            upper_z_mm: heights.values,
+            raised_transfers: planar_out.raised,
+            global_transfers: planar_out.global,
+            height_cell_visits: planar_budget.cells,
+            transfer_queries: planar_budget.queries,
+        })
+    } else {
+        None
+    };
+    trace_line(format_args!(
+        "SLICE_OFFSET_END levels_ok={offset_levels}/{} prepare_s={offset_prepare_s:.6} rows_s={offset_rows_s:.6} offset_total_s={:.6}",
+        targets.len(),
+        offset_prepare_s + offset_rows_s
+    ));
+    trace_line(format_args!(
+        "SLICE_END levels={} triangles={triangles} segments={} closed_cycles={total_closed} other_chains={total_other} read_transform_cut_s={cut_s:.6} topology_s={topology_s:.6} svg_s={render_s:.6} total_s={:.6} endpoint_capacity_bytes={reserved_bytes} svg_bytes={}",
+        targets.len(),
+        endpoint_count / 2,
+        started.elapsed().as_secs_f64(),
+        svg.len()
+    ));
+    Ok((svg, layered))
+}
+
+#[test]
+fn rough_z_slice_probe_intersection() {
+    let a = [0.0, 0.0, -1.0];
+    let b = [2.0, 0.0, 1.0];
+    let c = [0.0, 2.0, 1.0];
+    let cut = probe_cut([a, b, c], 0.0).unwrap();
+    assert_eq!(cut, ProbeCut::Segment([[1.0, 0.0], [0.0, 1.0]]));
+    assert_eq!(probe_cut([a, b, c], -1.0).unwrap(), ProbeCut::Tangent);
+    assert_eq!(probe_cut([a, b, c], -2.0).unwrap(), ProbeCut::Empty);
+    assert_eq!(
+        probe_cut([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 0.0).unwrap(),
+        ProbeCut::Coplanar
+    );
 }
 
 /// Rejilla uniforme sobre el bruto, como MaterialInput::UpperHeightCells.
@@ -419,6 +2140,8 @@ fn geometry_clear(
         if clear {
             let h = g
                 .solver
+                .as_mut()
+                .ok_or("Falta solver STL para traslado XYZ")?
                 .solve(
                     ContactQuery {
                         x_model: p[0],
@@ -522,8 +2245,10 @@ impl Execution {
         }
         let dest = xy(first);
         let resolution = p.entries.boundary_resolution_mm;
+        let planar_preview = g.planar.is_some();
         if self.position.is_none() {
-            if !geometry_clear(g, dest, dest, safe, resolution, budget, cancel)? {
+            if !planar_preview && !geometry_clear(g, dest, dest, safe, resolution, budget, cancel)?
+            {
                 return Err("Inicio a Z global no certificado".into());
             }
             self.start = Some(first);
@@ -540,12 +2265,24 @@ impl Execution {
             && local > z
             && local < safe
             && heights.clear(source, dest, r, local, budget, cancel)?
-            && geometry_clear(g, source, dest, local, resolution, budget, cancel)?;
+            && match &g.planar {
+                Some(section) => {
+                    budget.query(cancel)?;
+                    matches!(
+                        section.classify(source, dest, 0.0, 0.0, cancel)?,
+                        super::CenterClass::PossibleCut | super::CenterClass::Transit
+                    )
+                }
+                None => geometry_clear(g, source, dest, local, resolution, budget, cancel)?,
+            };
         let h = if use_local {
             self.raised += 1;
             local
         } else {
-            if !geometry_clear(g, source, dest, safe, resolution, budget, cancel)? {
+            // Vista experimental: usar despeje global configurado, sin consulta STL 3D.
+            if !planar_preview
+                && !geometry_clear(g, source, dest, safe, resolution, budget, cancel)?
+            {
                 return Err("Traslado a Z global no certificado".into());
             }
             self.global += 1;
@@ -807,6 +2544,7 @@ pub fn plan_layered(
     if floor >= ceiling {
         return Err("Area Z sin interseccion con bruto".into());
     }
+    let trace = TracePhase::start("height_grid_and_levels", None, None);
     let mut heights = Heights::new(
         inputs,
         p.material.cell_mm,
@@ -826,6 +2564,21 @@ pub fn plan_layered(
         limits.max_levels,
         cancel,
     )?;
+    trace_line(format_args!(
+        "DOMAIN stock_min={:?} stock_max={:?} operation_min={:?} operation_max={:?} cells={:?} levels={} top={} floor={} axial_mm={} clearance_z={}",
+        inputs.stock.min,
+        inputs.stock.max,
+        inputs.operation.min,
+        inputs.operation.max,
+        heights.dims,
+        targets.len(),
+        top,
+        floor,
+        p.entries.max_axial_mm,
+        p.entries.approach_z_mm
+    ));
+    trace.finish();
+    let trace = TracePhase::start("stl_index", None, None);
     let LevelGeometry { mut solver, .. } = LevelGeometry::from_stl(
         path,
         affine,
@@ -836,6 +2589,7 @@ pub fn plan_layered(
         engine,
         cancel,
     )?;
+    trace.finish();
     let mut budget = Budget {
         cells: 0,
         queries: 0,
@@ -858,9 +2612,17 @@ pub fn plan_layered(
         cell_mm: p.material.cell_mm.max(heights.step[0]).max(heights.step[1]),
         ..p.material
     };
+    let total_levels = targets.len();
     for (index, z) in targets.into_iter().enumerate() {
         check_cancel(cancel)?;
         let step = previous - z;
+        trace_line(format_args!(
+            "LEVEL_BEGIN level={}/{} z={z} step_mm={step}",
+            index + 1,
+            total_levels
+        ));
+        let level_trace = TracePhase::start("level_total", Some(z), None);
+        let trace = TracePhase::start("level_prepare", Some(z), None);
         let mut next = heights.copy()?;
         // El solver STL se conserva; el material inicial de cada nivel es el
         // ultimo estado confirmado, no una copia del bruto original.
@@ -879,7 +2641,10 @@ pub fn plan_layered(
                 cancel,
             )?,
             solver,
+            planar: None,
         };
+        trace.finish();
+        let trace = TracePhase::start("level_plan", Some(z), None);
         let plan = g.plan_complemented_level(
             p.passes,
             limits.passes,
@@ -895,6 +2660,8 @@ pub fn plan_layered(
             limits.complements,
             cancel,
         )?;
+        trace.finish();
+        let trace = TracePhase::start("execute_height_updates", Some(z), None);
         let begin = out.moves.len();
         execute(
             &plan,
@@ -907,6 +2674,7 @@ pub fn plan_layered(
             &mut out,
             cancel,
         )?;
+        trace.finish();
         let deferred = plan.main.deferred.len();
         let entry_not_found = plan.counts.entry_not_found;
         let unresolved = plan.residual.unresolved_estimate_mm2 > 0.0
@@ -914,6 +2682,43 @@ pub fn plan_layered(
         let blocked = deferred != 0
             || entry_not_found != 0
             || (unresolved && plan.main.passes.is_empty() && plan.complementary.is_empty());
+        let deferred_entry = plan
+            .main
+            .deferred
+            .iter()
+            .filter(|d| d.reason == super::entries::DeferredReason::EntryNotFound)
+            .count();
+        trace_line(format_args!(
+            "LEVEL_END level={}/{} z={z} candidate={} blocked={blocked} unresolved={unresolved} passes={} complements={} deferred={} deferred_entry={} deferred_uncertified={} complement_entry_not_found={}",
+            index + 1,
+            total_levels,
+            plan.selected_lab_candidate + 1,
+            plan.main.passes.len(),
+            plan.complementary.len(),
+            deferred,
+            deferred_entry,
+            deferred - deferred_entry,
+            entry_not_found
+        ));
+        trace_line(format_args!(
+            "LEVEL_RESIDUAL level={}/{} z={z} residual_mm2={} reserve_mm2={} protected_mm2={} mounting_blocked_mm2={} outside_mm2={} residual_samples={}",
+            index + 1,
+            total_levels,
+            plan.residual.unresolved_estimate_mm2,
+            plan.residual.reserve_band_estimate_mm2,
+            plan.residual.protected_estimate_mm2,
+            plan.residual.blocked_estimate_mm2,
+            plan.residual.outside_operation_estimate_mm2,
+            plan.residual.samples
+        ));
+        trace_line(format_args!(
+            "LEVEL_WORK level={}/{} z={z} moves={} height_cell_visits_total={} transfer_queries_total={}",
+            index + 1,
+            total_levels,
+            out.moves.len() - begin,
+            budget.cells,
+            budget.queries
+        ));
         push(
             &mut records,
             LayerRecord {
@@ -931,6 +2736,7 @@ pub fn plan_layered(
         solver = g.solver;
         heights = next;
         previous = z;
+        level_trace.finish();
         if blocked {
             status = LayerStatus::Blocked { z_mm: z };
             break;
@@ -953,6 +2759,13 @@ pub fn plan_layered(
         }
     }
     check_cancel(cancel)?;
+    trace_line(format_args!(
+        "RESULT status={status:?} levels={} moves={} height_cell_visits={} transfer_queries={}",
+        records.len(),
+        out.moves.len(),
+        budget.cells,
+        budget.queries
+    ));
     Ok(LayeredPlan {
         start_mm: out.start,
         moves: out.moves,
@@ -1514,6 +3327,70 @@ mod tests {
         let c = AtomicBool::new(false);
         let p = parameters();
         let l = limits();
+        // Medir sobre el STL real de la regresion, sin alimentar la trayectoria.
+        let mut probe_inputs = inputs(MaterialInput::Original);
+        probe_inputs.stock.min[2] = -4.0;
+        probe_inputs.stock.max[2] = -2.0;
+        probe_inputs.operation = probe_inputs.stock;
+        let mut probe_params = p;
+        probe_params.entries.max_axial_mm = 0.75;
+        measure_slice_probe(
+            &tmp.0,
+            GeometryAffine {
+                columns: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                offset: [0.0; 3],
+            },
+            probe_inputs,
+            probe_params,
+            l,
+            false,
+            &c,
+        )
+        .unwrap();
+        for axial in [1.0, 0.75] {
+            let mut planar_params = p;
+            planar_params.entries.max_axial_mm = axial;
+            let (_, result) = measure_slice_probe(
+                &tmp.0,
+                GeometryAffine {
+                    columns: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    offset: [0.0; 3],
+                },
+                inputs(MaterialInput::Original),
+                planar_params,
+                l,
+                true,
+                &c,
+            )
+            .unwrap();
+            let planar = result.unwrap();
+            assert_eq!(planar.layers.len(), if axial == 1.0 { 2 } else { 3 });
+            assert_eq!(planar.layers.last().unwrap().z_mm, -2.0);
+            assert!(planar.layers.iter().all(|l| l.step_mm <= axial
+                && l.main_passes > 0
+                && l.deferred == 0
+                && l.entry_not_found == 0));
+            assert_eq!(
+                planar.moves.first().unwrap().from_mm,
+                planar.start_mm.unwrap()
+            );
+            assert_eq!(
+                planar.moves.first().unwrap().from_mm[2],
+                p.entries.approach_z_mm
+            );
+            assert_eq!(
+                planar.moves.last().unwrap().to_mm[2],
+                p.entries.approach_z_mm
+            );
+            assert!(planar.moves.windows(2).all(|w| w[0].to_mm == w[1].from_mm));
+            assert!(
+                planar
+                    .layers
+                    .windows(2)
+                    .all(|w| w[0].moves.end == w[1].moves.start)
+            );
+            assert_eq!(planar.layers.last().unwrap().moves.end, planar.moves.len());
+        }
         let result = plan_layered(
             &tmp.0,
             GeometryAffine {
@@ -1535,6 +3412,26 @@ mod tests {
             return;
         }
         let r = result.unwrap();
+        // Regresion A/B de candidatos sobre el mismo STL real y el primer nivel.
+        // No alterar el resultado multinivel ni reutilizar material de candidatos.
+        {
+            let mut geometry = LevelGeometry::from_stl(
+                &tmp.0,
+                GeometryAffine {
+                    columns: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    offset: [0.0; 3],
+                },
+                inputs(MaterialInput::Original),
+                ContactEngineLimits {
+                    max_triangles: 1024,
+                    max_accounted_bytes: 32 * 1024 * 1024,
+                    cache_bytes: 1024 * 1024,
+                },
+                &c,
+            )
+            .unwrap();
+            super::super::contours::check_candidate_graph_reuse(&mut geometry, p, l, &c);
+        }
         assert_eq!(r.layers.len(), 2, "{:?} {:?}", r.status, r.layers);
         assert_eq!(r.layers[0].z_mm, -1.0);
         assert_eq!(r.layers[1].z_mm, -2.0);

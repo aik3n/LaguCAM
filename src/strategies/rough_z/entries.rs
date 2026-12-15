@@ -1,13 +1,18 @@
 //! Accesos locales XYZ para un nivel nominal. No genera transiciones entre
 //! cadenas ni certifica maquina, portaherramientas o material fisico.
+use super::CenterClass;
+#[cfg(all(test, windows))]
+use super::LevelGeometry;
 use super::check_cancel;
-use super::material::{
-    LevelMaterial, MaterialAreas, MaterialLimits, MaterialParameters, PathStart, SweepReport,
-};
+use super::material::{LevelMaterial, MaterialAreas, PathStart, SweepReport};
+#[cfg(all(test, windows))]
+use super::material::{MaterialLimits, MaterialParameters};
+#[cfg(all(test, windows))]
 use super::passes::PassLimits;
 use super::planning::{DirectedPass, PassMetrics, PassSense, PlanningLimits, metrics};
-use super::turns::{LinkedPlan, TangentLink, TurnLimits, TurnParameters};
-use super::{CenterClass, LevelGeometry};
+#[cfg(test)]
+use super::turns::LinkedPlan;
+use super::turns::{TangentLink, TurnLimits, TurnParameters};
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::AtomicBool;
 
@@ -713,6 +718,7 @@ fn choose_entry_impl(
     }
     Ok(None)
 }
+#[cfg(test)]
 pub(super) fn replay(
     plan: LinkedPlan,
     domain: &mut impl Domain,

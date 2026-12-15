@@ -125,6 +125,9 @@ impl LevelGeometry<'_> {
         b: [f64; 2],
         cancel: &AtomicBool,
     ) -> Result<CenterClass, String> {
+        if let Some(section) = &self.planar {
+            return section.classify(a, b, 0.0, self.level.inputs.radial_reserve_mm, cancel);
+        }
         let (p, extra) = segment_envelope(a, b)?;
         self.classify_region(p, extra, cancel)
     }
@@ -136,6 +139,9 @@ impl LevelGeometry<'_> {
         cancel: &AtomicBool,
     ) -> Result<PassGraph, String> {
         let bounds = scan_bounds(&self.level)?;
+        if let Some(section) = &self.planar {
+            return section.graph(bounds, params, limits, cancel);
+        }
         build_graph(bounds, self.level.radius, params, limits, cancel, |a, b| {
             self.classify_segment_envelope(a, b, cancel)
         })
@@ -159,6 +165,9 @@ impl LevelGeometry<'_> {
         // el grafo y la secuencia de consultas anteriores.
         if cut_top >= top {
             return self.build_pass_graph(params, limits, cancel);
+        }
+        if self.planar.is_some() {
+            return Err("Plan 2D: altura inicial excede paso axial".into());
         }
         let bounds = scan_bounds(&self.level)?;
         build_graph_filtered(bounds, radius, params, limits, cancel, |a, b| {
@@ -253,7 +262,7 @@ fn scan_row(
     Ok(())
 }
 
-fn build_edges(
+pub(super) fn build_edges(
     rows: &[PassRow],
     limits: PassLimits,
     cancel: &AtomicBool,

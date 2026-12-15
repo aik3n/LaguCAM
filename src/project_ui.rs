@@ -187,7 +187,7 @@ pub fn operation_commands(
         }
         if ui
             .add_enabled(
-                configured && !simulation_open,
+                (configured || rough_z) && !simulation_open,
                 egui::Button::new("Calcular material"),
             )
             .clicked()

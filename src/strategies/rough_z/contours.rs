@@ -15,7 +15,7 @@ use super::material::{
 use super::passes::{PassGraph, PassLimits, PassParameters, scan_bounds};
 use super::planning::{PassMetrics, PassSense, PlanningLimits, metrics, reduced_state};
 use super::turns::{TangentLink, TurnLimits, TurnParameters, complement_link_candidates};
-use super::{CenterClass, LevelGeometry, Rect};
+use super::{CenterClass, LevelGeometry, Rect, TracePhase, trace_line};
 use std::sync::atomic::AtomicBool;
 
 type XY = [f64; 2];
@@ -386,6 +386,7 @@ impl Lattice {
             cells: filled(n, CellState::Other)?,
         })
     }
+    #[cfg(test)]
     fn at(&self, x: usize, y: usize) -> CellState {
         self.cells[y * self.dims[0] + x]
     }
@@ -393,12 +394,14 @@ impl Lattice {
         [self.edges[0][v[0]], self.edges[1][v[1]]]
     }
 }
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct Edge {
     from: Vertex,
     to: Vertex,
     used: bool,
 }
+#[cfg(test)]
 #[derive(Clone, Copy, Default)]
 struct Incidence {
     incoming: usize,
@@ -408,6 +411,7 @@ struct Incidence {
 fn vertex_id(v: Vertex, stride: usize) -> usize {
     v[1] * stride + v[0]
 }
+#[cfg(test)]
 fn emit(
     edges: &mut Vec<Edge>,
     incidence: &mut [Incidence],
@@ -431,6 +435,7 @@ fn emit(
         },
     )
 }
+#[cfg(test)]
 fn same_direction(a: Vertex, b: Vertex, c: Vertex) -> bool {
     (0..2).any(|axis| {
         a[1 - axis] == b[1 - axis]
@@ -439,6 +444,7 @@ fn same_direction(a: Vertex, b: Vertex, c: Vertex) -> bool {
                 || (a[axis] > b[axis] && b[axis] > c[axis]))
     })
 }
+#[cfg(test)]
 fn trace_chain(
     edges: &mut [Edge],
     incidence: &[Incidence],
@@ -476,6 +482,7 @@ fn trace_chain(
 }
 // Frontera entre celdas certificadas y celdas rechazadas por modelo o montaje.
 // No unir esquinas ambiguas ni bordes de bruto o espacio de trabajo.
+#[cfg(test)]
 fn trace(
     lattice: &Lattice,
     path_cap: usize,
@@ -1507,6 +1514,54 @@ fn contour_layer(
     result: &mut Vec<ComplementPath>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    if let Some(paths) = domain.planar_contours(reserve, limits.max_points_per_path, cancel)? {
+        // runContours del HTML: recortar segmentos no admitidos en XY y
+        // evaluar solo cadenas con material mediante el planificador existente.
+        counts.contour_layers += 1;
+        for path in paths {
+            check_cancel(cancel)?;
+            let mut chunk = Vec::new();
+            let mut chunks = Vec::new();
+            for e in path.windows(2) {
+                check_cancel(cancel)?;
+                if length(e[0], e[1]) > 1e-6 && certify(domain, e[0], e[1], s, budget, cancel)? {
+                    if chunk.last() != Some(&e[0]) {
+                        if chunk.len() > 1 {
+                            chunks.push(std::mem::take(&mut chunk));
+                        } else {
+                            chunk.clear();
+                        }
+                        chunk.push(e[0]);
+                    }
+                    chunk.push(e[1]);
+                } else if chunk.len() > 1 {
+                    chunks.push(std::mem::take(&mut chunk));
+                } else {
+                    chunk.clear();
+                }
+            }
+            if chunk.len() > 1 {
+                chunks.push(chunk);
+            }
+            for mut chunk in chunks {
+                let kind = ComplementKind::Contour {
+                    radial_reserve_mm: reserve,
+                };
+                if evaluate_path(
+                    domain, &chunk, kind, None, policy, s, target, limits, budget, counts, result,
+                    cancel,
+                )? == Outcome::NoEntry
+                {
+                    chunk.reverse();
+                    evaluate_path(
+                        domain, &chunk, kind, None, policy, s, target, limits, budget, counts,
+                        result, cancel,
+                    )?;
+                }
+            }
+        }
+        return Ok(());
+    }
     let radius = domain.nominal_radius_mm();
     implicit_contour_layer(
         domain, bounds, reserve, params, limits, turn, radius, policy, s, target, budget, counts,
@@ -2598,6 +2653,35 @@ fn lab_replay_slice(
     Ok(true)
 }
 
+// Cache exclusivamente local a una llamada de plan_complemented_level.
+// Los grafos dependen del material inicial, Z, dominio y parametros del nivel,
+// no del material privado barrido por cada candidato. Las dos densidades se
+// recorren consecutivamente: descartar la anterior antes de construir otra.
+#[derive(Default)]
+struct CandidateGraphs {
+    main: Option<(f64, PassGraph)>,
+    recovery: Option<(f64, PassGraph)>,
+}
+
+fn cached_pass_graph<'a>(
+    slot: &'a mut Option<(f64, PassGraph)>,
+    step_percent: f64,
+    cancel: &AtomicBool,
+    build: impl FnOnce() -> Result<PassGraph, String>,
+) -> Result<(&'a PassGraph, bool), String> {
+    check_cancel(cancel)?;
+    let reused = slot.as_ref().is_some_and(|(key, _)| *key == step_percent);
+    if !reused {
+        // No retener dos grafos principales grandes durante la reconstruccion.
+        *slot = None;
+        let graph = build()?;
+        check_cancel(cancel)?;
+        *slot = Some((step_percent, graph));
+    }
+    let (_, graph) = slot.as_ref().ok_or("Cache de grafo Z incoherente")?;
+    Ok((graph, reused))
+}
+
 const LAB_CANDIDATES: [(bool, f64, bool); 6] = [
     (false, 1.0, false),
     (true, 1.0, false),
@@ -2737,11 +2821,17 @@ impl LevelGeometry<'_> {
     ) -> Result<ComplementedLevel, String> {
         validate(params, limits, pass_params.max_step_percent)?;
         let mut best: Option<(ComplementedLevel, [f64; 4])> = None;
+        let mut graphs = CandidateGraphs::default();
         // Seis intentos acotados, sin compartir material confirmado entre ellos.
         // El presupuesto de cada candidato es el existente; nunca se ignoran
         // errores de certificacion, cancelacion o agotamiento de recursos.
         for (index, &(distance_first, density, compact)) in LAB_CANDIDATES.iter().enumerate() {
             check_cancel(cancel)?;
+            let trace = TracePhase::start(
+                "candidate_total",
+                Some(self.level.inputs.z_mm),
+                Some(index + 1),
+            );
             let candidate = self.plan_lab_candidate(
                 pass_params,
                 pass_limits,
@@ -2761,15 +2851,54 @@ impl LevelGeometry<'_> {
                 },
                 density,
                 index,
+                &mut graphs,
                 cancel,
             )?;
             let rank = lab_rank(&candidate, entry_params.max_axial_mm, cancel)?;
+            trace_line(format_args!(
+                "CANDIDATE z={} candidate={} density={} distance_first={} compact={} passes={} complements={} deferred={} entry_not_found={} residual_mm2={} reserve_mm2={}",
+                self.level.inputs.z_mm,
+                index + 1,
+                density,
+                distance_first,
+                compact,
+                candidate.main.passes.len(),
+                candidate.complementary.len(),
+                candidate.main.deferred.len(),
+                candidate.counts.entry_not_found,
+                candidate.residual.unresolved_estimate_mm2,
+                candidate.residual.reserve_band_estimate_mm2
+            ));
+            trace_line(format_args!(
+                "CANDIDATE_WORK z={} candidate={} access_queries={} entry_candidates={} contour_cells={} rounding_edits={} rounding_queries={} rank={rank:?}",
+                self.level.inputs.z_mm,
+                index + 1,
+                candidate.geometry_queries,
+                candidate.entry_candidates,
+                candidate.counts.grid_cells,
+                candidate.rounding_edits,
+                candidate.rounding_replay_queries
+            ));
+            trace.finish();
             if best.as_ref().is_none_or(|(_, old)| lab_better(&rank, old)) {
                 best = Some((candidate, rank));
             }
         }
+        // El replay final no consume los grafos. Liberarlos antes de reservar
+        // el dominio fresco y las muestras de avance de la ruta elegida.
+        drop(graphs);
         check_cancel(cancel)?;
         let (mut plan, _) = best.ok_or_else(|| "No hay candidato Z".to_string())?;
+        trace_line(format_args!(
+            "SELECTED z={} candidate={}",
+            self.level.inputs.z_mm,
+            plan.selected_lab_candidate + 1
+        ));
+        let trace = TracePhase::start(
+            "selected_feed_replay",
+            Some(self.level.inputs.z_mm),
+            Some(plan.selected_lab_candidate + 1),
+        );
         // Material fresco y exactamente la ruta elegida: no volver a generar
         // pasadas ni candidatos. Capturar las muestras que realmente se barren.
         let (z, top, radius) = self.access_context(cancel)?;
@@ -2823,6 +2952,7 @@ impl LevelGeometry<'_> {
         capture.schedule.replay_queries = budget.queries;
         plan.feed = capture.schedule;
         check_cancel(cancel)?;
+        trace.finish();
         Ok(plan)
     }
 
@@ -2843,6 +2973,7 @@ impl LevelGeometry<'_> {
         policy: ChainPolicy,
         density: f64,
         index: usize,
+        graphs: &mut CandidateGraphs,
         cancel: &AtomicBool,
     ) -> Result<ComplementedLevel, String> {
         validate(params, limits, pass_params.max_step_percent)?;
@@ -2854,7 +2985,10 @@ impl LevelGeometry<'_> {
         let (z, top, radius) = self.access_context(cancel)?;
         let reserve = self.level.inputs.radial_reserve_mm;
         let bounds = scan_bounds(&self.level)?;
-        let offsets = if params.contour {
+        let offsets = if params.contour && self.planar.is_some() {
+            // runContours solo ejecuta el offset de acabado.
+            vec![0.0]
+        } else if params.contour {
             reserves(
                 reserve,
                 2.0 * radius * pass_params.max_step_percent / 100.0,
@@ -2878,24 +3012,56 @@ impl LevelGeometry<'_> {
         let target = pass_params.max_step_percent / 100.0;
         // El limite axial participa en la topologia ANTES de planificar.
         // Mantener la certificacion posterior de pasadas, enlaces y accesos.
-        let graph = self.build_axial_pass_graph(
-            PassParameters {
-                max_step_percent: pass_params.max_step_percent * density,
-                ..pass_params
-            },
-            pass_limits,
-            s.cut_top_mm(),
+        let trace = TracePhase::start("main_pass_graph", Some(z), Some(index + 1));
+        let main_step = pass_params.max_step_percent * density;
+        let (graph, main_reused) = cached_pass_graph(&mut graphs.main, main_step, cancel, || {
+            self.build_axial_pass_graph(
+                PassParameters {
+                    max_step_percent: main_step,
+                    ..pass_params
+                },
+                pass_limits,
+                s.cut_top_mm(),
+                cancel,
+            )
+        })?;
+        trace_line(format_args!(
+            "GRAPH z={z} candidate={} kind=main rows={} queries={} edges={} cache={} executed_queries={}",
+            index + 1,
+            graph.rows.len(),
+            graph.queries,
+            graph.edges.len(),
+            if main_reused { "hit" } else { "miss" },
+            if main_reused { 0 } else { graph.queries }
+        ));
+        trace.finish();
+        let trace = TracePhase::start("recovery_pass_graph", Some(z), Some(index + 1));
+        let (recovery, recovery_reused) = cached_pass_graph(
+            &mut graphs.recovery,
+            params.recovery_step_percent,
             cancel,
-        )?;
-        let recovery = self.build_axial_pass_graph(
-            PassParameters {
-                max_step_percent: params.recovery_step_percent,
-                ..pass_params
+            || {
+                self.build_axial_pass_graph(
+                    PassParameters {
+                        max_step_percent: params.recovery_step_percent,
+                        ..pass_params
+                    },
+                    pass_limits,
+                    s.cut_top_mm(),
+                    cancel,
+                )
             },
-            pass_limits,
-            s.cut_top_mm(),
-            cancel,
         )?;
+        trace_line(format_args!(
+            "GRAPH z={z} candidate={} kind=recovery rows={} queries={} edges={} cache={} executed_queries={}",
+            index + 1,
+            recovery.rows.len(),
+            recovery.queries,
+            recovery.edges.len(),
+            if recovery_reused { "hit" } else { "miss" },
+            if recovery_reused { 0 } else { recovery.queries }
+        ));
+        trace.finish();
         let mut recovery_uncertified_intervals = 0_usize;
         for row in &recovery.rows {
             check_cancel(cancel)?;
@@ -2903,9 +3069,12 @@ impl LevelGeometry<'_> {
                 .checked_add(row.uncertified.len())
                 .ok_or("Contador de residual fuera de rango")?;
         }
+        let trace = TracePhase::start("initial_material_grid", Some(z), Some(index + 1));
         let mut domain = self.level_material(material_params, material_limits, cancel)?;
+        trace.finish();
+        let trace = TracePhase::start("main_chains_entries_links", Some(z), Some(index + 1));
         let main = plan_chains(
-            &graph,
+            graph,
             sense,
             &mut domain,
             s,
@@ -2916,6 +3085,15 @@ impl LevelGeometry<'_> {
             policy,
             cancel,
         )?;
+        trace.finish();
+        trace_line(format_args!(
+            "CHAINS z={z} candidate={} passes={} deferred={} access_queries={} entry_candidates={}",
+            index + 1,
+            main.passes.len(),
+            main.deferred.len(),
+            main.geometry_queries,
+            main.entry_candidates
+        ));
         let mut budget = Budget {
             queries: main.geometry_queries,
             candidates: main.entry_candidates,
@@ -2935,6 +3113,7 @@ impl LevelGeometry<'_> {
             marginal_area,
             filter_marginal: params.contour,
         });
+        let trace = TracePhase::start("contours", Some(z), Some(index + 1));
         // Contornear primero; reservar el barrido secundario para residual real.
         if let Some(bounds) = bounds {
             for offset in offsets {
@@ -2958,14 +3137,18 @@ impl LevelGeometry<'_> {
                 })?;
             }
         }
+        trace.finish();
+        let trace = TracePhase::start("residual_targets_and_local_graph", Some(z), Some(index + 1));
         let targets = domain.residual_targets(limits.max_residual_samples, cancel)?;
         let local = localized_graph(
-            &recovery,
+            recovery,
             &targets,
             radius,
             limits.max_paths.saturating_sub(counts.attempted),
             cancel,
         )?;
+        trace.finish();
+        let trace = TracePhase::start("recovery", Some(z), Some(index + 1));
         // Mantener sin cambios la recuperacion posterior al contorneado.
         if params.contour {
             recover(
@@ -2996,10 +3179,13 @@ impl LevelGeometry<'_> {
                 cancel,
             )?;
         }
+        trace.finish();
+        let trace = TracePhase::start("residual_breakdown", Some(z), Some(index + 1));
         let after_recovery = domain.areas();
         let remaining = domain.areas();
         let residual = domain.residual_breakdown(limits.max_residual_samples, cancel)?;
         check_cancel(cancel)?;
+        trace.finish();
         let original = ComplementedLevel {
             main,
             complementary,
@@ -3024,6 +3210,7 @@ impl LevelGeometry<'_> {
         let Some(pitch) = graph.pitch_mm else {
             return Ok(original);
         };
+        let trace = TracePhase::start("rounding_and_replay", Some(z), Some(index + 1));
         let original_rank = lab_rank(&original, entry_params.max_axial_mm, cancel)?;
         // chooseSlice original: probar escala 1 y, si hubo ediciones pero
         // no se acepta, escala 0.5. No volver a planificar las seis rutas.
@@ -3078,9 +3265,11 @@ impl LevelGeometry<'_> {
                 && (lab_better(&rank, &original_rank)
                     || (scale == 1.0 && !lab_better(&original_rank, &rank)))
             {
+                trace.finish();
                 return Ok(candidate);
             }
         }
+        trace.finish();
         Ok(original)
     }
 }
@@ -3092,6 +3281,41 @@ mod tests {
     use super::super::passes::{PassAxis, PassInterval, PassRow};
     use super::*;
     use std::sync::atomic::Ordering;
+    #[test]
+    fn rough_z_contours_graph_cache_keeps_only_active_pitch() {
+        let c = AtomicBool::new(false);
+        let mut graphs = CandidateGraphs::default();
+        let mut builds = 0;
+        for (i, &(_, density, _)) in LAB_CANDIDATES.iter().enumerate() {
+            for (slot, step, expected_hit) in [
+                (&mut graphs.main, 40.0 * density, matches!(i, 1 | 2 | 3 | 5)),
+                (&mut graphs.recovery, 20.0, i != 0),
+            ] {
+                let (graph, hit) = cached_pass_graph(slot, step, &c, || {
+                    builds += 1;
+                    Ok(PassGraph {
+                        axis: PassAxis::X,
+                        pitch_mm: Some(step),
+                        rows: Vec::new(),
+                        edges: Vec::new(),
+                        queries: 17,
+                    })
+                })
+                .unwrap();
+                assert_eq!(hit, expected_hit);
+                assert_eq!(graph.pitch_mm, Some(step));
+                assert_eq!(graph.queries, 17);
+            }
+        }
+        assert_eq!(builds, 3);
+        c.store(true, Ordering::Relaxed);
+        assert!(cached_pass_graph(&mut graphs.recovery, 20.0, &c, || panic!("cancelado")).is_err());
+        c.store(false, Ordering::Relaxed);
+        assert!(cached_pass_graph(&mut graphs.main, 10.0, &c, || Err("fallo".into())).is_err());
+        assert!(graphs.main.is_none());
+        assert!(graphs.recovery.is_some());
+    }
+
     fn lattice(dims: [usize; 2], cells: Vec<CellState>) -> Lattice {
         Lattice {
             edges: std::array::from_fn(|i| (0..=dims[i]).map(|x| x as f64).collect()),
@@ -4117,6 +4341,58 @@ mod tests {
                 &c
             )
             .is_err()
+        );
+    }
+}
+
+// Comparar la ruta completa de cada candidato (incluidos enlaces, residual,
+// redondeos y contadores) con el mismo candidato que reconstruye sus grafos.
+// El fixture STL y los parametros se comparten con la regresion multinivel.
+#[cfg(test)]
+pub(super) fn check_candidate_graph_reuse(
+    g: &mut LevelGeometry<'_>,
+    p: super::multilevel::LayerParameters,
+    l: super::multilevel::LayerLimits,
+    cancel: &AtomicBool,
+) {
+    let mut graphs = CandidateGraphs::default();
+    for (index, &(distance_first, density, compact)) in LAB_CANDIDATES.iter().enumerate() {
+        let mut run = |cache: &mut CandidateGraphs| {
+            g.plan_lab_candidate(
+                p.passes,
+                l.passes,
+                p.material,
+                l.material,
+                p.sense,
+                l.planning,
+                p.turns,
+                l.turns,
+                p.entries,
+                l.entries,
+                p.complements,
+                l.complements,
+                ChainPolicy {
+                    distance_first,
+                    compact,
+                },
+                density,
+                index,
+                cache,
+                cancel,
+            )
+            .unwrap()
+        };
+        let reused = run(&mut graphs);
+        let fresh = run(&mut CandidateGraphs::default());
+        assert_eq!(
+            reused,
+            fresh,
+            "Candidato Z {}: diferencia al reutilizar grafos",
+            index + 1
+        );
+        assert_eq!(
+            lab_rank(&reused, p.entries.max_axial_mm, cancel).unwrap(),
+            lab_rank(&fresh, p.entries.max_axial_mm, cancel).unwrap()
         );
     }
 }

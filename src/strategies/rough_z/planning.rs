@@ -1,12 +1,17 @@
 //! Orden provisional de pasadas de un nivel. Cada pasada requiere una entrada
 //! independiente aun no resuelta. No emite movimientos entre pasadas.
 
+#[cfg(test)]
 use super::LevelGeometry;
 use super::check_cancel;
+use super::material::SweepReport;
+#[cfg(test)]
 use super::material::{
-    LevelMaterial, MaterialAreas, MaterialLimits, MaterialParameters, PathStart, SweepReport,
+    LevelMaterial, MaterialAreas, MaterialLimits, MaterialParameters, PathStart,
 };
+#[cfg(test)]
 use super::passes::{PassGraph, PassLimits, PassParameters};
+#[cfg(test)]
 use std::cmp::Ordering;
 use std::sync::atomic::AtomicBool;
 
@@ -42,6 +47,7 @@ pub struct PassMetrics {
     pub(super) high_mm: f64,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 pub struct PlannedPass {
     pub pass: DirectedPass,
@@ -53,6 +59,7 @@ pub struct PlannedPass {
     pub anticipated: Option<DirectedPass>,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 pub struct ProvisionalPlan {
     /// Todas las pasadas requieren resolver el acceso. No concatenar puntos.
@@ -64,6 +71,7 @@ pub struct ProvisionalPlan {
     pub previews: usize,
 }
 
+#[cfg(test)]
 fn push<T>(v: &mut Vec<T>, item: T) -> Result<(), String> {
     v.try_reserve(1)
         .map_err(|_| "Memoria insuficiente para plan de pasadas".to_string())?;
@@ -71,6 +79,7 @@ fn push<T>(v: &mut Vec<T>, item: T) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 struct Node {
     id: [usize; 2],
     points: [[f64; 2]; 2],
@@ -78,6 +87,7 @@ struct Node {
     neighbors: Vec<usize>,
 }
 
+#[cfg(test)]
 impl Node {
     fn directed(&self, reverse: bool) -> DirectedPass {
         DirectedPass {
@@ -95,6 +105,7 @@ impl Node {
     }
 }
 
+#[cfg(test)]
 fn nodes(
     graph: &PassGraph,
     limits: PlanningLimits,
@@ -155,6 +166,7 @@ fn nodes(
     Ok(result)
 }
 
+#[cfg(test)]
 trait Material {
     fn areas(&self) -> MaterialAreas;
     fn preview(
@@ -167,6 +179,7 @@ trait Material {
     -> Result<SweepReport, String>;
 }
 
+#[cfg(test)]
 impl Material for LevelMaterial<'_, '_> {
     fn areas(&self) -> MaterialAreas {
         LevelMaterial::areas(self)
@@ -260,6 +273,7 @@ pub(super) fn metrics(
     Ok(m)
 }
 
+#[cfg(test)]
 fn distance(a: [f64; 2], b: [f64; 2]) -> Result<f64, String> {
     let d = (a[0] - b[0]).hypot(a[1] - b[1]);
     if d.is_finite() {
@@ -269,6 +283,7 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> Result<f64, String> {
     }
 }
 
+#[cfg(test)]
 struct Choice {
     node: usize,
     reverse: bool,
@@ -278,6 +293,7 @@ struct Choice {
     adjacent: bool,
 }
 
+#[cfg(test)]
 impl Choice {
     fn compare(&self, other: &Self) -> Ordering {
         // Primero retirada prevista en el horizonte local, despues carga,
@@ -303,6 +319,7 @@ impl Choice {
     }
 }
 
+#[cfg(test)]
 fn evaluate_choice(
     material: &mut impl Material,
     nodes: &[Node],
@@ -344,12 +361,14 @@ fn evaluate_choice(
     })
 }
 
+#[cfg(test)]
 fn consider(best: &mut Option<Choice>, choice: Choice) {
     if best.as_ref().is_none_or(|b| choice.compare(b).is_lt()) {
         *best = Some(choice);
     }
 }
 
+#[cfg(test)]
 fn plan_graph(
     graph: &PassGraph,
     sense: PassSense,
@@ -480,6 +499,7 @@ fn plan_graph(
     Ok(plan)
 }
 
+#[cfg(test)]
 impl LevelGeometry<'_> {
     /// Construye grafo y material local del mismo nivel; no acepta un grafo
     /// ajeno. Las entradas independientes son hipotesis, no movimientos XYZ.

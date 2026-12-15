@@ -1,12 +1,17 @@
 //! Enlaces XY tangentes de un nivel, discretizados en segmentos rectos.
 //! Las cadenas empiezan con una entrada hipotetica, todavia no resuelta.
 
+#[cfg(test)]
+use super::CenterClass;
+#[cfg(all(test, windows))]
+use super::LevelGeometry;
 use super::check_cancel;
-use super::material::{
-    LevelMaterial, MaterialAreas, MaterialLimits, MaterialParameters, PathStart, SweepReport,
-};
+#[cfg(test)]
+use super::material::{LevelMaterial, MaterialAreas, PathStart, SweepReport};
+#[cfg(all(test, windows))]
+use super::material::{MaterialLimits, MaterialParameters};
+#[cfg(test)]
 use super::planning::{DirectedPass, PassMetrics, ProvisionalPlan, metrics};
-use super::{CenterClass, LevelGeometry};
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::AtomicBool;
 
@@ -39,6 +44,7 @@ pub struct TangentLink {
     pub length_mm: f64,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 pub struct LinkedPass {
     pub pass: DirectedPass,
@@ -49,6 +55,7 @@ pub struct LinkedPass {
     pub metrics: PassMetrics,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 pub struct LinkedPlan {
     pub passes: Vec<LinkedPass>,
@@ -95,6 +102,7 @@ fn guard(a: Point, b: Point) -> f64 {
     1e-6_f64.max(256.0 * f64::EPSILON * a.into_iter().chain(b).map(f64::abs).fold(1.0, f64::max))
 }
 
+#[cfg(test)]
 fn heading(p: [Point; 2]) -> Result<Point, String> {
     let d = sub(p[1], p[0]);
     if !finite(p[0]) || !finite(p[1]) || !finite(d) || (d[0] == 0.0) == (d[1] == 0.0) {
@@ -489,6 +497,7 @@ fn rough_z_turns_complement_arbitrary_headings() {
     assert_eq!(direct[0].points, vec![[1.0, 0.0], [3.0, 0.0]]);
 }
 
+#[cfg(test)]
 fn candidates(
     previous: [Point; 2],
     next: [Point; 2],
@@ -656,6 +665,7 @@ fn rough_z_turns_lab_compact_no_loops() {
 
 // Igual criterio y resolucion que la certificacion de material. Una hoja
 // rechazada invalida solo el candidato; error o cancelacion abortan el plan.
+#[cfg(test)]
 fn certify_link(
     points: &[Point],
     resolution: f64,
@@ -693,6 +703,7 @@ fn certify_link(
     Ok(true)
 }
 
+#[cfg(test)]
 trait Material {
     fn areas(&self) -> MaterialAreas;
     fn classify(&mut self, a: Point, b: Point, cancel: &AtomicBool) -> Result<CenterClass, String>;
@@ -704,6 +715,7 @@ trait Material {
         cancel: &AtomicBool,
     ) -> Result<SweepReport, String>;
 }
+#[cfg(test)]
 impl Material for LevelMaterial<'_, '_> {
     fn areas(&self) -> MaterialAreas {
         LevelMaterial::areas(self)
@@ -724,6 +736,7 @@ impl Material for LevelMaterial<'_, '_> {
     }
 }
 
+#[cfg(test)]
 fn linked_points(link: &TangentLink, next: [Point; 2]) -> Result<Vec<Point>, String> {
     if link.points.last().copied() != Some(next[0]) {
         return Err("Enlace discontinuo".into());
@@ -742,10 +755,12 @@ fn linked_points(link: &TangentLink, next: [Point; 2]) -> Result<Vec<Point>, Str
     Ok(points)
 }
 
+#[cfg(test)]
 struct Choice {
     link: TangentLink,
     metrics: PassMetrics,
 }
+#[cfg(test)]
 impl Choice {
     fn better(&self, other: &Self) -> bool {
         // La pasada siguiente se conserva completa en todos los candidatos.
@@ -763,6 +778,7 @@ impl Choice {
     }
 }
 
+#[cfg(test)]
 fn link_plan(
     plan: &ProvisionalPlan,
     target: f64,

@@ -35,6 +35,115 @@ pub mod multilevel;
 #[path = "validation_lab.rs"]
 mod validation_lab;
 
+// Diagnostico temporal de rendimiento Z. Solo en fronteras de fases: nunca
+// dentro de consultas, celdas o segmentos. No altera decisiones ni presupuestos.
+// El adaptador instala un receptor por hilo durante el trabajo; el nucleo no
+// depende de la aplicacion ni de la UI. Los tests aislados conservan su traza.
+type TraceSink = fn(&str);
+std::thread_local! {
+    static TRACE_SINK: std::cell::Cell<Option<TraceSink>> = const { std::cell::Cell::new(None) };
+}
+
+struct TraceSinkGuard(Option<TraceSink>);
+impl Drop for TraceSinkGuard {
+    fn drop(&mut self) {
+        TRACE_SINK.with(|slot| slot.set(self.0));
+    }
+}
+
+pub(super) fn with_trace_sink<T>(sink: TraceSink, work: impl FnOnce() -> T) -> T {
+    let _guard = TraceSinkGuard(TRACE_SINK.with(|slot| slot.replace(Some(sink))));
+    work()
+}
+
+fn trace_line(args: std::fmt::Arguments<'_>) {
+    let sink = TRACE_SINK.with(|slot| slot.get());
+    if let Some(sink) = sink {
+        sink(&format!("[CAM Z TRACE] {args}"));
+    } else {
+        #[cfg(test)]
+        eprintln!("[CAM Z TRACE] {args}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rough_z_trace_sink_scoped_and_thread_local() {
+    std::thread_local! {
+        static EVENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn record(line: &str) {
+        EVENTS.with(|events| events.borrow_mut().push(line.to_owned()));
+    }
+    fn discard(_: &str) {}
+    with_trace_sink(record, || {
+        trace_line(format_args!("one"));
+        with_trace_sink(discard, || trace_line(format_args!("hidden")));
+        assert!(
+            std::thread::spawn(|| TRACE_SINK.with(|slot| slot.get().is_none()))
+                .join()
+                .unwrap()
+        );
+        trace_line(format_args!("two"));
+        let interrupted = std::panic::catch_unwind(|| {
+            with_trace_sink(discard, || panic!("scope interrupted"));
+        });
+        assert!(interrupted.is_err());
+        trace_line(format_args!("three"));
+    });
+    assert!(TRACE_SINK.with(|slot| slot.get().is_none()));
+    EVENTS.with(|events| {
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                String::from("[CAM Z TRACE] one"),
+                String::from("[CAM Z TRACE] two"),
+                String::from("[CAM Z TRACE] three")
+            ]
+        );
+    });
+}
+
+struct TracePhase {
+    name: &'static str,
+    z: Option<f64>,
+    candidate: Option<usize>,
+    started: std::time::Instant,
+    completed: bool,
+}
+
+impl TracePhase {
+    fn start(name: &'static str, z: Option<f64>, candidate: Option<usize>) -> Self {
+        trace_line(format_args!(
+            "BEGIN phase={name} z={z:?} candidate={candidate:?}"
+        ));
+        Self {
+            name,
+            z,
+            candidate,
+            started: std::time::Instant::now(),
+            completed: false,
+        }
+    }
+
+    fn finish(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for TracePhase {
+    fn drop(&mut self) {
+        let status = if self.completed { "ok" } else { "interrupted" };
+        trace_line(format_args!(
+            "END phase={} z={:?} candidate={:?} elapsed_s={:.6} status={status}",
+            self.name,
+            self.z,
+            self.candidate,
+            self.started.elapsed().as_secs_f64()
+        ));
+    }
+}
+
 // Margen horizontal numerico adicional, no tolerancia de mecanizado.
 const XY_GUARD_MM: f64 = 1e-6;
 
@@ -478,7 +587,8 @@ impl<'a> Level<'a> {
 /// semidiagonal. No inferir seguridad del segmento por dos centros libres.
 pub struct LevelGeometry<'a> {
     level: Level<'a>,
-    solver: ContactSolver,
+    solver: Option<ContactSolver>,
+    planar: Option<multilevel::PlanarSection>,
 }
 
 impl<'a> LevelGeometry<'a> {
@@ -504,7 +614,11 @@ impl<'a> LevelGeometry<'a> {
         let (solver, _) = ContactSolver::open_stl_transformed(path, limits, cancel, affine)
             .map_err(|e| e.to_string())?;
         check_cancel(cancel)?;
-        Ok(Self { level, solver })
+        Ok(Self {
+            level,
+            solver: Some(solver),
+            planar: None,
+        })
     }
 
     /// Cotas de acceso derivadas del mismo material de entrada del nivel.
@@ -519,6 +633,7 @@ impl<'a> LevelGeometry<'a> {
     }
 
     /// Consulta de material sin descontar el modelo, ni sobrematerial ni reserva.
+    #[cfg(test)]
     pub fn material_at_center(
         &self,
         p: [f64; 2],
@@ -528,6 +643,7 @@ impl<'a> LevelGeometry<'a> {
         self.level.material_presence(p, r, cancel)
     }
 
+    #[cfg(test)]
     pub fn classify_center(
         &mut self,
         p: [f64; 2],
@@ -536,6 +652,7 @@ impl<'a> LevelGeometry<'a> {
         self.classify_region(p, 0.0, cancel)
     }
 
+    #[cfg(test)]
     pub fn classify_cell(
         &mut self,
         cell: AreaXY,
@@ -551,7 +668,13 @@ impl<'a> LevelGeometry<'a> {
         extra: f64,
         cancel: &AtomicBool,
     ) -> Result<CenterClass, String> {
-        let solver = &mut self.solver;
+        if let Some(section) = &self.planar {
+            return section.classify(p, p, extra, self.level.inputs.radial_reserve_mm, cancel);
+        }
+        let solver = self
+            .solver
+            .as_mut()
+            .ok_or("Falta solver STL del dominio continuo")?;
         self.level.classify(p, extra, cancel, |q| {
             solver
                 .solve(q, cancel)
