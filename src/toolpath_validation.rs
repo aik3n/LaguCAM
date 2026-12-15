@@ -283,6 +283,7 @@ mod tests {
             to: [1.0, 0.0, 0.0],
             pass_index: 9,
             feed_mm_min: None,
+            stop_after: false,
         };
         let jump_and_zero = PlannedMove {
             from: [2.0, 0.0, 0.0],
@@ -359,6 +360,7 @@ mod tests {
             to,
             pass_index,
             feed_mm_min: None,
+            stop_after: false,
         })
         .collect();
         PlannedToolpath {

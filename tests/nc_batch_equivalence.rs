@@ -16,6 +16,7 @@ fn path(at: [f64; 3], tip: [f64; 3]) -> [PostMove; 2] {
             to_work_mm: tip,
             pass_index: 0,
             feed_mm_min: None,
+            stop_after: false,
         },
         PostMove {
             kind: PlannedMoveKind::Retract,
@@ -23,6 +24,7 @@ fn path(at: [f64; 3], tip: [f64; 3]) -> [PostMove; 2] {
             to_work_mm: at,
             pass_index: 0,
             feed_mm_min: None,
+            stop_after: false,
         },
     ]
 }
@@ -215,6 +217,7 @@ fn golden_single_start_end_inches_crlf_modal_precision_and_line_numbers() {
             to_work_mm: [25.4, 0.0, 25.4],
             pass_index: 3,
             feed_mm_min: None,
+            stop_after: false,
         },
         PostMove {
             kind: PlannedMoveKind::Approach,
@@ -222,6 +225,7 @@ fn golden_single_start_end_inches_crlf_modal_precision_and_line_numbers() {
             to_work_mm: [25.4, 0.0, 12.7],
             pass_index: 3,
             feed_mm_min: None,
+            stop_after: false,
         },
         PostMove {
             kind: PlannedMoveKind::Cutting,
@@ -229,6 +233,7 @@ fn golden_single_start_end_inches_crlf_modal_precision_and_line_numbers() {
             to_work_mm: [50.8, 0.0, 12.7],
             pass_index: 3,
             feed_mm_min: None,
+            stop_after: false,
         },
         PostMove {
             kind: PlannedMoveKind::Retract,
@@ -236,6 +241,7 @@ fn golden_single_start_end_inches_crlf_modal_precision_and_line_numbers() {
             to_work_mm: [50.8, 0.0, 25.4],
             pass_index: 3,
             feed_mm_min: None,
+            stop_after: false,
         },
     ];
     let mut profile = PostProcessorProfile::grbl_3axis_mm();
@@ -406,6 +412,7 @@ fn golden_input_policies_and_error_precedence_are_unchanged() {
         to_work_mm: [2.0, 2.0, 3.0],
         pass_index: 0,
         feed_mm_min: None,
+        stop_after: false,
     }];
     let single = generate_program(
         &profile,

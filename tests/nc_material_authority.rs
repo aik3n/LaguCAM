@@ -45,6 +45,7 @@ fn path(x: f64, z: f64, clearance: f64) -> [PostMove; 2] {
             to_work_mm: tip,
             pass_index: 0,
             feed_mm_min: None,
+            stop_after: false,
         },
         PostMove {
             kind: PlannedMoveKind::Retract,
@@ -52,6 +53,7 @@ fn path(x: f64, z: f64, clearance: f64) -> [PostMove; 2] {
             to_work_mm: at,
             pass_index: 0,
             feed_mm_min: None,
+            stop_after: false,
         },
     ]
 }

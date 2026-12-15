@@ -5,6 +5,9 @@
 pub enum PlannedMoveKind {
     /// Desplazamiento rapido sin avance programado.
     RapidTraverse,
+    /// Traslado controlado en vacio (G1), no contabilizado como corte.
+    /// No constituye por si solo un certificado de espacio libre.
+    ControlledTraverse,
     /// Entrada controlada hacia la zona de mecanizado.
     Approach,
     /// Movimiento de mecanizado controlado.
@@ -22,6 +25,9 @@ pub struct PlannedMove {
     /// None: avance general de la operacion en G1; G0 exige None.
     /// Some: avance especifico en mm/min, independiente de unidades NC.
     pub feed_mm_min: Option<f64>,
+    /// Solicitud de parada exacta al final del movimiento; no implica que el
+    /// controlador la soporte. El post debe rechazar exportacion si no la realiza.
+    pub stop_after: bool,
 }
 
 /// Contrato compartido por validacion CAM y postprocesado.

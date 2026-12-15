@@ -275,6 +275,7 @@ pub enum PostError {
     UnsafeBatchLink,
     InvalidCoordinates,
     DiscontinuousPath,
+    UnsupportedExactStop,
     ZeroLengthMotion,
     RoundedMotionLost,
     NumericRange,
@@ -306,6 +307,9 @@ impl fmt::Display for PostError {
             }
             Self::InvalidCoordinates => "Movimiento CAM con coordenadas no finitas",
             Self::DiscontinuousPath => "Los movimientos CAM no son continuos",
+            Self::UnsupportedExactStop => {
+                "El perfil no implementa la parada exacta solicitada; solo simulacion nominal"
+            }
             Self::ZeroLengthMotion => "Movimiento CAM de longitud nula",
             Self::RoundedMotionLost => "La precision NC hace desaparecer un movimiento CAM",
             Self::NumericRange => "Valor NC fuera de rango representable",
@@ -450,8 +454,11 @@ impl NcWriter {
     }
 }
 
-fn validate_moves(moves_work_mm: &[PostMove]) -> Result<(), PostError> {
+fn validate_moves(moves_work_mm: &[PostMove], nominal_simulation: bool) -> Result<(), PostError> {
     for (index, move_) in moves_work_mm.iter().enumerate() {
+        if move_.stop_after && !nominal_simulation {
+            return Err(PostError::UnsupportedExactStop);
+        }
         if !valid_move_feed(move_.kind, move_.feed_mm_min) {
             return Err(PostError::InvalidCuttingConditions);
         }
@@ -479,6 +486,23 @@ pub fn generate_program(
     profile: &PostProcessorProfile,
     input: PostInput<'_>,
 ) -> Result<GeneratedNc, PostError> {
+    generate_program_for_purpose(profile, input, false)
+}
+
+/// Solo para interpretar y simular geometria nominal, nunca exportar ni enviar.
+/// Una parada requerida se conserva como anotacion, no como orden ejecutable.
+pub fn generate_simulation_program(
+    profile: &PostProcessorProfile,
+    input: PostInput<'_>,
+) -> Result<GeneratedNc, PostError> {
+    generate_program_for_purpose(profile, input, true)
+}
+
+fn generate_program_for_purpose(
+    profile: &PostProcessorProfile,
+    input: PostInput<'_>,
+    nominal_simulation: bool,
+) -> Result<GeneratedNc, PostError> {
     profile.validate()?;
     if !finite_positive(input.conditions.feed_mm_min)
         || !finite_positive(input.conditions.spindle_rpm)
@@ -491,7 +515,7 @@ pub fn generate_program(
     if input.moves_work_mm.len() > MAX_POST_MOVES {
         return Err(PostError::TooManyMoves);
     }
-    validate_moves(input.moves_work_mm)?;
+    validate_moves(input.moves_work_mm, nominal_simulation)?;
     let plan = plan_single(input.moves_work_mm, input.conditions);
     emit_plan(profile, &plan, NcGenerationMode::Individual).map(|(nc, _)| nc)
 }
@@ -538,6 +562,11 @@ fn emit_move(
     {
         line.push_str(" F");
         line.push_str(feed);
+    }
+    // El modo normal ha rechazado estas marcas antes de emitir. El modo
+    // nominal no inventa G61/G4/M0 ni atribuye dinamica de parada al NC.
+    if movement.stop_after {
+        line.push_str(" (CAM STOP REQUIRED - NOMINAL SIMULATION ONLY)");
     }
     output.line(&line)?;
     *last_written = Some(to);
@@ -599,6 +628,22 @@ pub fn generate_batch_program_with_provenance(
     profile: &PostProcessorProfile,
     operations: &[PostBatchOperation<'_>],
 ) -> Result<GeneratedBatchNc, PostError> {
+    generate_batch_for_purpose(profile, operations, false)
+}
+
+/// Misma autoridad del texto NC interpretado, sin permiso de exportacion.
+pub fn generate_simulation_batch_with_provenance(
+    profile: &PostProcessorProfile,
+    operations: &[PostBatchOperation<'_>],
+) -> Result<GeneratedBatchNc, PostError> {
+    generate_batch_for_purpose(profile, operations, true)
+}
+
+fn generate_batch_for_purpose(
+    profile: &PostProcessorProfile,
+    operations: &[PostBatchOperation<'_>],
+    nominal_simulation: bool,
+) -> Result<GeneratedBatchNc, PostError> {
     profile.validate()?;
     if operations.is_empty() {
         return Err(PostError::EmptyToolpath);
@@ -637,7 +682,7 @@ pub fn generate_batch_program_with_provenance(
         {
             return Err(PostError::UnsafeBatchLink);
         }
-        validate_moves(operation.moves_work_mm)?;
+        validate_moves(operation.moves_work_mm, nominal_simulation)?;
         total_moves = total_moves
             .checked_add(operation.moves_work_mm.len())
             .ok_or(PostError::TooManyMoves)?;
@@ -823,6 +868,7 @@ mod batch_generation_tests {
                 to_work_mm: tip,
                 pass_index: 0,
                 feed_mm_min: None,
+                stop_after: false,
             },
             PostMove {
                 kind: PlannedMoveKind::Retract,
@@ -830,6 +876,7 @@ mod batch_generation_tests {
                 to_work_mm: at,
                 pass_index: 0,
                 feed_mm_min: None,
+                stop_after: false,
             },
         ]
     }
@@ -863,6 +910,7 @@ mod batch_generation_tests {
                 to_work_mm: [((i + 1) % 2) as f64, 0.0, 0.0],
                 pass_index: 0,
                 feed_mm_min: None,
+                stop_after: false,
             })
             .collect();
         let nc = generate_program(
@@ -1140,6 +1188,7 @@ mod tests {
                 to_work_mm: [25.4, 0.0, 25.4],
                 pass_index: 0,
                 feed_mm_min: None,
+                stop_after: false,
             },
             PostMove {
                 kind: PlannedMoveKind::Approach,
@@ -1147,6 +1196,7 @@ mod tests {
                 to_work_mm: [25.4, 0.0, 12.7],
                 pass_index: 0,
                 feed_mm_min: None,
+                stop_after: false,
             },
             PostMove {
                 kind: PlannedMoveKind::Cutting,
@@ -1154,6 +1204,7 @@ mod tests {
                 to_work_mm: [50.8, 0.0, 12.7],
                 pass_index: 0,
                 feed_mm_min: None,
+                stop_after: false,
             },
             PostMove {
                 kind: PlannedMoveKind::Retract,
@@ -1161,6 +1212,7 @@ mod tests {
                 to_work_mm: [50.8, 0.0, 25.4],
                 pass_index: 0,
                 feed_mm_min: None,
+                stop_after: false,
             },
         ]
     }
@@ -1441,6 +1493,7 @@ mod tests {
             to_work_mm: [0.0001, 0.0, 0.0],
             pass_index: 0,
             feed_mm_min: None,
+            stop_after: false,
         }];
         assert_eq!(
             generate_program(

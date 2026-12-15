@@ -76,6 +76,13 @@ impl ValidationRules for ParallelRules {
             );
         }
         match m.kind {
+            PlannedMoveKind::ControlledTraverse => {
+                report.error(
+                    IssueCode::WrongOrder,
+                    at,
+                    "Traslado controlado no previsto por el acabado paralelo",
+                );
+            }
             PlannedMoveKind::RapidTraverse => {
                 if m.from[2] != path.approach_z || m.to[2] != path.approach_z {
                     report.error(
@@ -519,6 +526,7 @@ mod tests {
                     to: [1., 0., 2.],
                     pass_index: 8,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
                 PlannedMove {
                     kind: PlannedMoveKind::Cutting,
@@ -526,6 +534,7 @@ mod tests {
                     to: [2., 0., 2.],
                     pass_index: 2,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
                 PlannedMove {
                     kind: PlannedMoveKind::Retract,
@@ -533,6 +542,7 @@ mod tests {
                     to: [2., 0., 10.],
                     pass_index: 2,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
             ],
         };

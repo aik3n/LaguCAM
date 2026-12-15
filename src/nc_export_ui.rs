@@ -17,7 +17,10 @@ use cam_libre_visor::{
         NcTrace, NcUnits,
     },
     nc_interpreter::interpret_program,
-    nc_post::{GeneratedNc, PostInput, PostMove, PostProcessorProfile, generate_program},
+    nc_post::{
+        GeneratedNc, PostInput, PostMove, PostProcessorProfile, generate_program,
+        generate_simulation_program,
+    },
     nc_verify::{
         CutterEnvelope, StockEnvelope, VerificationIssue, VerificationReport, VerificationSeverity,
         verify_trace,
@@ -237,11 +240,12 @@ pub struct NcExportUi {
 
 /// Contrato puro: el post solo recibe coordenadas de trabajo en mm.
 /// F/S NO reciben valores por defecto: la operacion debe configurarlos.
-fn build_nc(
+fn build_nc_for_purpose(
     frame: &WorkFrame,
     linked: &PlannedToolpath,
     conditions: CuttingConditions,
     profile: &PostProcessorProfile,
+    purpose: NcPurpose,
 ) -> Result<GeneratedNc, String> {
     let configured = conditions
         .require_configured()
@@ -258,16 +262,28 @@ fn build_nc(
             to_work_mm: movement.to_work_mm,
             pass_index: movement.pass_index,
             feed_mm_min: movement.feed_mm_min,
+            stop_after: movement.stop_after,
         })
         .collect();
-    generate_program(
-        profile,
-        PostInput {
-            moves_work_mm: &movements,
-            conditions: configured,
-        },
-    )
+    let input = PostInput {
+        moves_work_mm: &movements,
+        conditions: configured,
+    };
+    match purpose {
+        NcPurpose::Export => generate_program(profile, input),
+        NcPurpose::Simulation => generate_simulation_program(profile, input),
+    }
     .map_err(|error| format!("No se puede generar el programa NC: {error}"))
+}
+
+#[cfg(test)]
+fn build_nc(
+    frame: &WorkFrame,
+    linked: &PlannedToolpath,
+    conditions: CuttingConditions,
+    profile: &PostProcessorProfile,
+) -> Result<GeneratedNc, String> {
+    build_nc_for_purpose(frame, linked, conditions, profile, NcPurpose::Export)
 }
 
 /// Nombre sugerido. No acepta rutas ni separadores procedentes del nombre de la operacion.
@@ -496,7 +512,7 @@ impl NcExportUi {
         let frame = WorkFrame::new(&project.origin, stock, &model.bounds).map_err(|error| {
             format!("Origen CNC no admitido por este postprocesador de tres ejes: {error}")
         })?;
-        let generated = build_nc(&frame, linked, conditions, profile)?;
+        let generated = build_nc_for_purpose(&frame, linked, conditions, profile, purpose)?;
         let summary = summarize_interpreted_nc(&generated, profile);
         Ok(NcPreview {
             operation_index: index,
@@ -999,6 +1015,7 @@ mod tests {
                     to: [25.4, 0.0, 25.4],
                     pass_index: 0,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
                 PlannedMove {
                     kind: PlannedMoveKind::Approach,
@@ -1006,6 +1023,7 @@ mod tests {
                     to: [25.4, 0.0, 12.7],
                     pass_index: 0,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
             ],
             ..Default::default()

@@ -105,6 +105,7 @@ pub(crate) fn build(
                 to: approach_start,
                 pass_index: segment.pass_index,
                 feed_mm_min: None,
+                stop_after: false,
             });
         } else if let Some(safe) = previous_safe
             && safe != approach_start
@@ -115,6 +116,7 @@ pub(crate) fn build(
                 to: approach_start,
                 pass_index: segment.pass_index,
                 feed_mm_min: None,
+                stop_after: false,
             });
         }
         moves.push(PlannedMove {
@@ -123,6 +125,7 @@ pub(crate) fn build(
             to: first,
             pass_index: segment.pass_index,
             feed_mm_min: None,
+            stop_after: false,
         });
         for pair in segment.points.windows(2) {
             moves.push(PlannedMove {
@@ -131,6 +134,7 @@ pub(crate) fn build(
                 to: pair[1],
                 pass_index: segment.pass_index,
                 feed_mm_min: None,
+                stop_after: false,
             });
         }
         moves.push(PlannedMove {
@@ -139,6 +143,7 @@ pub(crate) fn build(
             to: approach_end,
             pass_index: segment.pass_index,
             feed_mm_min: None,
+            stop_after: false,
         });
         if index + 1 == path.segments.len() {
             moves.push(PlannedMove {
@@ -147,6 +152,7 @@ pub(crate) fn build(
                 to: safe_end,
                 pass_index: segment.pass_index,
                 feed_mm_min: None,
+                stop_after: false,
             });
         }
         previous_safe = Some(approach_end);

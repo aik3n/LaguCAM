@@ -63,6 +63,9 @@ pub struct WorkMove {
     pub pass_index: usize,
     /// La transformacion del origen no modifica un avance en mm/min.
     pub feed_mm_min: Option<f64>,
+    /// Solicitud de parada exacta al final del movimiento; no implica que el
+    /// controlador la soporte. El post debe rechazar exportacion si no la realiza.
+    pub stop_after: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +151,7 @@ impl WorkFrame {
                 to_work_mm: self.model_to_work(movement.to)?,
                 pass_index: movement.pass_index,
                 feed_mm_min: movement.feed_mm_min,
+                stop_after: movement.stop_after,
             });
         }
         Ok(WorkToolpath {
@@ -204,6 +208,7 @@ mod tests {
                     to: [10.0, 20.0, 40.0],
                     pass_index: 0,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
                 PlannedMove {
                     kind: PlannedMoveKind::Cutting,
@@ -211,6 +216,7 @@ mod tests {
                     to: [20.0, 20.0, 40.0],
                     pass_index: 0,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
                 PlannedMove {
                     kind: PlannedMoveKind::Retract,
@@ -218,6 +224,7 @@ mod tests {
                     to: [20.0, 20.0, 70.0],
                     pass_index: 0,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
                 PlannedMove {
                     kind: PlannedMoveKind::RapidTraverse,
@@ -225,6 +232,7 @@ mod tests {
                     to: [20.0, 30.0, 70.0],
                     pass_index: 1,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
             ],
             reference_z: 60.0,
@@ -308,6 +316,21 @@ mod tests {
             near(dst.to_work_mm, frame.model_to_work(src.to).unwrap());
         }
         assert_eq!(source, copy);
+    }
+
+    #[test]
+    fn work_frame_preserves_controlled_motion_and_stop() {
+        let mut source = planned();
+        let m = source.moves.last_mut().unwrap();
+        m.kind = PlannedMoveKind::ControlledTraverse;
+        m.feed_mm_min = Some(321.0);
+        m.stop_after = true;
+        let frame = WorkFrame::new(&WorkOrigin::default(), &stock(), &bounds()).unwrap();
+        let work = frame.convert(&source).unwrap();
+        let m = work.moves.last().unwrap();
+        assert_eq!(m.kind, PlannedMoveKind::ControlledTraverse);
+        assert_eq!(m.feed_mm_min, Some(321.0));
+        assert!(m.stop_after);
     }
 
     #[test]

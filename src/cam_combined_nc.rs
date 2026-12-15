@@ -15,7 +15,7 @@ use cam_libre_visor::{
     nc_interpreter::interpret_program,
     nc_post::{
         GeneratedBatchNc, GeneratedNc, PostBatchOperation, PostMove, PostProcessorProfile,
-        generate_batch_program_with_provenance,
+        generate_batch_program_with_provenance, generate_simulation_batch_with_provenance,
     },
     toolpath_links::PlannedMoveKind,
 };
@@ -321,6 +321,7 @@ impl NcBatchExportUi {
                     to_work_mm: movement.to_work_mm,
                     pass_index: movement.pass_index,
                     feed_mm_min: movement.feed_mm_min,
+                    stop_after: movement.stop_after,
                 })
                 .collect();
             conditions.push(configured);
@@ -340,8 +341,11 @@ impl NcBatchExportUi {
                 clearance_z_work_mm: clearances[i],
             })
             .collect();
-        let generated = generate_batch_program_with_provenance(profile, &specs)
-            .map_err(|error| format!("Postprocesado conjunto: {error}"))?;
+        let generated = match purpose {
+            NcPurpose::Export => generate_batch_program_with_provenance(profile, &specs),
+            NcPurpose::Simulation => generate_simulation_batch_with_provenance(profile, &specs),
+        }
+        .map_err(|error| format!("Postprocesado conjunto: {error}"))?;
         Ok((generated, identities))
     }
 

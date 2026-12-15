@@ -708,6 +708,7 @@ mod cone_direction_tests {
                     to: [2.0, 3.0, 8.0],
                     pass_index: 0,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
                 PlannedMove {
                     kind: PlannedMoveKind::Approach,
@@ -715,6 +716,7 @@ mod cone_direction_tests {
                     to: [2.0, 3.0, 6.0],
                     pass_index: 0,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
             ],
             ..Default::default()
@@ -730,6 +732,7 @@ mod cone_direction_tests {
                 to: [4.0, 3.0, 6.0],
                 pass_index: 0,
                 feed_mm_min: None,
+                stop_after: false,
             }],
             ..Default::default()
         };

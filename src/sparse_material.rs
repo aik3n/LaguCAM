@@ -5639,6 +5639,7 @@ mod tests {
                     to_work_mm: [2., y, z],
                     pass_index: 0,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
                 PostMove {
                     kind: PlannedMoveKind::Cutting,
@@ -5646,6 +5647,7 @@ mod tests {
                     to_work_mm: [18., y, z],
                     pass_index: 0,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
                 PostMove {
                     kind: PlannedMoveKind::Retract,
@@ -5653,6 +5655,7 @@ mod tests {
                     to_work_mm: [18., y, clearance],
                     pass_index: 0,
                     feed_mm_min: None,
+                    stop_after: false,
                 },
             ]
         };

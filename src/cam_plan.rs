@@ -12,6 +12,9 @@ pub struct CamMove {
     pub pass_index: usize,
     /// Mismo avance opcional de PlannedMove, siempre en mm/min.
     pub feed_mm_min: Option<f64>,
+    /// Solicitud de parada exacta al final del movimiento; no implica que el
+    /// controlador la soporte. El post debe rechazar exportacion si no la realiza.
+    pub stop_after: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +52,7 @@ fn rapid(from: [f64; 3], to: [f64; 3]) -> Option<CamMove> {
         to_work_mm: to,
         pass_index: 0,
         feed_mm_min: None,
+        stop_after: false,
     })
 }
 
@@ -183,6 +187,7 @@ mod tests {
                 to_work_mm: tip,
                 pass_index: 11,
                 feed_mm_min: None,
+                stop_after: false,
             },
             CamMove {
                 kind: PlannedMoveKind::Retract,
@@ -190,6 +195,7 @@ mod tests {
                 to_work_mm: at,
                 pass_index: 11,
                 feed_mm_min: None,
+                stop_after: false,
             },
         ]
     }

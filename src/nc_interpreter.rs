@@ -622,6 +622,7 @@ mod tests {
                 to_work_mm: [5.0, 2.0, 10.0],
                 pass_index: 0,
                 feed_mm_min: None,
+                stop_after: false,
             },
             PostMove {
                 kind: PlannedMoveKind::Cutting,
@@ -629,6 +630,7 @@ mod tests {
                 to_work_mm: [5.0, 2.0, 3.0],
                 pass_index: 0,
                 feed_mm_min: None,
+                stop_after: false,
             },
         ];
         let program = generate_program(
@@ -669,6 +671,7 @@ mod tests {
             to_work_mm: [25.4, 0.0, 25.4],
             pass_index: 0,
             feed_mm_min: None,
+            stop_after: false,
         }];
         let mut profile = PostProcessorProfile::grbl_3axis_mm();
         profile.units = PostUnits::Inches;
@@ -709,6 +712,7 @@ mod tests {
             to_work_mm: [2.0, 0.0, 1.0],
             pass_index: 0,
             feed_mm_min: None,
+            stop_after: false,
         }];
         let generated = generate_program(
             &profile,
@@ -827,6 +831,7 @@ mod tests {
             to_work_mm: [3.23456, 0.0, 3.0],
             pass_index: 0,
             feed_mm_min: None,
+            stop_after: false,
         }];
         let mut profile = PostProcessorProfile::grbl_3axis_mm();
         profile.line_numbers = Some(PostLineNumbers { start: 5, step: 5 });
