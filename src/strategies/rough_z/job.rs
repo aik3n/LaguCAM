@@ -2,6 +2,7 @@
 use super::{
     StrategyResultDetails,
     rough_z_geometry::{
+        LevelInputs,
         contours::{ComplementLimits, ComplementParameters},
         entries::{EntryFallback, EntryLimits, EntryParameters},
         material::{MaterialLimits, MaterialParameters},
@@ -22,7 +23,8 @@ use crate::{
     tools::model::ToolLibrary,
 };
 use cam_libre_visor::{
-    cam_contract::CuttingConditions, cam_geometry::service::ContactEngineLimits,
+    cam_contract::CuttingConditions,
+    cam_geometry::{service::ContactEngineLimits, tool_profile::CutterProfile},
 };
 use std::{
     path::Path,
@@ -35,8 +37,8 @@ use std::{
 const BOUNDARY_MM: f64 = 0.01;
 const PHASES: &[&str] = &["Planificacion multinivel Z", "Validacion neutral Z"];
 const MIB: usize = 1024 * 1024;
-// Reserva presupuestaria orientativa para la planificacion y conversion; no es
-// una medicion ni un limite estricto del RSS. El indice tiene su propio presupuesto.
+// Reserva presupuestaria base para planificacion y conversion, escalada por
+// geometria. No es una medicion ni un limite estricto del RSS.
 const PLANNING_RESERVE: usize = 192 * MIB;
 const MIN_ENGINE_BYTES: usize = 32 * MIB;
 
@@ -118,18 +120,123 @@ fn parameters(input: RoughZCalculationInputs, clearance_z: f64) -> Result<LayerP
     })
 }
 
-/// El motor geometrico controla sus bytes contabilizados. El planificador
-/// conserva presupuestos finitos de estructuras y consultas, tambien en modo
-/// de memoria ilimitada. Estos topes iniciales son deliberadamente prudentes;
-/// se revisaran con proyectos reales sin cambiar la resolucion automaticamente.
-fn limits(budget: usize, triangles: u32) -> Result<(ContactEngineLimits, LayerLimits), String> {
-    let engine_bytes = budget
-        .checked_sub(PLANNING_RESERVE)
-        .filter(|&b| b >= MIN_ENGINE_BYTES)
-        .ok_or("Presupuesto de memoria Z insuficiente (minimo experimental 224 MiB)")?;
+/// Presupuestos finitos calculados a partir de las entradas reales. Los valores
+/// del laboratorio son minimos de trabajo, no limites de tamano de pieza.
+fn grid_count(span: f64, step: f64) -> Result<usize, String> {
+    if !span.is_finite() || span <= 0.0 || !step.is_finite() || step <= 0.0 {
+        return Err("Dimensiones o resolucion Z invalidas".into());
+    }
+    let n = (span / step).ceil().max(1.0);
+    if !n.is_finite() || n >= usize::MAX as f64 {
+        return Err("Dimension de calculo Z fuera de rango".into());
+    }
+    Ok(n as usize)
+}
+
+fn budget_mul(a: usize, b: usize) -> Result<usize, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| "Presupuesto Z fuera de rango".into())
+}
+
+fn budget_add(a: usize, b: usize) -> Result<usize, String> {
+    a.checked_add(b)
+        .ok_or_else(|| "Presupuesto Z fuera de rango".into())
+}
+
+fn limits(
+    budget: usize,
+    triangles: u32,
+    inputs: LevelInputs<'_>,
+    p: LayerParameters,
+) -> Result<(ContactEngineLimits, LayerLimits), String> {
     if triangles == 0 {
         return Err("STL Z sin triangulos".into());
     }
+    let stock = inputs.stock;
+    let nx = grid_count(stock.max[0] - stock.min[0], p.material.cell_mm)?;
+    let ny = grid_count(stock.max[1] - stock.min[1], p.material.cell_mm)?;
+    let cells = budget_mul(nx, ny)?;
+    let radius = CutterProfile::new(inputs.cutter, 0.0)?.radius();
+    let pitch = 2.0 * radius * (p.passes.max_step_percent / 100.0);
+    // La caja de centros coincide con la envolvente candidata del nucleo.
+    let wlo = [inputs.workspace.x_min, inputs.workspace.y_min];
+    let whi = [inputs.workspace.x_max, inputs.workspace.y_max];
+    let span: [f64; 2] = std::array::from_fn(|i| {
+        let lo = (stock.min[i].max(inputs.operation.min[i]) - radius).max(wlo[i] + radius);
+        let hi = (stock.max[i].min(inputs.operation.max[i]) + radius).min(whi[i] - radius);
+        hi - lo
+    });
+    let [x, y] = span;
+    if !x.is_finite() || !y.is_finite() || x <= 0.0 || y <= 0.0 {
+        return Err("Sin espacio XY para centros de herramienta Z".into());
+    }
+    let (along, across) = match p.passes.axis {
+        PassAxis::X => (x, y),
+        PassAxis::Y => (y, x),
+    };
+    // La reticula de recuperacion usa el menor paso entre ambas familias.
+    let recovery_pitch = 2.0 * radius * (p.complements.recovery_step_percent / 100.0);
+    let rows = grid_count(across, pitch.min(recovery_pitch))?;
+    let samples = budget_mul(rows, grid_count(along, p.material.load_sample_mm)?)?;
+    let levels = grid_count(
+        stock.max[2].min(inputs.operation.max[2]) - stock.min[2].max(inputs.operation.min[2]),
+        p.entries.max_axial_mm,
+    )?;
+    let (offsets, contour_cells) = if p.complements.contour {
+        let offsets = if inputs.radial_reserve_mm == 0.0 {
+            1
+        } else {
+            grid_count(
+                inputs.radial_reserve_mm,
+                2.0 * radius * p.passes.max_step_percent / 100.0,
+            )?
+        };
+        let coarse = budget_mul(
+            grid_count(x, p.complements.contour_cell_mm)?,
+            grid_count(y, p.complements.contour_cell_mm)?,
+        )?;
+        let fine = budget_mul(
+            grid_count(x, p.complements.contour_cell_mm * 0.5)?,
+            grid_count(y, p.complements.contour_cell_mm * 0.5)?,
+        )?;
+        // Reservar los offsets intermedios y la capa final refinada. No hacer
+        // depender la resolucion de contorno de un tope fijo de laboratorio.
+        (offsets, budget_add(budget_mul(offsets - 1, coarse)?, fine)?)
+    } else {
+        (1, 0)
+    };
+    let scale = 1_usize
+        .max(cells.div_ceil(200_000))
+        .max(contour_cells.div_ceil(200_000))
+        .max(rows.div_ceil(1000))
+        .max(samples.div_ceil(200_000));
+    // Los limites por nivel se escalan por el dominio; los acumulados de la
+    // trayectoria tambien por la profundidad. No son predicciones de consultas.
+    let total_scale = budget_mul(scale, levels.div_ceil(10).max(1))?;
+    let per = |n| budget_mul(n, scale);
+    let total = |n| budget_mul(n, total_scale);
+    let max_moves = total(100_000)?;
+    // Reserva prudente de trabajo basada en la politica anterior escalada.
+    // Los movimientos acumulados adicionales conviven con la conversion neutral.
+    // No constituye una cuota estricta de RSS ni un calculo exacto de pico RAM.
+    let extra_moves = max_moves - per(100_000)?;
+    let reserve = budget_add(per(PLANNING_RESERVE)?, budget_mul(extra_moves, 256)?)?;
+    let engine_bytes = budget.checked_sub(reserve)
+        .filter(|&b| b >= MIN_ENGINE_BYTES)
+        .ok_or_else(|| format!("Presupuesto de memoria Z insuficiente: {} celdas, reserva estimada {} MiB + motor minimo 32 MiB; disponibles {} MiB", cells, reserve.div_ceil(MIB), budget / MIB))?;
+    eprintln!(
+        "[CAM Z BUDGET] heights={}x{} cells={} contour_cells={} rows={} levels={} scale={} total_scale={} planning_MiB={} engine_MiB={}",
+        nx,
+        ny,
+        cells,
+        contour_cells,
+        rows,
+        levels,
+        scale,
+        total_scale,
+        reserve.div_ceil(MIB),
+        engine_bytes / MIB
+    );
     Ok((
         ContactEngineLimits {
             max_triangles: triangles as usize,
@@ -138,44 +245,44 @@ fn limits(budget: usize, triangles: u32) -> Result<(ContactEngineLimits, LayerLi
         },
         LayerLimits {
             passes: PassLimits {
-                max_rows: 1000,
-                max_queries: 2_000_000,
-                max_edges: 100_000,
+                max_rows: per(1000)?.max(rows),
+                max_queries: per(2_000_000)?,
+                max_edges: per(100_000)?,
             },
             material: MaterialLimits {
-                max_cells: 200_000,
-                max_cell_visits: 10_000_000,
-                max_samples: 30_000,
-                max_geometry_queries: 2_000_000,
-                max_saved_segments: 200_000,
+                max_cells: per(200_000)?.max(cells),
+                max_cell_visits: per(10_000_000)?,
+                max_samples: per(30_000)?,
+                max_geometry_queries: per(2_000_000)?,
+                max_saved_segments: per(200_000)?,
             },
             planning: PlanningLimits {
-                max_intervals: 20_000,
-                max_previews: 50_000,
+                max_intervals: per(20_000)?,
+                max_previews: per(50_000)?,
             },
             turns: TurnLimits {
-                max_points_per_link: 3000,
-                max_geometry_queries: 5_000_000,
-                max_previews: 50_000,
+                max_points_per_link: per(3000)?,
+                max_geometry_queries: per(5_000_000)?,
+                max_previews: per(50_000)?,
             },
             entries: EntryLimits {
-                max_points_per_entry: 5000,
-                max_geometry_queries: 5_000_000,
-                max_candidates: 200_000,
+                max_points_per_entry: per(5000)?,
+                max_geometry_queries: per(5_000_000)?,
+                max_candidates: per(200_000)?,
             },
             complements: ComplementLimits {
-                max_contour_layers: 20,
-                max_grid_cells: 200_000,
-                max_paths: 2000,
-                max_points_per_path: 2000,
-                max_previews: 30_000,
-                max_residual_samples: 200_000,
-                max_feed_samples: 200_000,
+                max_contour_layers: 20.max(offsets),
+                max_grid_cells: per(200_000)?.max(contour_cells),
+                max_paths: per(2000)?,
+                max_points_per_path: per(2000)?,
+                max_previews: per(30_000)?,
+                max_residual_samples: per(200_000)?.max(cells),
+                max_feed_samples: per(200_000)?.max(samples),
             },
-            max_levels: 256,
-            max_moves: 100_000,
-            max_height_cell_visits: 100_000_000,
-            max_transfer_queries: 2_000_000,
+            max_levels: 256.max(budget_add(levels, 2)?),
+            max_moves,
+            max_height_cell_visits: total(100_000_000)?,
+            max_transfer_queries: total(2_000_000)?,
         },
     ))
 }
@@ -243,8 +350,13 @@ pub(super) fn start(
         conditions,
     )?;
     let model = project.model.as_ref().ok_or("Falta el STL del proyecto")?;
-    let (engine, limits) = limits(cam.memory().budget_bytes()?, model.triangles)?;
     let params = parameters(physical.calculation, physical.clearance_z)?;
+    let (engine, limits) = limits(
+        cam.memory().budget_bytes()?,
+        model.triangles,
+        physical.level_inputs(),
+        params,
+    )?;
     let provenance = CamProvenance::capture(
         project,
         index,
@@ -384,19 +496,94 @@ mod tests {
         }
     }
 
+    fn budget_fixture(size: [f64; 3]) -> LevelInputs<'static> {
+        use super::super::rough_z_geometry::MaterialInput;
+        use cam_libre_visor::{
+            cam_geometry::tool_profile::CutterGeometry,
+            cam_inputs::{AreaXY, Bounds},
+        };
+        let stock = Bounds {
+            min: [0.0, 0.0, -size[2]],
+            max: [size[0], size[1], 0.0],
+        };
+        LevelInputs {
+            stock,
+            operation: stock,
+            workspace: AreaXY {
+                x_min: -10.0,
+                x_max: size[0] + 10.0,
+                y_min: -10.0,
+                y_max: size[1] + 10.0,
+            },
+            obstacles: &[],
+            cutter: CutterGeometry::Flat {
+                diameter_model: 6.0,
+            },
+            allowance_mm: 0.0,
+            radial_reserve_mm: 0.0,
+            z_mm: -size[2],
+            material: MaterialInput::Original,
+        }
+    }
+
+    fn budget_parameters() -> LayerParameters {
+        parameters(
+            RoughZCalculationInputs::capture(RoughZParameters::default(), conditions()).unwrap(),
+            10.0,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn rough_z_job_budget_is_finite_and_rejects_insufficient_memory() {
-        assert!(limits(PLANNING_RESERVE + MIN_ENGINE_BYTES - 1, 1).is_err());
-        assert!(limits(512 * MIB, 0).is_err());
-        let (engine, layer) = limits(512 * MIB, 123).unwrap();
+        let p = budget_parameters();
+        let small = || budget_fixture([8.0, 6.0, 1.0]);
+        assert!(limits(PLANNING_RESERVE + MIN_ENGINE_BYTES - 1, 1, small(), p).is_err());
+        assert!(limits(512 * MIB, 0, small(), p).is_err());
+        let (engine, layer) = limits(512 * MIB, 123, small(), p).unwrap();
         assert_eq!(engine.max_triangles, 123);
         assert_eq!(engine.max_accounted_bytes + PLANNING_RESERVE, 512 * MIB);
         assert!(engine.cache_bytes <= engine.max_accounted_bytes);
         assert_eq!(layer.max_levels, 256);
         assert_eq!(layer.max_moves, 100_000);
-        let (_, unlimited) = limits(isize::MAX as usize, 123).unwrap();
+        let (_, unlimited) = limits(isize::MAX as usize, 123, small(), p).unwrap();
         assert_eq!(unlimited.material.max_cells, layer.material.max_cells);
         assert_eq!(unlimited.max_moves, layer.max_moves);
+    }
+
+    #[test]
+    fn rough_z_job_budget_accepts_200_by_200_without_coarsening() {
+        let p = budget_parameters();
+        let (engine, layer) =
+            limits(1024 * MIB, 123, budget_fixture([200.0, 200.0, 10.0]), p).unwrap();
+        assert_eq!(p.material.cell_mm, 0.25);
+        assert_eq!(p.complements.contour_cell_mm, 0.5);
+        assert_eq!(
+            grid_count(200.0, p.material.cell_mm).unwrap().pow(2),
+            640_000
+        );
+        assert!(layer.material.max_cells >= 640_000);
+        assert!(layer.complements.max_residual_samples >= 640_000);
+        // 206 x 206 mm: area de centros con radio nominal de 3 mm.
+        assert!(layer.complements.max_grid_cells >= 824 * 824);
+        assert!(layer.passes.max_queries > 2_000_000);
+        assert!(layer.max_moves > 100_000);
+        assert!(engine.max_accounted_bytes >= MIN_ENGINE_BYTES);
+        let low = limits(256 * MIB, 123, budget_fixture([200.0, 200.0, 10.0]), p).unwrap_err();
+        assert!(low.contains("640000 celdas"));
+    }
+
+    #[test]
+    fn rough_z_job_budget_scales_depth_and_checks_overflow() {
+        let p = budget_parameters();
+        let (_, shallow) = limits(1024 * MIB, 1, budget_fixture([8.0, 6.0, 1.0]), p).unwrap();
+        let (_, deep) = limits(1024 * MIB, 1, budget_fixture([8.0, 6.0, 300.0]), p).unwrap();
+        assert!(deep.max_levels >= 300);
+        assert!(deep.max_moves > shallow.max_moves);
+        assert!(deep.max_height_cell_visits > shallow.max_height_cell_visits);
+        assert!(grid_count(f64::MAX, 0.25).is_err());
+        assert!(budget_mul(usize::MAX, 2).is_err());
+        assert!(budget_add(usize::MAX, 1).is_err());
     }
 
     fn nominal(status: LayerStatus) -> LayeredPlan {

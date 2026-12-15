@@ -4,6 +4,8 @@ pub(crate) mod parallel;
 // Adaptadores de la aplicacion alrededor del nucleo Z independiente.
 #[path = "rough_z/domain.rs"]
 pub(crate) mod rough_z_domain;
+#[path = "rough_z/editor.rs"]
+pub(crate) mod rough_z_editor;
 #[path = "rough_z/geometry.rs"]
 mod rough_z_geometry;
 #[path = "rough_z/job.rs"]

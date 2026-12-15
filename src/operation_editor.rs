@@ -7,8 +7,10 @@ use crate::{
         cam_coordinates::WorkFrame,
         operations::{OperationArea, OperationKind, default_cutting_conditions},
     },
-    strategies::parallel::{
-        editor as parallel_editor, params::ParallelTestParameters as Parameters,
+    strategies::{
+        parallel::{editor as parallel_editor, params::ParallelTestParameters as Parameters},
+        rough_z_editor,
+        rough_z_params::MaterialSource,
     },
     tools::model::ToolLibrary,
     work_units::WorkUnits,
@@ -158,7 +160,10 @@ impl OperationEditorDraft {
     fn from_operation(op: &crate::project::operations::Operation) -> Self {
         let kind = op.kind.clone();
         let mut conditions = op.conditions;
-        if matches!(&kind, OperationKind::ParallelTest(_)) {
+        if matches!(
+            &kind,
+            OperationKind::ParallelTest(_) | OperationKind::RoughZ(_)
+        ) {
             // Mantener los valores iniciales del borrador; no alterar el proyecto al abrirlo.
             conditions.feed_mm_min.get_or_insert(1000.0);
             conditions.spindle_rpm.get_or_insert(5000.0);
@@ -173,6 +178,20 @@ impl OperationEditorDraft {
         }
     }
 
+    // La seleccion cambia solo el borrador; conserva area, fresa, nombre y T.
+    fn select_strategy(&mut self, selected: usize) {
+        self.kind = match selected {
+            1 => OperationKind::ParallelTest(Parameters::default()),
+            2 => OperationKind::RoughZ(Default::default()),
+            _ => OperationKind::Placeholder,
+        };
+        self.conditions = if matches!(&self.kind, OperationKind::Placeholder) {
+            CuttingConditions::default()
+        } else {
+            default_cutting_conditions()
+        };
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() || self.name.len() > 4096 {
             return Err("Escribe un nombre valido para la operacion".into());
@@ -182,6 +201,16 @@ impl OperationEditorDraft {
         self.conditions
             .validate_optional()
             .map_err(|e| e.to_string())?;
+        if let OperationKind::RoughZ(p) = &self.kind {
+            let nominal = self
+                .conditions
+                .feed_mm_min
+                .ok_or("Avance nominal Z sin configurar")?;
+            let reduced = nominal * (p.reduced_feed_percent / 100.0);
+            if !reduced.is_finite() || reduced <= 0.0 {
+                return Err("Avance reducido efectivo Z no representable".into());
+            }
+        }
         if !crate::project::operations::nc_tool_number_valid(self.tool_number) {
             return Err("Numero CNC invalido (admitido T1..T9999)".into());
         }
@@ -530,7 +559,11 @@ impl OperationEditor {
                                     if let Some(tool) = tool_library.get(id) {
                                         ui.small(format!("{} · Diametro Ø{} (biblioteca)",
                                             tool.geometry.kind().label(), units.length(tool.geometry.diameter_mm(), 3)));
-                                        if cam.geometry_step_mm().is_none() && !matches!(&tool.geometry,
+                                        if matches!(&draft.kind, OperationKind::RoughZ(_)) {
+                                            if !matches!(&tool.geometry, crate::tools::model::ToolGeometry::Flat { .. } | crate::tools::model::ToolGeometry::BullNose { .. }) {
+                                                ui.colored_label(ui.visuals().warn_fg_color, "Desbaste Z: solo fresa plana o toroidal.");
+                                            }
+                                        } else if cam.geometry_step_mm().is_none() && !matches!(&tool.geometry,
                                             crate::tools::model::ToolGeometry::BallNose { .. }
                                             | crate::tools::model::ToolGeometry::Flat { .. }
                                             | crate::tools::model::ToolGeometry::BullNose { .. }) {
@@ -563,29 +596,22 @@ impl OperationEditor {
                                             .show_ui(ui, |ui| {
                                                 ui.selectable_value(&mut selected, 0, "Sin seleccionar");
                                                 ui.selectable_value(&mut selected, 1, "Acabado paralelo - TEST");
+                                                ui.selectable_value(&mut selected, 2, "Desbaste Z - experimental");
                                             });
                                         ui.label("");
                                         ui.end_row();
                                     });
                                 });
                                 if selected != previous {
-                                    draft.kind = match selected {
-                                        1 => OperationKind::ParallelTest(Parameters::default()),
-                                        _ => OperationKind::Placeholder,
-                                    };
-                                    draft.conditions = if selected == 0 {
-                                        CuttingConditions::default()
-                                    } else {
-                                        default_cutting_conditions()
-                                    };
+                                    draft.select_strategy(selected);
                                 }
                                 match &mut draft.kind {
                                     OperationKind::ParallelTest(p) => parallel_editor::show_strategy_fields(
                                         ui, p, units, running, cam.geometry_step_mm(),
                                     ),
-                                    OperationKind::RoughZ(_) => {
-                                        ui.small("Desbaste Z registrado. Editor especifico aun no integrado.");
-                                    }
+                                    OperationKind::RoughZ(p) => rough_z_editor::show_strategy_fields(
+                                        ui, p, units, running,
+                                    ),
                                     OperationKind::Placeholder => {
                                         ui.small("Selecciona una estrategia para acceder a sus parametros.");
                                     }
@@ -597,7 +623,7 @@ impl OperationEditor {
                             }
                             OperationEditorTab::Condiciones => {
                                 ui.heading("Condiciones de corte");
-                                if matches!(&draft.kind, OperationKind::ParallelTest(_)) {
+                                if matches!(&draft.kind, OperationKind::ParallelTest(_) | OperationKind::RoughZ(_)) {
                                     ui.add_enabled_ui(!running, |ui| {
                                         operation_editor_grid(ui, "editor_cutting_conditions", |ui| {
                                             operation_editor_label(ui, "Avance F de corte:");
@@ -624,17 +650,20 @@ impl OperationEditor {
                                 } else {
                                     ui.small("Selecciona una estrategia disponible para configurar F y S.");
                                 }
+                                if let OperationKind::RoughZ(p) = &mut draft.kind {
+                                    rough_z_editor::show_cutting_fields(ui, p, draft.conditions, units, running);
+                                }
                             }
                             OperationEditorTab::Movimientos => {
                                 ui.heading("Movimientos");
-                                ui.small("Plano de aproximación nominal sobre bruto/STL; la trayectoria calculada puede requerir una altura mayor.");
                                 match &mut draft.kind {
-                                    OperationKind::ParallelTest(p) => parallel_editor::show_motion_fields(
+                                    OperationKind::ParallelTest(p) => {
+                                        ui.small("Plano de aproximación nominal sobre bruto/STL; la trayectoria calculada puede requerir una altura mayor.");
+                                        parallel_editor::show_motion_fields(ui, p, units, running, project.clearance_mm);
+                                    }
+                                    OperationKind::RoughZ(p) => rough_z_editor::show_motion_fields(
                                         ui, p, units, running, project.clearance_mm,
                                     ),
-                                    OperationKind::RoughZ(_) => {
-                                        ui.small("El desbaste Z utiliza el despeje global del proyecto.");
-                                    }
                                     OperationKind::Placeholder => {
                                         ui.small("Selecciona una estrategia para configurar las alturas.");
                                     }
@@ -657,7 +686,10 @@ impl OperationEditor {
                     OperationKind::ParallelTest(p) => parallel_editor::show_estimate(
                         ui, p, draft.area.parallel_xy(project).ok().flatten(), project, draft.tool_id.as_deref(), tool_library, cam, validation.is_ok() && area_support.is_ok(),
                     ),
-                    OperationKind::RoughZ(_) => {
+                    OperationKind::RoughZ(p) => {
+                        if p.material == MaterialSource::PreviousActiveOperations {
+                            ui.colored_label(ui.visuals().warn_fg_color, "Material previo: cálculo aún no disponible.");
+                        }
                         ui.small("Desbaste Z experimental: exportacion NC deshabilitada.");
                     }
                     OperationKind::Placeholder => {
@@ -871,6 +903,62 @@ impl OperationEditor {
 #[cfg(test)]
 mod operation_editor_tabs_tests {
     use super::*;
+
+    #[test]
+    fn rough_z_editor_selection_preserves_common_draft_fields() {
+        let mut project = Project::default();
+        let index = project.operations.add_new().unwrap();
+        let op = &mut project.operations.items[index];
+        op.tool_number = Some(7);
+        op.tool_id = Some("00000000-0000-4000-8000-000000000001".into());
+        op.area = OperationArea::Model;
+        let mut draft = OperationEditorDraft::from_operation(op);
+        draft.select_strategy(2);
+        assert_eq!(draft.kind, OperationKind::RoughZ(Default::default()));
+        assert_eq!(draft.conditions, default_cutting_conditions());
+        assert_eq!(draft.area, OperationArea::Model);
+        assert_eq!(draft.tool_number, Some(7));
+        assert_eq!(draft.tool_id, op.tool_id);
+        assert_eq!(draft.name, op.name);
+        assert!(matches!(&op.kind, OperationKind::Placeholder));
+        assert_eq!(op.conditions, CuttingConditions::default());
+        assert!(draft.validate().is_ok());
+        draft.select_strategy(1);
+        assert!(matches!(&draft.kind, OperationKind::ParallelTest(_)));
+        draft.select_strategy(0);
+        assert_eq!(draft.conditions, CuttingConditions::default());
+    }
+
+    #[test]
+    fn rough_z_editor_validates_parameters_and_keeps_previous_material_configurable() {
+        use crate::strategies::rough_z_params::{RoughZEntry, RoughZParameters};
+        let mut project = Project::default();
+        let index = project.operations.add_new().unwrap();
+        let mut draft = OperationEditorDraft::from_operation(&project.operations.items[index]);
+        draft.select_strategy(2);
+        draft.kind = OperationKind::RoughZ(RoughZParameters {
+            max_axial_mm: 0.0,
+            ..Default::default()
+        });
+        assert!(draft.validate().is_err());
+        draft.kind = OperationKind::RoughZ(RoughZParameters {
+            entry: RoughZEntry::Helix {
+                radius_mm: -1.0,
+                max_drop_per_turn_mm: 0.5,
+            },
+            ..Default::default()
+        });
+        assert!(draft.validate().is_err());
+        draft.kind = OperationKind::RoughZ(RoughZParameters {
+            material: MaterialSource::PreviousActiveOperations,
+            ..Default::default()
+        });
+        assert!(draft.validate().is_ok());
+        draft.conditions.feed_mm_min = None;
+        assert!(draft.validate().is_err());
+        draft.conditions.feed_mm_min = Some(1000.0);
+        assert!(draft.validate().is_ok());
+    }
 
     #[test]
     fn opening_an_empty_operation_preserves_it_until_commit() {
