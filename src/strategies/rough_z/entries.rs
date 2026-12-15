@@ -4,7 +4,7 @@ use super::check_cancel;
 use super::material::{
     LevelMaterial, MaterialAreas, MaterialLimits, MaterialParameters, PathStart, SweepReport,
 };
-use super::passes::{PassLimits, PassParameters};
+use super::passes::PassLimits;
 use super::planning::{DirectedPass, PassMetrics, PassSense, PlanningLimits, metrics};
 use super::turns::{LinkedPlan, TangentLink, TurnLimits, TurnParameters};
 use super::{CenterClass, LevelGeometry};
@@ -52,7 +52,7 @@ pub enum EntryKind {
     Ramp,
     Helix,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EntryPath {
     pub kind: EntryKind,
     pub points: Vec<XYZ>,
@@ -66,12 +66,12 @@ pub enum DeferredReason {
     PassNotCertified,
     EntryNotFound,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeferredPass {
     pub pass: DirectedPass,
     pub reason: DeferredReason,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AccessiblePass {
     pub pass: DirectedPass,
     pub points: [XY; 2],
@@ -80,7 +80,7 @@ pub struct AccessiblePass {
     /// Solo material y carga a Z final, no carga del descenso XYZ.
     pub metrics: PassMetrics,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AccessiblePlan {
     pub passes: Vec<AccessiblePass>,
     pub deferred: Vec<DeferredPass>,
@@ -491,7 +491,7 @@ fn helix(
     }
     Ok(Some(finish_entry(p, end, s)?))
 }
-fn entry_certified(
+pub(super) fn entry_certified(
     path: &EntryPath,
     domain: &mut impl Domain,
     s: Settings,
@@ -507,7 +507,7 @@ fn entry_certified(
 }
 /// Consultar primero la geometria y el limite axial inicial. Solo entonces
 /// admitir la ausencia nominal certificada por material ya confirmado.
-fn empty_at(
+pub(super) fn empty_at(
     domain: &mut impl Domain,
     p: XY,
     s: Settings,
@@ -1528,47 +1528,6 @@ pub(super) fn plan_chains(
     out.entry_candidates = budget.candidates;
     check_cancel(cancel)?;
     Ok(out)
-}
-
-impl LevelGeometry<'_> {
-    /// Repite el orden y enlaces candidatos desde material inicial fresco. Las
-    /// entradas aceptadas son locales; falta planificar traslados entre cadenas.
-    pub fn plan_accessible_passes(
-        &mut self,
-        pass_params: PassParameters,
-        pass_limits: PassLimits,
-        material_params: MaterialParameters,
-        material_limits: MaterialLimits,
-        sense: PassSense,
-        planning_limits: PlanningLimits,
-        turn_params: TurnParameters,
-        turn_limits: TurnLimits,
-        entry_params: EntryParameters,
-        entry_limits: EntryLimits,
-        cancel: &AtomicBool,
-    ) -> Result<AccessiblePlan, String> {
-        let (z, top, radius) = self.access_context(cancel)?;
-        let s = Settings::new(Context { z, top, radius }, entry_params, entry_limits)?;
-        let plan = self.plan_linked_passes(
-            pass_params,
-            pass_limits,
-            material_params,
-            material_limits,
-            sense,
-            planning_limits,
-            turn_params,
-            turn_limits,
-            cancel,
-        )?;
-        let mut domain = self.level_material(material_params, material_limits, cancel)?;
-        replay(
-            plan,
-            &mut domain,
-            s,
-            pass_params.max_step_percent / 100.0,
-            cancel,
-        )
-    }
 }
 
 #[cfg(test)]

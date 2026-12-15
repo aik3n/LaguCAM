@@ -210,7 +210,7 @@ impl PhaseSnapshot {
         let green = egui::Color32::from_rgb(49, 183, 106);
         let gray = ui.visuals().weak_text_color();
         for (i, label) in self.labels.iter().enumerate() {
-            let done = self.completed.get(i);
+            let done = self.completed_seconds(i);
             let active = self.active_index() == Some(i);
             ui.horizontal(|ui| {
                 if active {
@@ -236,7 +236,7 @@ impl PhaseSnapshot {
                     ui.weak(*label);
                 }
                 if let Some(time) = done {
-                    ui.weak(format!("{:.2} s", time.as_secs_f64()));
+                    ui.weak(format!("{time:.2} s"));
                 } else if active {
                     ui.weak(format!("{:.1} s", self.active_elapsed.as_secs_f64()));
                 }

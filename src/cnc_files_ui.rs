@@ -260,7 +260,7 @@ pub fn show(ctx: &egui::Context) {
     // fixed_size impide que el contenido modifique las dimensiones. El tirador
     // inferior cambia exclusivamente el tamaño solicitado por el usuario.
     let mut window = egui::Window::new("Gestor de archivos CNC")
-        .id(egui::Id::new((
+        .id(egui::Id::unique((
             "cnc_files_window_fixed",
             vertical,
             s.generation,
@@ -329,7 +329,11 @@ pub fn show(ctx: &egui::Context) {
         };
         region(ui, a, "cnc_source", |ui| source(ui, &mut s));
         region(ui, b, "cnc_destination", destination);
-        let r = ui.interact(divider, ui.id().with("cnc_split"), egui::Sense::drag());
+        let r = ui.interact(
+            divider,
+            ui.scope_id().with("cnc_split"),
+            egui::Sense::drag(),
+        );
         let stroke = ui.visuals().widgets.inactive.fg_stroke;
         if vertical {
             ui.painter()
@@ -369,7 +373,7 @@ pub fn show(ctx: &egui::Context) {
         }
         // Tirador manual: no se mide el contenido para guardar las dimensiones.
         let grip = egui::Rect::from_min_max(outer.max - egui::vec2(20.0, 20.0), outer.max);
-        let resize = ui.interact(grip, ui.id().with("cnc_resize"), egui::Sense::drag());
+        let resize = ui.interact(grip, ui.scope_id().with("cnc_resize"), egui::Sense::drag());
         let ink = ui.visuals().widgets.inactive.fg_stroke;
         for d in [5.0, 10.0, 15.0] {
             ui.painter().line_segment(

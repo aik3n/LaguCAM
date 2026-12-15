@@ -5,10 +5,7 @@ use super::check_cancel;
 use super::material::{
     LevelMaterial, MaterialAreas, MaterialLimits, MaterialParameters, PathStart, SweepReport,
 };
-use super::passes::{PassLimits, PassParameters};
-use super::planning::{
-    DirectedPass, PassMetrics, PassSense, PlanningLimits, ProvisionalPlan, metrics,
-};
+use super::planning::{DirectedPass, PassMetrics, ProvisionalPlan, metrics};
 use super::{CenterClass, LevelGeometry};
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::AtomicBool;
@@ -32,7 +29,7 @@ pub struct TurnLimits {
     pub max_previews: usize,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TangentLink {
     /// Incluye los dos extremos exactos de las pasadas. Solo se certifican
     /// estos segmentos rectos, nunca el arco analitico como movimiento NC.
@@ -853,44 +850,6 @@ fn link_plan(
     check_cancel(cancel)?;
     result.hypothetical_remaining = material.areas();
     Ok(result)
-}
-
-impl LevelGeometry<'_> {
-    /// Orden provisional y repeticion con material fresco: nunca heredar
-    /// discos de entrada hipoteticos de la planificacion anterior.
-    pub fn plan_linked_passes(
-        &mut self,
-        pass_params: PassParameters,
-        pass_limits: PassLimits,
-        material_params: MaterialParameters,
-        material_limits: MaterialLimits,
-        sense: PassSense,
-        planning_limits: PlanningLimits,
-        turn_params: TurnParameters,
-        turn_limits: TurnLimits,
-        cancel: &AtomicBool,
-    ) -> Result<LinkedPlan, String> {
-        validate(turn_params, turn_limits)?;
-        let plan = self.plan_passes(
-            pass_params,
-            pass_limits,
-            material_params,
-            material_limits,
-            sense,
-            planning_limits,
-            cancel,
-        )?;
-        let mut material = self.level_material(material_params, material_limits, cancel)?;
-        link_plan(
-            &plan,
-            pass_params.max_step_percent / 100.0,
-            material_params.boundary_resolution_mm,
-            turn_params,
-            turn_limits,
-            &mut material,
-            cancel,
-        )
-    }
 }
 
 #[cfg(test)]

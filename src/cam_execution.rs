@@ -135,6 +135,9 @@ impl CamJob {
     }
 
     pub(crate) fn phases(&self) -> PhaseSnapshot {
+        let (done, total) = self.progress();
+        self.phases.begin_measurement(self.measured_phase, total);
+        self.phases.measure_done(self.measured_phase, done);
         self.phases.snapshot()
     }
 

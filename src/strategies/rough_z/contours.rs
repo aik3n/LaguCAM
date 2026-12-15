@@ -4,8 +4,9 @@
 
 use super::check_cancel;
 use super::entries::{
-    AccessiblePlan, Budget, ChainPolicy, Context, Domain, EntryLimits, EntryParameters, EntryPath,
-    Settings, certify, choose_complement_entry, plan_chains, query_cell,
+    AccessiblePlan, Budget, ChainPolicy, Context, Domain, EntryKind, EntryLimits, EntryParameters,
+    EntryPath, Settings, certify, choose_complement_entry, empty_at, entry_certified, plan_chains,
+    query_cell,
 };
 use super::material::{
     LevelMaterial, MaterialAreas, MaterialLimits, MaterialParameters, PathStart, ResidualBreakdown,
@@ -45,7 +46,7 @@ pub enum ComplementKind {
     Recovery,
     Contour { radial_reserve_mm: f64 },
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ComplementAccess {
     Entry(EntryPath),
     /// Solo nominal_clear=true acredita ausencia de material nominal a esta Z.
@@ -61,7 +62,7 @@ pub enum ComplementAccess {
         nominal_clear: bool,
     },
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ComplementPath {
     pub kind: ComplementKind,
     pub points: Vec<XY>,
@@ -70,7 +71,7 @@ pub struct ComplementPath {
     pub stop_at: Vec<usize>,
     pub metrics: PassMetrics,
 }
-#[derive(Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct ComplementCounts {
     pub attempted: usize,
     pub previews: usize,
@@ -88,7 +89,7 @@ pub struct ComplementCounts {
     pub grid_cells: usize,
     pub contour_layers: usize,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ComplementedLevel {
     pub main: AccessiblePlan,
     pub complementary: Vec<ComplementPath>,
@@ -103,6 +104,12 @@ pub struct ComplementedLevel {
     pub recovery_uncertified_intervals: usize,
     /// Indice 0..5 de chooseSlice; seis candidatos calculados desde bruto inicial.
     pub selected_lab_candidate: usize,
+    /// Redondeos aceptados tras reproducir el recorrido desde bruto inicial.
+    pub rounding_edits: usize,
+    /// 0 conserva el original, 1 radio preferente, 0.5 segundo intento.
+    pub rounding_scale: f64,
+    pub rounding_replay_queries: usize,
+    pub rounding_replay_previews: usize,
 }
 
 fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), String> {
@@ -214,33 +221,6 @@ impl Lattice {
     }
     fn point(&self, v: Vertex) -> XY {
         [self.edges[0][v[0]], self.edges[1][v[1]]]
-    }
-    fn classify(
-        &mut self,
-        domain: &mut LevelMaterial<'_, '_>,
-        s: Settings,
-        budget: &mut Budget,
-        cancel: &AtomicBool,
-    ) -> Result<(), String> {
-        for y in 0..self.dims[1] {
-            for x in 0..self.dims[0] {
-                // Certificar las cuatro esquinas con la envolvente de celda existente.
-                let (class, axial) = query_cell(
-                    domain,
-                    self.point([x, y]),
-                    self.point([x + 1, y + 1]),
-                    s,
-                    budget,
-                    cancel,
-                )?;
-                self.cells[y * self.dims[0] + x] = match (class, axial) {
-                    (CenterClass::PossibleCut | CenterClass::Transit, true) => CellState::Free,
-                    (CenterClass::ProtectedModel | CenterClass::Obstacle, _) => CellState::Boundary,
-                    _ => CellState::Other,
-                };
-            }
-        }
-        Ok(())
     }
 }
 #[derive(Clone, Copy)]
@@ -1817,6 +1797,627 @@ fn localized_graph(
 
 // Orden y parametros de chooseSlice() del laboratorio. El paso nominal
 // sigue siendo el objetivo de carga aunque se use una densidad de 0.8.
+// roundTentative/replaySlice del laboratorio. El borrador nunca modifica el
+// material confirmado del candidato original. Solo se redondean dos rectas
+// contiguas a Z final, sin unir fases/reservas ni tocar descensos XYZ.
+#[derive(Clone, Copy)]
+struct LabRounding {
+    pitch: f64,
+    scale: f64,
+    turn: TurnParameters,
+}
+struct LabFillet {
+    points: Vec<XY>,
+    radius: f64,
+}
+fn lab_angle(a: XY, b: XY, c: XY) -> f64 {
+    let u = unit(a, b);
+    let v = unit(b, c);
+    (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1])
+}
+fn lab_fillet(
+    a: XY,
+    b: XY,
+    c: XY,
+    r: LabRounding,
+    cap: usize,
+    domain: &mut impl Domain,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<Option<LabFillet>, String> {
+    use std::f64::consts::PI;
+    check_cancel(cancel)?;
+    let l0 = length(a, b);
+    let l1 = length(b, c);
+    if !positive(l0) || !positive(l1) {
+        return Ok(None);
+    }
+    let t = lab_angle(a, b, c);
+    let angle = t.abs();
+    if !angle.is_finite() || angle < PI / 3.0 - 1e-10 || angle > PI - 0.01 {
+        return Ok(None);
+    }
+    let tangent = (angle * 0.5).tan();
+    let u = unit(a, b);
+    let v = unit(b, c);
+    // Igual que roundTentative: radio preferente pitch/2, recorte <=45%
+    // de cada tramo, hasta cuatro intentos reduciendo R a la mitad. El
+    // minimo de radio de LaguCAM prevalece sobre el minimo del HTML.
+    let floor = r.turn.min_radius_mm.max(r.pitch / 32.0);
+    let mut rad = (r.pitch * 0.5 * r.scale)
+        .min(0.45 * l0 / tangent)
+        .min(0.45 * l1 / tangent);
+    for _ in 0..4 {
+        check_cancel(cancel)?;
+        if !positive(rad) || rad < floor {
+            break;
+        }
+        let trim = rad * tangent;
+        let from = [b[0] - u[0] * trim, b[1] - u[1] * trim];
+        let to = [b[0] + v[0] * trim, b[1] + v[1] * trim];
+        let center = [
+            from[0] - u[1] * t.signum() * rad,
+            from[1] + u[0] * t.signum() * rad,
+        ];
+        let start = (from[1] - center[1]).atan2(from[0] - center[0]);
+        // Cuerdas como movimientos reales, igual que los otros giros Rust.
+        // Respetar ademas la flecha y el paso angular de esos giros.
+        let step =
+            (4.0 * (r.turn.chord_error_mm / (2.0 * rad)).min(1.0).sqrt().asin()).min(PI / 18.0);
+        let n = 8.0_f64
+            .max((rad * angle / 0.12).ceil())
+            .max((angle / step).ceil());
+        if n.is_finite() && n < usize::MAX as f64 && n <= cap.saturating_sub(1) as f64 {
+            let n = n as usize;
+            let mut points = Vec::new();
+            push(&mut points, from)?;
+            for i in 1..=n {
+                check_cancel(cancel)?;
+                let a = start + t * (i as f64 / n as f64);
+                let p = if i == n {
+                    to
+                } else {
+                    [center[0] + rad * a.cos(), center[1] + rad * a.sin()]
+                };
+                push(&mut points, p)?;
+            }
+            // No cambiar la geometria original si una cuerda, el recorte o
+            // el limite axial no se pueden certificar.
+            if points.iter().flatten().all(|x| x.is_finite())
+                && length(a, from) > 1e-6
+                && length(to, c) > 1e-6
+                && points.windows(2).all(|w| length(w[0], w[1]) > 1e-6)
+                && certify(domain, a, from, s, budget, cancel)?
+                && path_certified(domain, &points, s, budget, cancel)?
+                && certify(domain, to, c, s, budget, cancel)?
+            {
+                return Ok(Some(LabFillet {
+                    points,
+                    radius: rad,
+                }));
+            }
+        }
+        rad *= 0.5;
+    }
+    Ok(None)
+}
+
+// No redondear el cierre a traves de una entrada o de otra fase. El primer
+// y el ultimo punto de cada polilinea se conservan en este paso.
+fn lab_round_polyline(
+    points: &mut Vec<XY>,
+    r: LabRounding,
+    cap: usize,
+    domain: &mut impl Domain,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<usize, String> {
+    if points.len() < 3 {
+        return Ok(0);
+    }
+    let mut out = Vec::new();
+    push(&mut out, points[0])?;
+    let mut edits = 0;
+    for i in 1..points.len() - 1 {
+        check_cancel(cancel)?;
+        let a = *out.last().unwrap();
+        let b = points[i];
+        let c = points[i + 1];
+        // Reservar sitio para el resto del recorrido sin redondear.
+        let remaining = points.len() - i - 1;
+        let available = cap.saturating_sub(out.len()).saturating_sub(remaining);
+        if let Some(arc) = lab_fillet(a, b, c, r, available, domain, s, budget, cancel)? {
+            for q in arc.points {
+                push(&mut out, q)?;
+            }
+            edits += 1;
+        } else {
+            push(&mut out, b)?;
+        }
+    }
+    push(&mut out, *points.last().unwrap())?;
+    if edits > 0 {
+        if out.len() > cap || !path_certified(domain, &out, s, budget, cancel)? {
+            return Ok(0);
+        }
+        *points = out;
+    }
+    Ok(edits)
+}
+
+// En el HTML el ataque lateral a Z final es una recta separada de entry.
+// En Rust vive en EntryPath. No redondear el descenso, rampa ni helice.
+fn lab_round_entry(
+    entry: &mut EntryPath,
+    points: &mut [XY],
+    r: LabRounding,
+    cap: usize,
+    domain: &mut impl Domain,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<usize, String> {
+    if entry.kind != EntryKind::Lateral
+        || entry.points.len().checked_sub(entry.level_start) != Some(2)
+        || points.len() < 2
+    {
+        return Ok(0);
+    }
+    let a = entry.points[entry.level_start];
+    let end = entry.points[entry.level_start + 1];
+    let b = [end[0], end[1]];
+    if b != points[0] || a[2] != end[2] {
+        return Err("Ataque lateral discontinuo al redondear".into());
+    }
+    let available = cap.saturating_sub(entry.points.len() - 1);
+    let Some(arc) = lab_fillet(
+        [a[0], a[1]],
+        b,
+        points[1],
+        r,
+        available,
+        domain,
+        s,
+        budget,
+        cancel,
+    )?
+    else {
+        return Ok(0);
+    };
+    let last = entry.points.len() - 1;
+    entry.points.pop();
+    entry.stop_at.retain(|&i| i < last);
+    for p in &arc.points {
+        push(&mut entry.points, [p[0], p[1], end[2]])?;
+    }
+    points[0] = *arc.points.last().unwrap();
+    Ok(1)
+}
+
+// Sustituir los dos quiebros de un enlace recto con parada por las mismas
+// transiciones tangentes de roundTentative. Si uno no se puede resolver,
+// conservar el enlace con parada original, sin etiquetarlo como tangente.
+fn lab_round_stopped(
+    previous: [XY; 2],
+    link: [XY; 2],
+    next: [XY; 2],
+    r: LabRounding,
+    cap: usize,
+    domain: &mut impl Domain,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<Option<TangentLink>, String> {
+    if previous[1] != link[0]
+        || link[1] != next[0]
+        || !positive(length(previous[0], previous[1]))
+        || !positive(length(link[0], link[1]))
+        || !positive(length(next[0], next[1]))
+    {
+        return Err("Enlace con parada discontinuo al redondear".into());
+    }
+    let mut points = Vec::new();
+    let mut radius = f64::INFINITY;
+    let mut arcs = 0;
+    for [a, b, c] in [[previous[0], link[0], link[1]], [link[0], link[1], next[1]]] {
+        if lab_angle(a, b, c).abs() <= 1e-9 {
+            push(&mut points, b)?;
+            continue;
+        }
+        let Some(fillet) = lab_fillet(
+            a,
+            b,
+            c,
+            r,
+            cap.saturating_sub(points.len()),
+            domain,
+            s,
+            budget,
+            cancel,
+        )?
+        else {
+            return Ok(None);
+        };
+        radius = radius.min(fillet.radius);
+        arcs += 1;
+        for p in fillet.points {
+            push(&mut points, p)?;
+        }
+    }
+    // Cada recorte sobre la recta del enlace es <=45%, por lo que queda
+    // longitud positiva entre los dos arcos. Certificar tambien ese tramo.
+    if arcs == 0 || points.len() > cap || !path_certified(domain, &points, s, budget, cancel)? {
+        return Ok(None);
+    }
+    let length_mm: f64 = points.windows(2).map(|w| length(w[0], w[1])).sum();
+    if !positive(length_mm) || length_mm > r.turn.max_link_length_mm {
+        return Ok(None);
+    }
+    Ok(Some(TangentLink {
+        points,
+        radius_mm: Some(radius),
+        arc_count: arcs,
+        length_mm,
+    }))
+}
+
+fn lab_round_tentative(
+    plan: &mut ComplementedLevel,
+    r: LabRounding,
+    domain: &mut LevelMaterial<'_, '_>,
+    s: Settings,
+    entry_limits: EntryLimits,
+    turn_limits: TurnLimits,
+    limits: ComplementLimits,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<usize, String> {
+    let mut edits = 0;
+    for p in &mut plan.main.passes {
+        check_cancel(cancel)?;
+        if let Some(e) = &mut p.entry {
+            edits += lab_round_entry(
+                e,
+                &mut p.points,
+                r,
+                entry_limits.max_points_per_entry,
+                domain,
+                s,
+                budget,
+                cancel,
+            )?;
+        }
+    }
+    for i in 0..plan.complementary.len() {
+        check_cancel(cancel)?;
+        // El enlace con parada solo existe en recuperacion sin contorno;
+        // por tanto ambos tramos usan la reserva original. No atravesar
+        // una transicion de offset o de fase de acabado.
+        let stopped = match &plan.complementary[i].access {
+            ComplementAccess::StoppedLink { points, .. } => Some(*points),
+            _ => None,
+        };
+        if let Some(link) = stopped {
+            let same_phase = if i == 0 {
+                plan.complementary[i].kind == ComplementKind::Recovery && !plan.contour_enabled
+            } else {
+                plan.complementary[i - 1].kind == plan.complementary[i].kind
+            };
+            if same_phase {
+                let previous = if i == 0 {
+                    plan.main.passes.last().map(|p| p.points)
+                } else {
+                    let p = &plan.complementary[i - 1].points;
+                    Some([p[p.len() - 2], p[p.len() - 1]])
+                };
+                let p = &plan.complementary[i].points;
+                if let Some(previous) = previous {
+                    if let Some(rounded) = lab_round_stopped(
+                        previous,
+                        link,
+                        [p[0], p[1]],
+                        r,
+                        turn_limits.max_points_per_link,
+                        domain,
+                        s,
+                        budget,
+                        cancel,
+                    )? {
+                        let from = rounded.points[0];
+                        let to = *rounded.points.last().unwrap();
+                        edits += rounded.arc_count;
+                        if i == 0 {
+                            plan.main.passes.last_mut().unwrap().points[1] = from;
+                        } else {
+                            *plan.complementary[i - 1].points.last_mut().unwrap() = from;
+                        }
+                        let p = &mut plan.complementary[i];
+                        p.points[0] = to;
+                        // No se conserva una prueba de vacio anterior: el
+                        // replay la obtiene de nuevo del material real.
+                        p.access = ComplementAccess::Link {
+                            link: rounded,
+                            nominal_clear: false,
+                        };
+                    }
+                }
+            }
+        }
+        let p = &mut plan.complementary[i];
+        let kind = p.kind;
+        let mut round = |m: &mut LevelMaterial<'_, '_>| -> Result<usize, String> {
+            let mut n = 0;
+            if let ComplementAccess::Entry(e) = &mut p.access {
+                n += lab_round_entry(
+                    e,
+                    &mut p.points,
+                    r,
+                    entry_limits.max_points_per_entry,
+                    m,
+                    s,
+                    budget,
+                    cancel,
+                )?;
+            }
+            n += lab_round_polyline(
+                &mut p.points,
+                r,
+                limits.max_points_per_path,
+                m,
+                s,
+                budget,
+                cancel,
+            )?;
+            Ok(n)
+        };
+        edits += match kind {
+            ComplementKind::Recovery => round(domain)?,
+            ComplementKind::Contour { radial_reserve_mm } => {
+                domain.with_radial_reserve(radial_reserve_mm, round)?
+            }
+        };
+    }
+    if edits > 0 {
+        // Recalcular paradas interiores reales y finales. Los accesos con
+        // parada que sobreviven mantienen sus dos paradas explicitas.
+        for i in 0..plan.complementary.len() {
+            check_cancel(cancel)?;
+            let connected = plan
+                .complementary
+                .get(i + 1)
+                .is_some_and(|p| !matches!(&p.access, ComplementAccess::Entry(_)));
+            let p = &mut plan.complementary[i];
+            p.stop_at = contour_stops(&p.points);
+            if connected {
+                p.stop_at.pop();
+            }
+        }
+    }
+    Ok(edits)
+}
+
+fn lab_replay_entry(
+    e: &EntryPath,
+    start: XY,
+    domain: &mut impl Domain,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<XY>>, String> {
+    let Some(first) = e.points.get(e.level_start) else {
+        return Err("Entrada sin nivel final al reevaluar".into());
+    };
+    if e.points.last().map(|p| [p[0], p[1]]) != Some(start) {
+        return Err("Entrada discontinua al reevaluar".into());
+    }
+    if !entry_certified(e, domain, s, budget, cancel)? {
+        return Ok(None);
+    }
+    // Una entrada lateral/aire debe seguir libre DESPUES de los cambios
+    // anteriores, no basta con que lo fuera en la trayectoria original.
+    if matches!(e.kind, EntryKind::Air | EntryKind::Lateral)
+        && !empty_at(domain, [first[0], first[1]], s, budget, cancel)?
+    {
+        return Ok(None);
+    }
+    let mut prefix = Vec::new();
+    for p in &e.points[e.level_start..] {
+        check_cancel(cancel)?;
+        push(&mut prefix, [p[0], p[1]])?;
+    }
+    Ok(Some(prefix))
+}
+fn lab_replay_link(
+    points: &[XY],
+    end: XY,
+    domain: &mut LevelMaterial<'_, '_>,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    if points.last() != Some(&end)
+        || points.first().copied() != domain.last_confirmed_motion().map(|p| p[1])
+    {
+        return Err("Enlace discontinuo al reevaluar".into());
+    }
+    // Tambien el enlace de un solo punto requiere certificacion.
+    if points.len() == 1 {
+        return certify(domain, end, end, s, budget, cancel);
+    }
+    path_certified(domain, points, s, budget, cancel)
+}
+
+fn lab_replay_complement(
+    p: &mut ComplementPath,
+    domain: &mut LevelMaterial<'_, '_>,
+    s: Settings,
+    target: f64,
+    attack_limit: f64,
+    limits: ComplementLimits,
+    turn_limits: TurnLimits,
+    counts: &mut ComplementCounts,
+    previews: &mut usize,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    if !path_certified(domain, &p.points, s, budget, cancel)? {
+        return Ok(false);
+    }
+    let end = p.points[0];
+    let (mut actual, start) = match &mut p.access {
+        ComplementAccess::Entry(e) => {
+            let Some(prefix) = lab_replay_entry(e, end, domain, s, budget, cancel)? else {
+                return Ok(false);
+            };
+            (prefix, PathStart::AssumeEntry)
+        }
+        access => {
+            let (points, nominal_clear, stopped): (&[XY], &mut bool, bool) = match access {
+                ComplementAccess::Link {
+                    link,
+                    nominal_clear,
+                } => (&link.points, nominal_clear, false),
+                ComplementAccess::StoppedLink {
+                    points,
+                    nominal_clear,
+                } => (points, nominal_clear, true),
+                ComplementAccess::Entry(_) => unreachable!(),
+            };
+            if !lab_replay_link(points, end, domain, s, budget, cancel)? {
+                return Ok(false);
+            }
+            let mut clear = true;
+            for w in points.windows(2) {
+                check_cancel(cancel)?;
+                if !domain.nominal_material_clear(w[0], w[1], cancel)? {
+                    clear = false;
+                    break;
+                }
+            }
+            if *previews >= limits.max_previews || *previews >= turn_limits.max_previews {
+                return Err("Presupuesto de reevaluacion de enlaces agotado".into());
+            }
+            *previews += 1;
+            let report = domain.preview_path(points, PathStart::Continue, cancel)?;
+            if clear && report.removed_estimate_mm2 > 0.0 {
+                return Err("Inconsistencia de vacio en reevaluacion".into());
+            }
+            if !clear && report.removed_estimate_mm2 > attack_limit {
+                return Ok(false);
+            }
+            *nominal_clear = clear;
+            if clear {
+                counts.void_links += 1;
+            } else {
+                counts.attack_links += 1;
+            }
+            if stopped {
+                counts.stopped_links += 1;
+            }
+            let mut prefix = Vec::new();
+            for &q in points {
+                push(&mut prefix, q)?;
+            }
+            (prefix, PathStart::Continue)
+        }
+    };
+    for &q in &p.points[1..] {
+        push(&mut actual, q)?;
+    }
+    let report = domain.commit_path(&actual, start, cancel)?;
+    p.metrics = metrics(&report, target, cancel)?;
+    Ok(true)
+}
+
+// replaySlice: reevaluar el recorrido COMPLETO, en el orden de ejecucion,
+// sobre una reticula nueva. El residual y la carga se vuelven a calcular;
+// no copiar la retirada del plan anterior ni retocar solamente el dibujo.
+fn lab_replay_slice(
+    plan: &mut ComplementedLevel,
+    domain: &mut LevelMaterial<'_, '_>,
+    s: Settings,
+    target: f64,
+    attack_limit: f64,
+    limits: ComplementLimits,
+    turn_limits: TurnLimits,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    if domain.areas() != plan.main.initial_material {
+        return Err("Material inicial distinto al reevaluar".into());
+    }
+    for p in &mut plan.main.passes {
+        check_cancel(cancel)?;
+        if !path_certified(domain, &p.points, s, budget, cancel)? {
+            return Ok(false);
+        }
+        let (mut actual, start) = match (&p.entry, &p.link_from_previous) {
+            (Some(e), None) => {
+                let Some(prefix) = lab_replay_entry(e, p.points[0], domain, s, budget, cancel)?
+                else {
+                    return Ok(false);
+                };
+                (prefix, PathStart::AssumeEntry)
+            }
+            (None, Some(link)) => {
+                if !lab_replay_link(&link.points, p.points[0], domain, s, budget, cancel)? {
+                    return Ok(false);
+                }
+                let mut prefix = Vec::new();
+                for &q in &link.points {
+                    push(&mut prefix, q)?;
+                }
+                (prefix, PathStart::Continue)
+            }
+            _ => return Err("Pasada sin acceso unico al reevaluar".into()),
+        };
+        push(&mut actual, p.points[1])?;
+        p.metrics = metrics(&domain.commit_path(&actual, start, cancel)?, target, cancel)?;
+    }
+    plan.main.remaining_at_level = domain.areas();
+    plan.counts.void_links = 0;
+    plan.counts.attack_links = 0;
+    plan.counts.stopped_links = 0;
+    let mut previews = 0;
+    let counts = &mut plan.counts;
+    for p in &mut plan.complementary {
+        check_cancel(cancel)?;
+        let kind = p.kind;
+        let mut replay = |m: &mut LevelMaterial<'_, '_>| {
+            lab_replay_complement(
+                p,
+                m,
+                s,
+                target,
+                attack_limit,
+                limits,
+                turn_limits,
+                &mut *counts,
+                &mut previews,
+                budget,
+                cancel,
+            )
+        };
+        let valid = match kind {
+            ComplementKind::Recovery => replay(domain)?,
+            ComplementKind::Contour { radial_reserve_mm } => {
+                domain.with_radial_reserve(radial_reserve_mm, replay)?
+            }
+        };
+        if !valid {
+            return Ok(false);
+        }
+    }
+    plan.remaining = domain.areas();
+    plan.after_recovery = plan.remaining;
+    plan.residual = domain.residual_breakdown(limits.max_residual_samples, cancel)?;
+    plan.rounding_replay_previews = previews;
+    check_cancel(cancel)?;
+    Ok(true)
+}
+
 const LAB_CANDIDATES: [(bool, f64, bool); 6] = [
     (false, 1.0, false),
     (true, 1.0, false),
@@ -1837,13 +2438,20 @@ struct LabScore {
     reduced: bool,
 }
 impl LabScore {
-    fn entry(&mut self, e: &EntryPath) {
+    fn entry(&mut self, e: &EntryPath, cancel: &AtomicBool) -> Result<(), String> {
         if let (Some(last), Some(first)) = (self.last, e.points.first()) {
             self.travel += (last[1][0] - first[0]).hypot(last[1][1] - first[1]);
         }
         self.last = None;
         self.entries += 1;
         self.reduced = false;
+        // El ataque lateral a Z final cuenta como corte, no como descenso.
+        if e.kind == EntryKind::Lateral {
+            for w in e.points[e.level_start..].windows(2) {
+                self.path(&[[w[0][0], w[0][1]], [w[1][0], w[1][1]]], cancel)?;
+            }
+        }
+        Ok(())
     }
     fn path(&mut self, points: &[XY], cancel: &AtomicBool) -> Result<(), String> {
         for w in points.windows(2) {
@@ -1881,7 +2489,7 @@ fn lab_rank(plan: &ComplementedLevel, axial: f64, cancel: &AtomicBool) -> Result
     for p in &plan.main.passes {
         check_cancel(cancel)?;
         if let Some(e) = &p.entry {
-            score.entry(e);
+            score.entry(e, cancel)?;
         }
         if let Some(l) = &p.link_from_previous {
             score.path(&l.points, cancel)?;
@@ -1892,7 +2500,7 @@ fn lab_rank(plan: &ComplementedLevel, axial: f64, cancel: &AtomicBool) -> Result
     for p in &plan.complementary {
         check_cancel(cancel)?;
         match &p.access {
-            ComplementAccess::Entry(e) => score.entry(e),
+            ComplementAccess::Entry(e) => score.entry(e, cancel)?,
             ComplementAccess::Link { link, .. } => score.path(&link.points, cancel)?,
             ComplementAccess::StoppedLink { points, .. } => score.path(points, cancel)?,
         }
@@ -2157,7 +2765,7 @@ impl LevelGeometry<'_> {
         let remaining = domain.areas();
         let residual = domain.residual_breakdown(limits.max_residual_samples, cancel)?;
         check_cancel(cancel)?;
-        Ok(ComplementedLevel {
+        let original = ComplementedLevel {
             main,
             complementary,
             after_recovery,
@@ -2169,7 +2777,74 @@ impl LevelGeometry<'_> {
             contour_enabled: params.contour,
             recovery_uncertified_intervals,
             selected_lab_candidate: index,
-        })
+            rounding_edits: 0,
+            rounding_scale: 0.0,
+            rounding_replay_queries: 0,
+            rounding_replay_previews: 0,
+        };
+        // El dominio anterior se descarta: ninguna celda barrida por el
+        // recorrido sin redondear puede servir de evidencia en el replay.
+        drop(domain);
+        let Some(pitch) = graph.pitch_mm else {
+            return Ok(original);
+        };
+        let original_rank = lab_rank(&original, entry_params.max_axial_mm, cancel)?;
+        // chooseSlice original: probar escala 1 y, si hubo ediciones pero
+        // no se acepta, escala 0.5. No volver a planificar las seis rutas.
+        for scale in [1.0, 0.5] {
+            check_cancel(cancel)?;
+            let mut candidate = original.clone();
+            let mut fresh = self.level_material(material_params, material_limits, cancel)?;
+            let mut replay_budget = Budget::default();
+            let r = LabRounding {
+                pitch,
+                scale,
+                turn: turn_params,
+            };
+            let edits = lab_round_tentative(
+                &mut candidate,
+                r,
+                &mut fresh,
+                s,
+                entry_limits,
+                turn_limits,
+                limits,
+                &mut replay_budget,
+                cancel,
+            )?;
+            if edits == 0 {
+                // Como el HTML: sin ediciones a escala completa no hace
+                // falta reevaluar una segunda variante.
+                break;
+            }
+            if !lab_replay_slice(
+                &mut candidate,
+                &mut fresh,
+                s,
+                target,
+                attack_area_limit,
+                limits,
+                turn_limits,
+                &mut replay_budget,
+                cancel,
+            )? {
+                continue;
+            }
+            candidate.rounding_edits = edits;
+            candidate.rounding_scale = scale;
+            candidate.rounding_replay_queries = replay_budget.queries;
+            let rank = lab_rank(&candidate, entry_params.max_axial_mm, cancel)?;
+            // La cobertura nominal total tampoco puede empeorar (incluye
+            // las bandas de reserva). No se exige igualdad de conjuntos de
+            // celdas; se conserva siempre la certificacion de cada barrido.
+            if candidate.remaining.estimate_mm2 <= original.remaining.estimate_mm2 + 1e-7
+                && (lab_better(&rank, &original_rank)
+                    || (scale == 1.0 && !lab_better(&original_rank, &rank)))
+            {
+                return Ok(candidate);
+            }
+        }
+        Ok(original)
     }
 }
 
@@ -2434,6 +3109,177 @@ mod tests {
             Ok(self.report(self.area))
         }
     }
+    #[test]
+    fn rough_z_contours_lab_fillet_arbitrary_angle_and_limits() {
+        let cancel = AtomicBool::new(false);
+        let mut o = Oracle {
+            area: 10.0,
+            blocked: false,
+            reject_entry: false,
+            previews: 0,
+            commits: 0,
+        };
+        let r = LabRounding {
+            pitch: 2.4,
+            scale: 1.0,
+            turn: TurnParameters {
+                min_radius_mm: 0.5,
+                chord_error_mm: 0.01,
+                max_link_length_mm: 50.0,
+            },
+        };
+        let mut budget = Budget::default();
+        let b = [4.0, 0.0];
+        let theta = 75.0_f64.to_radians();
+        let c = [b[0] + 4.0 * theta.cos(), b[1] + 4.0 * theta.sin()];
+        let arc = lab_fillet(
+            [0.0, 0.0],
+            b,
+            c,
+            r,
+            100,
+            &mut o,
+            settings(),
+            &mut budget,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        assert!((arc.radius - 1.2).abs() < 1e-12);
+        let from = arc.points[0];
+        let to = *arc.points.last().unwrap();
+        let trim = 1.2 * (theta / 2.0).tan();
+        assert!((from[0] - (4.0 - trim)).abs() < 1e-12 && from[1] == 0.0);
+        assert!(length(to, [b[0] + trim * theta.cos(), b[1] + trim * theta.sin()]) < 1e-12);
+        let center = [from[0], 1.2];
+        for w in arc.points.windows(2) {
+            let mid = [(w[0][0] + w[1][0]) * 0.5, (w[0][1] + w[1][1]) * 0.5];
+            assert!(1.2 - length(mid, center) <= r.turn.chord_error_mm + 1e-12);
+        }
+        assert!(
+            lab_fillet(
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                r,
+                100,
+                &mut o,
+                settings(),
+                &mut budget,
+                &cancel
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            lab_fillet(
+                [0.0, 0.0],
+                b,
+                c,
+                r,
+                2,
+                &mut o,
+                settings(),
+                &mut budget,
+                &cancel
+            )
+            .unwrap()
+            .is_none()
+        );
+        o.blocked = true;
+        assert!(
+            lab_fillet(
+                [0.0, 0.0],
+                b,
+                c,
+                r,
+                100,
+                &mut o,
+                settings(),
+                &mut budget,
+                &cancel
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(o.commits, 0);
+    }
+    #[test]
+    fn rough_z_contours_lab_round_stopped_preserves_tangent_and_radius() {
+        let cancel = AtomicBool::new(false);
+        let mut o = Oracle {
+            area: 10.0,
+            blocked: false,
+            reject_entry: false,
+            previews: 0,
+            commits: 0,
+        };
+        let r = LabRounding {
+            pitch: 2.4,
+            scale: 1.0,
+            turn: TurnParameters {
+                min_radius_mm: 0.5,
+                chord_error_mm: 0.01,
+                max_link_length_mm: 50.0,
+            },
+        };
+        let mut budget = Budget::default();
+        let previous = [[0.0, 0.0], [4.0, 0.0]];
+        let link = [[4.0, 0.0], [4.0, 4.0]];
+        let next = [[4.0, 4.0], [0.0, 4.0]];
+        let rounded = lab_round_stopped(
+            previous,
+            link,
+            next,
+            r,
+            100,
+            &mut o,
+            settings(),
+            &mut budget,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rounded.arc_count, 2);
+        assert_eq!(rounded.radius_mm, Some(1.2));
+        assert!(length(rounded.points[0], [2.8, 0.0]) < 1e-12);
+        assert!(length(*rounded.points.last().unwrap(), [2.8, 4.0]) < 1e-12);
+        let mut full = vec![previous[0]];
+        full.extend_from_slice(&rounded.points);
+        full.push(next[1]);
+        assert!(
+            full.windows(3)
+                .all(|w| lab_angle(w[0], w[1], w[2]).abs() <= std::f64::consts::PI / 18.0 + 1e-8)
+        );
+        assert_eq!(o.commits, 0);
+    }
+    #[test]
+    fn rough_z_contours_lab_replay_rejects_lateral_without_clear_evidence() {
+        let cancel = AtomicBool::new(false);
+        let mut o = Oracle {
+            area: 10.0,
+            blocked: false,
+            reject_entry: false,
+            previews: 0,
+            commits: 0,
+        };
+        let e = EntryPath {
+            kind: EntryKind::Lateral,
+            points: vec![[0.0, 0.0, 12.0], [0.0, 0.0, 4.0], [4.0, 0.0, 4.0]],
+            stop_at: vec![1],
+            level_start: 1,
+        };
+        let mut budget = Budget::default();
+        // Oracle devuelve PossibleCut sin evidencia de vacio. No se puede
+        // reutilizar una entrada que era libre en el plan sin redondear.
+        assert!(
+            lab_replay_entry(&e, [4.0, 0.0], &mut o, settings(), &mut budget, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(o.commits, 0);
+    }
+
     #[test]
     fn rough_z_contours_reject_entry_without_retiring_and_skip_repeated_sweep() {
         let c = AtomicBool::new(false);

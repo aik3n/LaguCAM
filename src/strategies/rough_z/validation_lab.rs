@@ -353,6 +353,16 @@ impl Audit {
         // Disco final de la entrada, incluso cuando todo el descenso es vertical.
         self.sweeps.push((end, end));
     }
+    fn lateral_angles(&mut self, e: &EntryPath, next: XY) {
+        if e.kind == super::entries::EntryKind::Lateral && e.level_start < e.points.len() {
+            let mut points: Vec<XY> = e.points[e.level_start..]
+                .iter()
+                .map(|p| [p[0], p[1]])
+                .collect();
+            points.push(next);
+            self.angles(&points);
+        }
+    }
     fn metric(&mut self, m: PassMetrics) {
         self.peak = self.peak.max(m.peak_load_ratio);
         self.above += m.above_target_mm;
@@ -394,7 +404,10 @@ fn audit(plan: &ComplementedLevel, c: Case, model: &[Polygon], obs: &[Polygon]) 
     let mut previous_pass: Option<[XY; 2]> = None;
     for p in &plan.main.passes {
         match (&p.entry, &p.link_from_previous) {
-            (Some(e), None) => a.entry(e, p.points[0], c, model, obs),
+            (Some(e), None) => {
+                a.entry(e, p.points[0], c, model, obs);
+                a.lateral_angles(e, p.points[1]);
+            }
             (None, Some(l)) => {
                 if l.points.first().copied() != a.previous || l.points.last() != Some(&p.points[0])
                 {
@@ -446,7 +459,10 @@ fn audit(plan: &ComplementedLevel, c: Case, model: &[Polygon], obs: &[Polygon]) 
             ),
         };
         match &p.access {
-            ComplementAccess::Entry(e) => a.entry(e, p.points[0], rc, model, obs),
+            ComplementAccess::Entry(e) => {
+                a.entry(e, p.points[0], rc, model, obs);
+                a.lateral_angles(e, p.points[1]);
+            }
             ComplementAccess::StoppedLink {
                 points,
                 nominal_clear,
@@ -858,6 +874,10 @@ fn run(f: &Fixture, c: Case, dir: &Path, index: usize) -> Result<(Value, String)
     report["entry_modes"] = json!(&a.entry_modes);
     report["lab_candidates_evaluated"] = json!(6);
     report["selected_lab_candidate"] = json!(plan.selected_lab_candidate);
+    report["rounding_edits"] = json!(plan.rounding_edits);
+    report["rounding_scale"] = json!(plan.rounding_scale);
+    report["rounding_replay_queries"] = json!(plan.rounding_replay_queries);
+    report["rounding_replay_previews"] = json!(plan.rounding_replay_previews);
     report["complement_counts"]["marginal_recovery"] = json!(counts.marginal_recovery);
     report["complement_counts"]["link_previews"] = json!(counts.link_previews);
     report["complement_counts"]["void_links"] = json!(counts.void_links);
