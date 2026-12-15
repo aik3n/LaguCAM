@@ -930,7 +930,7 @@ impl Operation {
             OperationKind::RoughZ(p) => {
                 let _ = writeln!(
                     text,
-                    "Estrategia: Desbaste Z experimental\nPaso lateral: {} %\nPaso axial: {}\nEjecucion aun no integrada",
+                    "Estrategia: Desbaste Z experimental\nPaso lateral: {} %\nPaso axial: {}\nExportacion NC deshabilitada",
                     p.max_step_percent,
                     length(p.max_axial_mm)
                 );

@@ -166,11 +166,15 @@ pub fn operation_commands(
     };
     let op = project.operations.items.get(index)?;
     let configured = matches!(op.kind, OperationKind::ParallelTest(_));
+    let rough_z = matches!(op.kind, OperationKind::RoughZ(_));
     let mut command = None;
     ui.separator();
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(configured, egui::Button::new("Calcular trayectoria"))
+            .add_enabled(
+                configured || rough_z,
+                egui::Button::new("Calcular trayectoria"),
+            )
             .clicked()
         {
             command = Some(OperationCommand::Calculate(index));
@@ -191,8 +195,8 @@ pub fn operation_commands(
             command = Some(OperationCommand::Simulate(index));
         }
     });
-    if matches!(op.kind, OperationKind::RoughZ(_)) {
-        ui.small("Desbaste Z experimental: ejecucion aun no integrada.");
+    if rough_z {
+        ui.small("Desbaste Z experimental: exportacion NC deshabilitada.");
     } else if !configured {
         ui.small("Define primero una estrategia en el editor de la operacion.");
     }

@@ -32,10 +32,6 @@ pub(crate) struct CamResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NcExportPolicy {
     Allowed,
-    #[allow(
-        dead_code,
-        reason = "Reservado a estrategias experimentales; cubierto por pruebas"
-    )]
     SimulationOnly,
 }
 

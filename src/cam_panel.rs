@@ -123,10 +123,31 @@ impl CamPanel {
             .first()
             .map(|issue| format!(" Detalle: {}", issue.detail))
             .unwrap_or_default();
-        let details = outcome
-            .details
-            .parallel()
-            .expect("Resultado de estrategia soportada");
+        if let StrategyResultDetails::RoughZ(details) = &outcome.details {
+            let message = format!(
+                "Desbaste Z: {} niveles, {} pasadas, {} complementos, {} movimientos; traslados locales {}, globales {}. Z final={:.3}, despeje Z={:.3}. Validacion: {}. Solo simulacion.{}",
+                details.levels,
+                details.main_passes,
+                details.complements,
+                outcome.linked.moves.len(),
+                details.raised_transfers,
+                details.global_transfers,
+                outcome.linked.reference_z,
+                outcome.linked.clearance_z,
+                validation_label(&outcome.validation),
+                first_issue,
+            );
+            if self.report_group_pending {
+                self.last_reports.clear();
+                self.report_group_pending = false;
+            }
+            self.operation_report = None;
+            self.report_open = show_report && !self.last_reports.is_empty();
+            self.report_copied = false;
+            cam.set_message(message);
+            return;
+        }
+        let details = outcome.details.parallel().expect("Resultado paralelo");
         let message = format!(
             "{} pasadas, {} puntos por pasada, {} contactos. {}. Aproximacion Z={:.3}, despeje Z={:.3}. Validacion: {}.{}",
             details.lines_count,
@@ -198,6 +219,9 @@ impl CamPanel {
                     .cloned()
                     .ok_or("No hay resumen para esta operacion")?,
             ),
+            StrategyResultDetails::RoughZ(_) => {
+                return Err("El informe detallado del desbaste Z aun no esta disponible".into());
+            }
         };
         let first_issue = outcome
             .validation
@@ -477,9 +501,13 @@ impl CamPanel {
             rect.left_top() + egui::vec2(12.0, 64.0),
             egui::Align2::LEFT_TOP,
             format!(
-                "PARALELO TEST · {} operaciones · G0 AZUL · aproximacion/corte/retirada ROJO{} · NO ejecutar",
+                "CAM · {} operaciones · G0 AZUL · movimientos controlados ROJO{} · NO ejecutar",
                 results.len(),
-                if show_planner_links { " · enlaces VERDES" } else { "" }
+                if show_planner_links {
+                    " · enlaces VERDES"
+                } else {
+                    ""
+                }
             ),
             egui::FontId::monospace(12.0),
             egui::Color32::WHITE,

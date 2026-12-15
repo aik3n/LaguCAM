@@ -37,7 +37,7 @@ pub(super) struct RoughZPhysicalInputs {
 }
 
 impl RoughZPhysicalInputs {
-    /// Resolver datos del proyecto sin depender de un OperationKind aun no registrado.
+    /// Resolver los datos fisicos de la operacion sin modificar el proyecto.
     /// Esta comprobacion de la fuente no sustituye la procedencia CAM ni la
     /// comprobacion de identidad durante y despues del futuro trabajo cancelable.
     pub(super) fn resolve(

@@ -1,6 +1,5 @@
 //! Parametros de operacion y procedencia especifica del desbaste Z.
 //! No contiene geometria efectiva, datos de montaje ni politicas de otras estrategias.
-#[cfg(test)]
 use super::rough_z_geometry::contours::FeedParameters;
 use cam_libre_visor::cam_contract::CuttingConditions;
 use serde::{Deserialize, Serialize};
@@ -186,7 +185,6 @@ impl RoughZCalculationInputs {
     }
 
     /// Mismo tipo que consume el nucleo, sin introducir valores por defecto.
-    #[cfg(test)]
     pub(crate) fn feed_parameters(self) -> FeedParameters {
         FeedParameters {
             nominal_mm_min: self.nominal_feed_mm_min,

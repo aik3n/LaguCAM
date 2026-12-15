@@ -15,7 +15,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
 }
 
 /// Solo acepta el resultado multinivel completo con corte. La politica
-/// SimulationOnly debera asignarse al publicar el futuro resultado CAM.
+/// SimulationOnly se asigna en el adaptador de ejecucion CAM.
 /// floor_z y clearance_z proceden de las entradas fisicas ya resueltas.
 /// No existe un plano de aproximacion local unico: approach_z = clearance_z.
 /// pass_index identifica el nivel (no una pasada individual del raster).

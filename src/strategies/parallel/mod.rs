@@ -307,7 +307,9 @@ fn compute_with_workers_cached(
         format!("{cache_diagnostics}\n{engine_diagnostics}\n{contact_diagnostics}"),
     )?;
     eprintln!("{}", calculation_report.perf_text());
-    let StrategyResultDetails::Parallel(details) = &mut outcome.details;
+    let StrategyResultDetails::Parallel(details) = &mut outcome.details else {
+        return Err("Resultado inesperado del adaptador paralelo".into());
+    };
     details.calculation_report = Some(calculation_report);
     Ok(outcome)
 }
@@ -490,7 +492,9 @@ fn compute_zgrid(
         diagnostics,
     )?;
     eprintln!("{}", calculation_report.perf_text());
-    let StrategyResultDetails::Parallel(details) = &mut outcome.details;
+    let StrategyResultDetails::Parallel(details) = &mut outcome.details else {
+        return Err("Resultado inesperado del adaptador paralelo".into());
+    };
     details.calculation_report = Some(calculation_report);
     Ok(outcome)
 }

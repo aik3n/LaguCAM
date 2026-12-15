@@ -584,7 +584,7 @@ impl OperationEditor {
                                         ui, p, units, running, cam.geometry_step_mm(),
                                     ),
                                     OperationKind::RoughZ(_) => {
-                                        ui.small("Desbaste Z registrado. Editor y ejecucion especificos aun no integrados.");
+                                        ui.small("Desbaste Z registrado. Editor especifico aun no integrado.");
                                     }
                                     OperationKind::Placeholder => {
                                         ui.small("Selecciona una estrategia para acceder a sus parametros.");
@@ -658,7 +658,7 @@ impl OperationEditor {
                         ui, p, draft.area.parallel_xy(project).ok().flatten(), project, draft.tool_id.as_deref(), tool_library, cam, validation.is_ok() && area_support.is_ok(),
                     ),
                     OperationKind::RoughZ(_) => {
-                        ui.small("Desbaste Z: calculo y exportacion no disponibles en esta revision.");
+                        ui.small("Desbaste Z experimental: exportacion NC deshabilitada.");
                     }
                     OperationKind::Placeholder => {
                         if validation.is_ok() {

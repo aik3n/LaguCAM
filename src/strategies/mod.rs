@@ -1,16 +1,17 @@
 //! Estrategias CAM incorporadas.
 pub(crate) mod parallel;
 
-// Los parametros y el dominio ya se usan en registro y procedencia.
-// El nucleo sigue aislado hasta conectar la ejecucion CAM.
+// Adaptadores de la aplicacion alrededor del nucleo Z independiente.
 #[path = "rough_z/domain.rs"]
 pub(crate) mod rough_z_domain;
-#[cfg(test)]
 #[path = "rough_z/geometry.rs"]
 mod rough_z_geometry;
+#[path = "rough_z/job.rs"]
+mod rough_z_job;
+#[path = "rough_z/neutral.rs"]
+mod rough_z_neutral;
 #[path = "rough_z/params.rs"]
 pub(crate) mod rough_z_params;
-#[cfg(all(test, windows))]
 #[path = "rough_z/physical.rs"]
 mod rough_z_physical;
 
@@ -57,7 +58,9 @@ pub(crate) fn calculate_operation(
     let params = match &operation.kind {
         OperationKind::ParallelTest(params) => *params,
         OperationKind::Placeholder => return Err("Selecciona primero una estrategia".into()),
-        OperationKind::RoughZ(_) => return Err("Desbaste Z: ejecucion CAM aun no integrada".into()),
+        OperationKind::RoughZ(_) => {
+            return rough_z_job::start(cam, index, project, stl_path, tool_library, ctx);
+        }
     };
     let area = operation.area;
     operation
@@ -195,12 +198,14 @@ mod material_requirement_tests {
 #[derive(Debug)]
 pub(crate) enum StrategyResultDetails {
     Parallel(parallel::result::ParallelResultDetails),
+    RoughZ(rough_z_job::RoughZResultDetails),
 }
 
 impl StrategyResultDetails {
     pub(crate) fn parallel(&self) -> Option<&parallel::result::ParallelResultDetails> {
         match self {
             Self::Parallel(details) => Some(details),
+            Self::RoughZ(_) => None,
         }
     }
 }
