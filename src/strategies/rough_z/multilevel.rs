@@ -1140,6 +1140,327 @@ mod tests {
         assert!(!next.axial_clear_region([4.0, 5.0], 0.0, -1.0, &c).unwrap());
         assert!(budget.cells > 0);
     }
+    // Tres escenarios acotados, sin reutilizar las consultas del planificador
+    // en la auditoria de movimientos. Solo el acceso STL real exige Windows.
+    #[cfg(windows)]
+    mod functional {
+        use super::*;
+        use std::{io::Write, path::PathBuf};
+
+        type Box3 = [[f32; 3]; 2];
+        const BASE: Box3 = [[0.0, 0.0, -4.0], [8.0, 6.0, -3.0]];
+
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        fn stl(boxes: &[Box3]) -> Temp {
+            let tmp = Temp(std::env::temp_dir().join(format!(
+                "lagucam-layered-functional-{}.stl",
+                uuid::Uuid::new_v4()
+            )));
+            let mut f = std::fs::File::create(&tmp.0).unwrap();
+            f.write_all(&[0_u8; 80]).unwrap();
+            f.write_all(&(12 * boxes.len() as u32).to_le_bytes())
+                .unwrap();
+            for &[a, b] in boxes {
+                let vertices = [
+                    [a[0], a[1], a[2]],
+                    [b[0], a[1], a[2]],
+                    [b[0], b[1], a[2]],
+                    [a[0], b[1], a[2]],
+                    [a[0], a[1], b[2]],
+                    [b[0], a[1], b[2]],
+                    [b[0], b[1], b[2]],
+                    [a[0], b[1], b[2]],
+                ];
+                for face in [
+                    [0, 2, 1],
+                    [0, 3, 2],
+                    [4, 5, 6],
+                    [4, 6, 7],
+                    [0, 1, 5],
+                    [0, 5, 4],
+                    [1, 2, 6],
+                    [1, 6, 5],
+                    [2, 3, 7],
+                    [2, 7, 6],
+                    [3, 0, 4],
+                    [3, 4, 7],
+                ] {
+                    f.write_all(&[0_u8; 12]).unwrap();
+                    for i in face {
+                        for v in vertices[i] {
+                            f.write_all(&v.to_le_bytes()).unwrap();
+                        }
+                    }
+                    f.write_all(&[0_u8; 2]).unwrap();
+                }
+            }
+            tmp
+        }
+        // Auditoria geometrica independiente: distancia punto-segmento
+        // por proyeccion escalar, sin Capsule ni consultas ContactSolver.
+        fn distance(p: XY, a: XY, b: XY) -> f64 {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let l2 = d[0] * d[0] + d[1] * d[1];
+            let t = if l2 == 0.0 {
+                0.0
+            } else {
+                (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l2).clamp(0.0, 1.0)
+            };
+            (p[0] - a[0] - d[0] * t).hypot(p[1] - a[1] - d[1] * t)
+        }
+        fn audit(r: &LayeredPlan, boxes: &[Box3], initial: impl Fn(XY) -> f64) {
+            const EPS: f64 = 1e-7;
+            let [nx, ny] = r.height_cells;
+            assert!(nx > 0 && ny > 0);
+            assert_eq!(r.upper_z_mm.len(), nx * ny);
+            let points: Vec<XY> = (0..ny)
+                .flat_map(|y| {
+                    (0..nx).map(move |x| {
+                        [
+                            8.0 * (x as f64 + 0.5) / nx as f64,
+                            6.0 * (y as f64 + 0.5) / ny as f64,
+                        ]
+                    })
+                })
+                .collect();
+            let mut height: Vec<f64> = points.iter().map(|&q| initial(q)).collect();
+            let mut previous = 0.0;
+            let mut begin = 0;
+            for layer in &r.layers {
+                assert_eq!(layer.moves.start, begin);
+                assert!(layer.moves.end <= r.moves.len());
+                assert!(layer.z_mm < previous && previous - layer.z_mm <= 1.0 + EPS);
+                assert!((layer.step_mm - (previous - layer.z_mm)).abs() <= EPS);
+                let prior = height.clone();
+                for m in &r.moves[layer.moves.clone()] {
+                    let a = xy(m.from_mm);
+                    let b = xy(m.to_mm);
+                    let low = m.from_mm[2].min(m.to_mm[2]);
+                    assert!(m.from_mm.into_iter().chain(m.to_mm).all(f64::is_finite));
+                    assert!(positive(m.feed_mm_min));
+                    assert!(low >= layer.z_mm - EPS);
+                    match m.kind {
+                        MoveKind::Cut => {
+                            assert!(m.from_mm[2] == layer.z_mm && m.to_mm[2] == layer.z_mm)
+                        }
+                        MoveKind::Entry => assert!(m.to_mm[2] <= m.from_mm[2]),
+                        MoveKind::Lift => assert!(a == b && m.to_mm[2] >= m.from_mm[2]),
+                        MoveKind::Traverse => assert_eq!(m.from_mm[2], m.to_mm[2]),
+                    }
+                    // Muestreo 3D del cilindro nominal frente a cajas analiticas.
+                    let len = (b[0] - a[0])
+                        .hypot(b[1] - a[1])
+                        .hypot(m.to_mm[2] - m.from_mm[2]);
+                    let n = (len / 0.05).ceil().max(1.0) as usize;
+                    for j in 0..=n {
+                        let t = j as f64 / n as f64;
+                        let q: XYZ =
+                            std::array::from_fn(|i| m.from_mm[i] + (m.to_mm[i] - m.from_mm[i]) * t);
+                        for &[lo, hi] in boxes {
+                            let d = [0, 1].map(|i| {
+                                (f64::from(lo[i]) - q[i])
+                                    .max(q[i] - f64::from(hi[i]))
+                                    .max(0.0)
+                            });
+                            assert!(
+                                q[2] >= f64::from(hi[2]) - EPS || d[0].hypot(d[1]) >= 1.0 - EPS,
+                                "Interferencia muestreada: Z={} punto={q:?}",
+                                layer.z_mm
+                            );
+                        }
+                    }
+                    for (k, &q) in points.iter().enumerate() {
+                        if distance(q, a, b) >= 1.0 - EPS {
+                            continue;
+                        }
+                        match m.kind {
+                            MoveKind::Cut | MoveKind::Entry => {
+                                assert!(
+                                    prior[k] <= layer.z_mm + 1.0 + EPS || prior[k] <= low + EPS,
+                                    "Exceso axial muestreado: Z={} XY={q:?} material={}",
+                                    layer.z_mm,
+                                    prior[k]
+                                );
+                                if m.kind == MoveKind::Cut
+                                    || (m.to_mm[2] == layer.z_mm && distance(q, b, b) < 1.0 - EPS)
+                                {
+                                    height[k] = height[k].min(layer.z_mm);
+                                }
+                            }
+                            MoveKind::Lift | MoveKind::Traverse => {
+                                assert!(
+                                    height[k] <= low + EPS,
+                                    "Traslado sobre material: XY={q:?} Z={low} altura={}",
+                                    height[k]
+                                );
+                            }
+                        }
+                    }
+                }
+                begin = layer.moves.end;
+                previous = layer.z_mm;
+            }
+            assert_eq!(begin, r.moves.len());
+            assert!(r.moves.windows(2).all(|w| w[0].to_mm == w[1].from_mm));
+            if let Some(first) = r.moves.first() {
+                assert_eq!(Some(first.from_mm), r.start_mm);
+                assert_eq!(first.from_mm[2], 5.0);
+                assert_eq!(r.moves.last().unwrap().to_mm[2], 5.0);
+                assert!(r.moves.last().unwrap().stop_after);
+            } else {
+                assert!(r.start_mm.is_none());
+            }
+            // Una cota superior publicada nunca puede declarar libre un
+            // centro que el barrido independiente conserva ocupado.
+            for (k, &h) in r.upper_z_mm.iter().enumerate() {
+                assert!(
+                    h >= height[k] - EPS && h <= initial(points[k]) + EPS,
+                    "Altura conservadora incoherente: XY={:?} publicada={h} muestreada={}",
+                    points[k],
+                    height[k]
+                );
+            }
+        }
+        fn run(
+            name: &str,
+            boxes: &[Box3],
+            material: MaterialInput<'_>,
+            p: LayerParameters,
+        ) -> LayeredPlan {
+            let tmp = stl(boxes);
+            let cancel = AtomicBool::new(false);
+            let start = std::time::Instant::now();
+            let r = plan_layered(
+                &tmp.0,
+                GeometryAffine {
+                    columns: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    offset: [0.0; 3],
+                },
+                inputs(material),
+                ContactEngineLimits {
+                    max_triangles: 1024,
+                    max_accounted_bytes: 32 * 1024 * 1024,
+                    cache_bytes: 1024 * 1024,
+                },
+                p,
+                limits(),
+                &cancel,
+            )
+            .unwrap();
+            println!(
+                "{name}: estado={:?}, niveles={}, movimientos={}, traslados locales={}, globales={}, calculo={:.3}s",
+                r.status,
+                r.layers.len(),
+                r.moves.len(),
+                r.raised_transfers,
+                r.global_transfers,
+                start.elapsed().as_secs_f64()
+            );
+            for l in &r.layers {
+                println!(
+                    "Z={} paso={} pasadas={} complementos={} aplazadas={} sin entrada={} residual={:.3} mm2",
+                    l.z_mm,
+                    l.step_mm,
+                    l.main_passes,
+                    l.complements,
+                    l.deferred,
+                    l.entry_not_found,
+                    l.residual.unresolved_estimate_mm2
+                );
+            }
+            r
+        }
+        #[test]
+        fn rough_z_multilevel_functional_terrace() {
+            let boxes = [
+                BASE,
+                [[0.0, 0.0, -3.0], [2.0, 6.0, -0.5]],
+                [[2.0, 0.0, -3.0], [4.0, 6.0, -1.5]],
+            ];
+            let mut p = parameters();
+            p.passes.axis = PassAxis::Y;
+            let r = run("Terraza", &boxes, MaterialInput::Original, p);
+            audit(&r, &boxes, |_| 0.0);
+            assert_eq!(
+                r.layers.iter().map(|l| l.z_mm).collect::<Vec<_>>(),
+                vec![-1.0, -2.0]
+            );
+            assert!(!matches!(r.status, LayerStatus::Blocked { .. }));
+            assert!(
+                r.moves
+                    .iter()
+                    .any(|m| m.kind == MoveKind::Cut && m.to_mm[2] == -2.0 && m.to_mm[0] > 5.0)
+            );
+            let [nx, ny] = r.height_cells;
+            for y in 0..ny {
+                for x in 0..nx {
+                    let q = 8.0 * (x as f64 + 0.5) / nx as f64;
+                    let h = r.upper_z_mm[y * nx + x];
+                    if q < 2.0 {
+                        assert_eq!(h, 0.0);
+                    } else if q < 4.0 {
+                        assert!(h >= -1.0);
+                    }
+                }
+            }
+        }
+        #[test]
+        fn rough_z_multilevel_functional_irregular() {
+            let p = parameters();
+            let r = run(
+                "Bruto irregular",
+                &[BASE],
+                MaterialInput::UpperHeightCells {
+                    cells: [2, 1],
+                    upper_z: &[0.0, -1.0],
+                },
+                p,
+            );
+            audit(&r, &[BASE], |q| if q[0] < 4.0 { 0.0 } else { -1.0 });
+            assert_eq!(
+                r.layers.iter().map(|l| l.z_mm).collect::<Vec<_>>(),
+                vec![-1.0, -2.0]
+            );
+            assert!(!matches!(r.status, LayerStatus::Blocked { .. }));
+            let [nx, ny] = r.height_cells;
+            for (lo, hi) in [(0, nx / 2), (nx / 2, nx)] {
+                assert!(
+                    (0..ny).any(|y| (lo..hi).any(|x| r.upper_z_mm[y * nx + x] == -2.0)),
+                    "No se acredita retirada a Z final en la mitad {lo}..{hi}"
+                );
+            }
+        }
+        #[test]
+        fn rough_z_multilevel_functional_no_entry() {
+            // Cavidad 4 x 3 dentro de paredes que llegan sobre el bruto.
+            let boxes = [
+                BASE,
+                [[0.0, 0.0, -3.0], [2.0, 6.0, 0.5]],
+                [[6.0, 0.0, -3.0], [8.0, 6.0, 0.5]],
+                [[2.0, 0.0, -3.0], [6.0, 1.5, 0.5]],
+                [[2.0, 4.5, -3.0], [6.0, 6.0, 0.5]],
+            ];
+            let mut p = parameters();
+            p.entries.fallback = EntryFallback::None;
+            let r = run("Cavidad sin entrada", &boxes, MaterialInput::Original, p);
+            audit(&r, &boxes, |_| 0.0);
+            assert_eq!(r.status, LayerStatus::Blocked { z_mm: -1.0 });
+            assert_eq!(r.layers.len(), 1);
+            assert!(
+                r.layers[0].deferred > 0
+                    || r.layers[0].entry_not_found > 0
+                    || r.layers[0].residual.unresolved_estimate_mm2 > 0.0
+            );
+            let [nx, ny] = r.height_cells;
+            assert_eq!(r.upper_z_mm[(ny / 2) * nx + nx / 2], 0.0);
+        }
+    }
+
     // STL horizontal bajo el bruto: dos niveles completos, no una nueva bateria.
     #[test]
     fn rough_z_multilevel_real_stl_two_layers() {
