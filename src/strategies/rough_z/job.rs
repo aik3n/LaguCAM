@@ -317,6 +317,56 @@ fn finish(
     })
 }
 
+// Captura temporal de desarrollo: el nucleo sigue sin conocer UI ni archivos.
+std::thread_local! {
+    static Z_REPORT: std::cell::RefCell<Option<std::io::BufWriter<std::fs::File>>> = const {std::cell::RefCell::new(None)};
+}
+struct ZReport;
+impl ZReport {
+    fn start() -> Self {
+        let file = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from)
+            .map(|p| p.join("Desktop").join("LaguCAM_0.1.300_desbaste_Z.txt"))
+            .ok_or_else(|| "No se encuentra el escritorio".to_string())
+            .and_then(|p| std::fs::File::create(p).map_err(|e| e.to_string()));
+        match file {
+            Ok(f) => Z_REPORT.with(|slot| *slot.borrow_mut() = Some(std::io::BufWriter::new(f))),
+            Err(e) => crate::diagnostics::record(format!("No se pudo crear informe Z: {e}")),
+        }
+        z_report_line(concat!(
+            "LaguCAM ",
+            env!("CARGO_PKG_VERSION"),
+            " Rough Z stock geometrico"
+        ));
+        Self
+    }
+}
+impl Drop for ZReport {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        Z_REPORT.with(|slot| {
+            if let Some(mut f) = slot.borrow_mut().take() {
+                if let Err(e) = f.flush() {
+                    crate::diagnostics::record(format!("Error informe Z: {e}"));
+                }
+            }
+        });
+    }
+}
+fn z_report_line(line: &str) {
+    use std::io::Write as _;
+    Z_REPORT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(f) = slot.as_mut() {
+            if let Err(e) = writeln!(f, "{line}") {
+                *slot = None;
+                crate::diagnostics::record(format!("Error informe Z: {e}"));
+            }
+        }
+    });
+}
+
 pub(super) fn start(
     cam: &mut CamSession,
     index: usize,
@@ -378,16 +428,16 @@ pub(super) fn start(
         provenance,
         None,
         move |provenance, _cache, cancel, _progress, phases| {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Calculo Z cancelado".into());
-            }
-            if !provenance.source_samples_current() {
-                return Err("El STL cambio antes del calculo Z".into());
-            }
-            // Ruta unica de produccion: planificar secciones y ejecutar XYZ.
-            let (svg, plan) = with_trace_sink(
-                |line| crate::diagnostics::record(line),
-                || {
+            let _report = ZReport::start();
+            let result: Result<CamResult, String> = (|| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Calculo Z cancelado".into());
+                }
+                if !provenance.source_samples_current() {
+                    return Err("El STL cambio antes del calculo Z".into());
+                }
+                // Ruta unica de produccion: planificar secciones y ejecutar XYZ.
+                let (svg, plan) = with_trace_sink(z_report_line, || {
                     plan_sections(
                         &physical.source_path,
                         physical.affine,
@@ -396,71 +446,76 @@ pub(super) fn start(
                         limits,
                         cancel,
                     )
-                },
-            )
-            .map_err(|error| {
-                crate::diagnostics::record(format!("[CAM Z TRACE] SLICE_ERROR {error}"));
-                error
-            })?;
-            if !provenance.source_samples_current() {
-                return Err("El STL cambio durante el calculo Z".into());
+                })
+                .map_err(|error| {
+                    z_report_line(&format!("[CAM Z TRACE] SLICE_ERROR {error}"));
+                    error
+                })?;
+                if !provenance.source_samples_current() {
+                    return Err("El STL cambio durante el calculo Z".into());
+                }
+                // SVG auxiliar optativo: nunca determina la trayectoria CAM.
+                if let Some(path) = std::env::var_os("LAGUCAM_Z_SLICE_SVG") {
+                    let path = std::path::PathBuf::from(path);
+                    let saved = (|| -> Result<(), String> {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err("Calculo Z cancelado".into());
+                        }
+                        if !path.is_absolute()
+                            || path.extension().and_then(|v| v.to_str()) != Some("svg")
+                        {
+                            return Err("Ruta SVG absoluta con extension .svg requerida".into());
+                        }
+                        let mut output = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&path)
+                            .map_err(|e| e.to_string())?;
+                        std::io::Write::write_all(&mut output, svg.as_bytes())
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })();
+                    match saved {
+                        Ok(()) => crate::diagnostics::record(format!(
+                            "[CAM Z TRACE] SLICE_VIEW {}",
+                            path.display()
+                        )),
+                        Err(error) => crate::diagnostics::record(format!(
+                            "[CAM Z TRACE] SLICE_VIEW_ERROR {error}"
+                        )),
+                    };
+                }
+                let residual: f64 = plan
+                    .layers
+                    .iter()
+                    .map(|l| l.residual.unresolved_estimate_mm2)
+                    .sum();
+                phases.advance(1);
+                let outcome = finish(
+                    plan,
+                    physical.floor_z,
+                    physical.clearance_z,
+                    conditions,
+                    cancel,
+                )?;
+                if !provenance.source_samples_current() {
+                    return Err("El STL cambio durante el calculo Z".into());
+                }
+                z_report_line(&format!(
+                    "[CAM Z TRACE] PLANAR_PUBLISH levels={} moves={} residual_sum_mm2={residual:.6} policy=SimulationOnly collision_check=none",
+                    match &outcome.details {
+                        StrategyResultDetails::RoughZ(d) => d.levels,
+                        _ => 0,
+                    },
+                    outcome.linked.moves.len()
+                ));
+                Ok(outcome)
+            })();
+            match &result {
+                Ok(_) => z_report_line("RESULT OK"),
+                Err(e) => z_report_line(&format!("RESULT ERROR: {e}")),
             }
-            // SVG auxiliar optativo: nunca determina la trayectoria CAM.
-            if let Some(path) = std::env::var_os("LAGUCAM_Z_SLICE_SVG") {
-                let path = std::path::PathBuf::from(path);
-                let saved = (|| -> Result<(), String> {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err("Calculo Z cancelado".into());
-                    }
-                    if !path.is_absolute()
-                        || path.extension().and_then(|v| v.to_str()) != Some("svg")
-                    {
-                        return Err("Ruta SVG absoluta con extension .svg requerida".into());
-                    }
-                    let mut output = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                        .map_err(|e| e.to_string())?;
-                    std::io::Write::write_all(&mut output, svg.as_bytes())
-                        .map_err(|e| e.to_string())?;
-                    Ok(())
-                })();
-                match saved {
-                    Ok(()) => crate::diagnostics::record(format!(
-                        "[CAM Z TRACE] SLICE_VIEW {}",
-                        path.display()
-                    )),
-                    Err(error) => crate::diagnostics::record(format!(
-                        "[CAM Z TRACE] SLICE_VIEW_ERROR {error}"
-                    )),
-                };
-            }
-            let residual: f64 = plan
-                .layers
-                .iter()
-                .map(|l| l.residual.unresolved_estimate_mm2)
-                .sum();
-            phases.advance(1);
-            let outcome = finish(
-                plan,
-                physical.floor_z,
-                physical.clearance_z,
-                conditions,
-                cancel,
-            )?;
-            if !provenance.source_samples_current() {
-                return Err("El STL cambio durante el calculo Z".into());
-            }
-            crate::diagnostics::record(format!(
-                "[CAM Z TRACE] PLANAR_PUBLISH levels={} moves={} residual_sum_mm2={residual:.6} policy=SimulationOnly collision_check=none",
-                match &outcome.details {
-                    StrategyResultDetails::RoughZ(d) => d.levels,
-                    _ => 0,
-                },
-                outcome.linked.moves.len()
-            ));
-            Ok(outcome)
+            result
         },
         move || repaint.request_repaint(),
     )?;

@@ -13,11 +13,14 @@ use super::trace_line;
 use super::turns::{TurnLimits, TurnParameters};
 use super::{
     AreaXY, Bounds, ContactQuery, CutterGeometry, GeometryAffine, Level, LevelGeometry,
-    LevelInputs, Material, MaterialInput, Rect, cell_envelope, check_cancel,
+    LevelInputs, MaterialInput, Rect, check_cancel,
 };
 #[cfg(test)]
-use super::{ContactEngineLimits, TracePhase, valid_bounds};
+use super::{ContactEngineLimits, Material, TracePhase, cell_envelope, valid_bounds};
+#[path = "swept_stock.rs"]
+mod swept_stock;
 use std::{ops::Range, path::Path, sync::atomic::AtomicBool};
+use swept_stock::{Sweep, SweptStock};
 
 type XY = [f64; 2];
 type XYZ = [f64; 3];
@@ -91,8 +94,10 @@ pub struct LayeredPlan {
     pub moves: Vec<LayerMove>,
     pub layers: Vec<LayerRecord>,
     pub status: LayerStatus,
-    /// Alturas nominales conservadoras, solo para esta estrategia.
+    // Resultado historico, exclusivo de las regresiones continuas.
+    #[cfg(test)]
     pub height_cells: [usize; 2],
+    #[cfg(test)]
     pub upper_z_mm: Vec<f64>,
     pub raised_transfers: usize,
     pub global_transfers: usize,
@@ -2031,13 +2036,8 @@ fn measure_slice_probe(
     let mut planar_complements = 0_usize;
     let mut planar_deferred = 0_usize;
     let mut previous = inputs.stock.max[2].min(inputs.operation.max[2]);
-    let mut planar_heights = if planar_preview {
-        Some(Heights::new(
-            inputs,
-            p.material.cell_mm,
-            limits.material.max_cells,
-            cancel,
-        )?)
+    let mut planar_stock = if planar_preview {
+        Some(GeometricStock::new(inputs.stock, limits, cancel)?)
     } else {
         None
     };
@@ -2210,8 +2210,7 @@ fn measure_slice_probe(
             stock.max[2] = previous;
             let mut operation = inputs.operation;
             operation.max[2] = previous;
-            // Generacion nominal independiente por seccion, sin cambiar el ranking.
-            // El ejecutor audita la ruta seleccionada contra alturas acumuladas.
+            // Seleccionar solo candidatos compatibles con el stock barrido anterior.
             // No acredita colisiones 3D ni recupera zonas bloqueadas.
             let local = LevelInputs {
                 stock,
@@ -2227,7 +2226,8 @@ fn measure_slice_probe(
                 solver: None,
                 planar: Some(planar),
             };
-            let plan = geometry.plan_complemented_level(
+            let stock = planar_stock.as_mut().ok_or("Falta stock geometrico")?;
+            let plan = geometry.plan_complemented_level_filtered(
                 p.passes,
                 limits.passes,
                 p.material,
@@ -2241,6 +2241,7 @@ fn measure_slice_probe(
                 p.complements,
                 limits.complements,
                 cancel,
+                |candidate| stock.candidate(candidate, tool, z, p.entries.max_axial_mm, cancel),
             )?;
             let elapsed = t.elapsed().as_secs_f64();
             planar_s += elapsed;
@@ -2273,15 +2274,13 @@ fn measure_slice_probe(
                 planar_status = LayerStatus::Incomplete;
             }
             let begin = planar_out.moves.len();
-            let axial_visits_before = planar_budget.cells;
+            let axial_visits_before = stock.inner.work();
             let t = Instant::now();
             let step = previous - z;
             execute(
                 &plan,
                 &mut geometry,
-                planar_heights
-                    .as_mut()
-                    .ok_or("Faltan alturas nominales 2D")?,
+                stock,
                 z,
                 step,
                 p,
@@ -2290,11 +2289,11 @@ fn measure_slice_probe(
                 cancel,
             )?;
             trace_line(format_args!(
-                "AXIAL_LEVEL_OK level={}/{} z={z} candidate={} height_visits={}",
+                "AXIAL_LEVEL_OK level={}/{} z={z} candidate={} sweep_work={}",
                 i + 1,
                 targets.len(),
                 plan.selected_lab_candidate + 1,
-                planar_budget.cells - axial_visits_before
+                stock.inner.work() - axial_visits_before
             ));
             // Reutilizar la proyeccion, no duplicarla para el siguiente nivel.
             upper = std::mem::take(
@@ -2345,7 +2344,7 @@ fn measure_slice_probe(
         render_s += t.elapsed().as_secs_f64();
     }
     svg.push_str("</svg>");
-    let layered = if let Some(heights) = planar_heights {
+    let layered = if let Some(stock) = planar_stock {
         if let Some(pos) = planar_out.position {
             planar_out.stop();
             planar_out.move_to(
@@ -2376,11 +2375,13 @@ fn measure_slice_probe(
             moves: planar_out.moves,
             layers: planar_records,
             status: planar_status,
-            height_cells: heights.dims,
-            upper_z_mm: heights.values,
+            #[cfg(test)]
+            height_cells: [0, 0],
+            #[cfg(test)]
+            upper_z_mm: Vec::new(),
             raised_transfers: planar_out.raised,
             global_transfers: planar_out.global,
-            height_cell_visits: planar_budget.cells,
+            height_cell_visits: stock.inner.work(),
             transfer_queries: planar_budget.queries,
         })
     } else {
@@ -2418,6 +2419,7 @@ fn rough_z_slice_probe_intersection() {
 
 /// Rejilla uniforme sobre el bruto, como MaterialInput::UpperHeightCells.
 /// Una columna solo baja si TODA la celda esta dentro de una capsula real.
+#[cfg(test)]
 struct Heights {
     stock: Bounds,
     dims: [usize; 2],
@@ -2425,6 +2427,7 @@ struct Heights {
     step: XY,
     scale: f64,
 }
+#[cfg(test)]
 impl Heights {
     fn new(
         inputs: LevelInputs<'_>,
@@ -2709,6 +2712,302 @@ impl Heights {
         Ok(true)
     }
 }
+// Solo una representacion acumulada en produccion; Heights se conserva en tests historicos.
+trait StockState {
+    fn scale(&self) -> f64;
+    fn clear(
+        &self,
+        a: XY,
+        b: XY,
+        r: f64,
+        z: f64,
+        budget: &mut Budget,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String>;
+    fn mark(
+        &mut self,
+        a: XY,
+        b: XY,
+        r: f64,
+        z: f64,
+        budget: &mut Budget,
+        cancel: &AtomicBool,
+    ) -> Result<(), String>;
+    fn axial_mark(
+        &mut self,
+        a: XY,
+        b: XY,
+        r: f64,
+        low: f64,
+        high: f64,
+        step: f64,
+        budget: &mut Budget,
+        cancel: &AtomicBool,
+    ) -> Result<(), String>;
+}
+struct GeometricStock {
+    inner: SweptStock,
+    scale: f64,
+    floor: f64,
+}
+impl GeometricStock {
+    fn new(bounds: Bounds, limits: LayerLimits, cancel: &AtomicBool) -> Result<Self, String> {
+        check_cancel(cancel)?;
+        if !bounds.min.into_iter().chain(bounds.max).all(f64::is_finite)
+            || bounds.min[2] >= bounds.max[2]
+        {
+            return Err("Bruto geometrico invalido".into());
+        }
+        let mut inner = SweptStock::new(
+            xy(bounds.min),
+            xy(bounds.max),
+            bounds.max[2],
+            limits.max_moves.min(50_000),
+        )?;
+        inner.set_work_limit(limits.max_height_cell_visits.saturating_mul(8));
+        let scale = bounds
+            .min
+            .into_iter()
+            .chain(bounds.max)
+            .map(f64::abs)
+            .fold(1.0, f64::max);
+        Ok(Self {
+            inner,
+            scale,
+            floor: bounds.min[2],
+        })
+    }
+    fn sweep(&self, a: XY, b: XY, r: f64, low: f64, high: f64, step: f64) -> Result<Sweep, String> {
+        if low < self.floor {
+            return Err("Barrido por debajo del bruto".into());
+        }
+        let c = Capsule::new(a, b, r, self.scale)?;
+        Ok(Sweep {
+            a,
+            b,
+            radius: r,
+            low,
+            high,
+            step,
+            guard: c.guard,
+        })
+    }
+    fn apply(
+        &mut self,
+        a: XY,
+        b: XY,
+        r: f64,
+        low: f64,
+        high: f64,
+        step: f64,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        let s = self.sweep(a, b, r, low, high, step)?;
+        let result = self.inner.apply(s, cancel)?;
+        if !result.covered() {
+            trace_line(format_args!(
+                "AXIAL_REJECT z_min={low} z_max={high} step_mm={step} coverage={result:?} a={a:?} b={b:?}"
+            ));
+        }
+        Ok(result.covered())
+    }
+    fn candidate(
+        &mut self,
+        plan: &ComplementedLevel,
+        r: f64,
+        z: f64,
+        step: f64,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        if !plan.main.deferred.is_empty() || plan.counts.entry_not_found != 0 {
+            return Ok(false);
+        }
+        let checkpoint = self.inner.count();
+        let result = self.candidate_inner(plan, r, z, step, cancel);
+        self.inner.truncate(checkpoint);
+        result
+    }
+    fn entry_candidate(
+        &mut self,
+        e: &EntryPath,
+        r: f64,
+        z: f64,
+        step: f64,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        if e.level_start == 0 || e.level_start >= e.points.len() || e.points[e.level_start][2] != z
+        {
+            return Err("Entrada axial incoherente".into());
+        }
+        for w in e.points[..=e.level_start].windows(2) {
+            if !self.apply(
+                xy(w[0]),
+                xy(w[1]),
+                r,
+                w[0][2].min(w[1][2]),
+                w[0][2].max(w[1][2]),
+                step,
+                cancel,
+            )? {
+                return Ok(false);
+            }
+        }
+        let q = xy(e.points[e.level_start]);
+        self.apply(q, q, r, z, z, step, cancel)
+    }
+    fn flat_candidate(
+        &mut self,
+        points: &[(XY, bool)],
+        r: f64,
+        z: f64,
+        step: f64,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        for w in points.windows(2) {
+            if !self.apply(w[0].0, w[1].0, r, z, z, step, cancel)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn candidate_inner(
+        &mut self,
+        plan: &ComplementedLevel,
+        r: f64,
+        z: f64,
+        step: f64,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        for pass in &plan.main.passes {
+            let mut points = Vec::new();
+            match (&pass.entry, &pass.link_from_previous) {
+                (Some(e), None) => {
+                    if !self.entry_candidate(e, r, z, step, cancel)? {
+                        return Ok(false);
+                    }
+                    entry_points(&mut points, e)?;
+                }
+                (None, Some(l)) => append_points(&mut points, &l.points, &[])?,
+                _ => return Err("Acceso principal axial incoherente".into()),
+            }
+            append_points(&mut points, &pass.points, &[])?;
+            if !self.flat_candidate(&points, r, z, step, cancel)? {
+                return Ok(false);
+            }
+        }
+        for pass in &plan.complementary {
+            let mut points = Vec::new();
+            match &pass.access {
+                ComplementAccess::Entry(e) => {
+                    if !self.entry_candidate(e, r, z, step, cancel)? {
+                        return Ok(false);
+                    }
+                    entry_points(&mut points, e)?;
+                }
+                ComplementAccess::Link { link, .. } => {
+                    append_points(&mut points, &link.points, &[])?
+                }
+                ComplementAccess::StoppedLink { points: link, .. } => {
+                    append_points(&mut points, link, &[0, 1])?
+                }
+            }
+            append_points(&mut points, &pass.points, &pass.stop_at)?;
+            if !self.flat_candidate(&points, r, z, step, cancel)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+impl StockState for GeometricStock {
+    fn scale(&self) -> f64 {
+        self.scale
+    }
+    fn clear(
+        &self,
+        a: XY,
+        b: XY,
+        r: f64,
+        z: f64,
+        _budget: &mut Budget,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        let s = self.sweep(a, b, r, z, z, 1.0)?;
+        Ok(self.inner.audit(s, z, cancel)?.covered())
+    }
+    fn mark(
+        &mut self,
+        _a: XY,
+        _b: XY,
+        _r: f64,
+        _z: f64,
+        _budget: &mut Budget,
+        _cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        Err("Barrido geometrico sin control axial".into())
+    }
+    fn axial_mark(
+        &mut self,
+        a: XY,
+        b: XY,
+        r: f64,
+        low: f64,
+        high: f64,
+        step: f64,
+        _budget: &mut Budget,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        if self.apply(a, b, r, low, high, step, cancel)? {
+            Ok(())
+        } else {
+            Err(format!(
+                "Control axial geometrico bloqueado: Z={low}, paso={step}, a={a:?}, b={b:?}"
+            ))
+        }
+    }
+}
+#[cfg(test)]
+impl StockState for Heights {
+    fn scale(&self) -> f64 {
+        self.scale
+    }
+    fn clear(
+        &self,
+        a: XY,
+        b: XY,
+        r: f64,
+        z: f64,
+        budget: &mut Budget,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        Heights::clear(self, a, b, r, z, budget, cancel)
+    }
+    fn mark(
+        &mut self,
+        a: XY,
+        b: XY,
+        r: f64,
+        z: f64,
+        budget: &mut Budget,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        Heights::mark(self, a, b, r, z, budget, cancel)
+    }
+    fn axial_mark(
+        &mut self,
+        a: XY,
+        b: XY,
+        r: f64,
+        low: f64,
+        high: f64,
+        step: f64,
+        budget: &mut Budget,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        Heights::axial_mark(self, a, b, r, low, high, step, budget, cancel)
+    }
+}
+
 struct Budget {
     cells: usize,
     queries: usize,
@@ -2850,7 +3149,7 @@ impl Execution {
         &mut self,
         e: &EntryPath,
         g: &mut LevelGeometry<'_>,
-        heights: &Heights,
+        heights: &impl StockState,
         z: f64,
         step: f64,
         p: LayerParameters,
@@ -2920,7 +3219,7 @@ impl Execution {
         e: &EntryPath,
         block: &FeedBlock,
         g: &mut LevelGeometry<'_>,
-        heights: &mut Heights,
+        heights: &mut impl StockState,
         z: f64,
         step: f64,
         p: LayerParameters,
@@ -2989,7 +3288,7 @@ impl Execution {
         z: f64,
         sample_mm: f64,
         axial_limit: Option<f64>,
-        heights: &mut Heights,
+        heights: &mut impl StockState,
         budget: &mut Budget,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
@@ -3004,7 +3303,7 @@ impl Execution {
         for w in points.windows(2) {
             let a = w[0].0;
             let b = w[1].0;
-            let c = Capsule::new(a, b, r, heights.scale)?;
+            let c = Capsule::new(a, b, r, heights.scale())?;
             let n = ((a[0] - b[0]).hypot(a[1] - b[1]) / sample_mm)
                 .ceil()
                 .max(1.0);
@@ -3087,7 +3386,7 @@ fn entry_points(path: &mut Vec<(XY, bool)>, e: &EntryPath) -> Result<(), String>
 fn execute(
     plan: &ComplementedLevel,
     g: &mut LevelGeometry<'_>,
-    heights: &mut Heights,
+    heights: &mut impl StockState,
     z: f64,
     step: f64,
     p: LayerParameters,
@@ -3557,6 +3856,25 @@ mod tests {
         }
         assert_eq!(prev, -1.0);
         assert!(levels(0.0, -1.0, 0.0, 10, &c).is_err());
+    }
+    #[test]
+    fn rough_z_multilevel_geometric_repeated_boundary() {
+        let c = AtomicBool::new(false);
+        let b = Bounds {
+            min: [-100., -100., 17.],
+            max: [100., 100., 29.],
+        };
+        let mut h = GeometricStock::new(b, limits(), &c).unwrap();
+        let a = [-105., -74.77272727272727];
+        let end = [105., -74.77272727272727];
+        assert!(h.apply(a, end, 5., 22., 22., 7., &c).unwrap());
+        assert!(h.apply(a, end, 5., 17., 17., 7., &c).unwrap());
+        let before = h.inner.count();
+        assert!(
+            !h.apply([-105., 0.], [105., 0.], 5., 17., 17., 7., &c)
+                .unwrap()
+        );
+        assert_eq!(h.inner.count(), before);
     }
     #[test]
     fn rough_z_multilevel_heights_require_whole_cells() {

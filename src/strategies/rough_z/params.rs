@@ -5,7 +5,7 @@ use cam_libre_visor::cam_contract::CuttingConditions;
 use serde::{Deserialize, Serialize};
 
 // Incrementar si cambia la semantica de calculo o sus constantes internas.
-pub(crate) const CALCULATION_VERSION: u32 = 4;
+pub(crate) const CALCULATION_VERSION: u32 = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
