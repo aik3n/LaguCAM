@@ -18,6 +18,9 @@ pub mod passes;
 #[path = "material.rs"]
 pub mod material;
 
+#[path = "axial_stock.rs"]
+mod axial_stock;
+
 #[path = "planning.rs"]
 pub mod planning;
 

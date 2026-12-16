@@ -1,7 +1,13 @@
 //! Rejilla conservadora experimental para cortes horizontales con cilindro nominal.
-//! No conectada al planificador ni a la simulacion.
+//! Predicado axial compartido con el ejecutor multinivel; banco aislado de rejilla.
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(super) fn exceeds_axial(height: f64, z: f64, step: f64) -> bool {
+    height > z && height - z > step
+}
+
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 struct AxialStock {
     min: [f64; 3],
@@ -10,6 +16,7 @@ struct AxialStock {
     heights: Vec<f64>,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 struct Audit {
     conflicts: usize,
@@ -17,6 +24,7 @@ struct Audit {
     lowered: usize,
 }
 
+#[cfg(test)]
 impl AxialStock {
     fn new(min: [f64; 3], max: [f64; 3], cell: f64, budget: usize) -> Result<Self, &'static str> {
         if !cell.is_finite()
@@ -146,7 +154,7 @@ impl AxialStock {
                 }
                 let idx = y * self.dims[0] + x;
                 let h = self.heights[idx];
-                if d - half <= radius + guard && h > z && h - z > step {
+                if d - half <= radius + guard && exceeds_axial(h, z, step) {
                     audit.conflicts += 1;
                 }
                 if d + half <= radius - guard && h > z {

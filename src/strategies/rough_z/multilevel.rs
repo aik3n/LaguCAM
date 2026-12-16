@@ -2210,9 +2210,9 @@ fn measure_slice_probe(
             stock.max[2] = previous;
             let mut operation = inputs.operation;
             operation.max[2] = previous;
-            // Igual que planSlice: material nominal independiente por seccion.
-            // Las alturas de material barrido se conservan solo para los traslados.
-            // Proyeccion superior del modelo; no audita material pendiente ni colisiones 3D.
+            // Generacion nominal independiente por seccion, sin cambiar el ranking.
+            // El ejecutor audita la ruta seleccionada contra alturas acumuladas.
+            // No acredita colisiones 3D ni recupera zonas bloqueadas.
             let local = LevelInputs {
                 stock,
                 operation,
@@ -2273,6 +2273,7 @@ fn measure_slice_probe(
                 planar_status = LayerStatus::Incomplete;
             }
             let begin = planar_out.moves.len();
+            let axial_visits_before = planar_budget.cells;
             let t = Instant::now();
             let step = previous - z;
             execute(
@@ -2288,6 +2289,13 @@ fn measure_slice_probe(
                 &mut planar_out,
                 cancel,
             )?;
+            trace_line(format_args!(
+                "AXIAL_LEVEL_OK level={}/{} z={z} candidate={} height_visits={}",
+                i + 1,
+                targets.len(),
+                plan.selected_lab_candidate + 1,
+                planar_budget.cells - axial_visits_before
+            ));
             // Reutilizar la proyeccion, no duplicarla para el siguiente nivel.
             upper = std::mem::take(
                 &mut geometry
@@ -2609,6 +2617,69 @@ impl Heights {
         }
         Ok(())
     }
+    /// Audita toda la envolvente posible antes de retirar celdas completas.
+    /// Para una entrada inclinada, z_low comprueba el peor caso y z_high
+    /// limita la retirada a una altura acreditada a lo largo de toda la recta.
+    fn axial_mark(
+        &mut self,
+        a: XY,
+        b: XY,
+        r: f64,
+        z_low: f64,
+        z_high: f64,
+        step: f64,
+        budget: &mut Budget,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        check_cancel(cancel)?;
+        if !positive(step)
+            || !z_low.is_finite()
+            || !z_high.is_finite()
+            || z_low < self.stock.min[2]
+            || z_high < z_low
+        {
+            return Err("Cotas de auditoria axial invalidas".into());
+        }
+        let c = Capsule::new(a, b, r, self.scale)?;
+        let (lo, hi) = self.range(a, b, r + c.guard);
+        let mut updates = Vec::new();
+        let mut conflicts = 0_usize;
+        let mut max_depth = 0.0_f64;
+        let visits_before = budget.cells;
+        for y in lo[1]..=hi[1] {
+            for x in lo[0]..=hi[0] {
+                budget.cell(cancel)?;
+                let k = y * self.dims[0] + x;
+                let h = self.values[k];
+                if h <= z_low {
+                    continue;
+                }
+                let (point, half) = self.envelope(x, y)?;
+                let d = c.distance(point)?;
+                if d <= r + half + c.guard && super::axial_stock::exceeds_axial(h, z_low, step) {
+                    conflicts += 1;
+                    max_depth = max_depth.max(h - z_low);
+                }
+                if h > z_high && d + half + 2.0 * c.guard <= r {
+                    push(&mut updates, k)?;
+                }
+            }
+        }
+        check_cancel(cancel)?;
+        if conflicts != 0 {
+            trace_line(format_args!(
+                "AXIAL_BLOCK z_min={z_low} z_max={z_high} step_mm={step} depth_mm={max_depth} conflicts={conflicts} visits={} a={a:?} b={b:?}",
+                budget.cells - visits_before
+            ));
+            return Err(format!(
+                "Control axial bloqueado: Z={z_low}, profundidad nominal={max_depth} mm, paso={step} mm, celdas={conflicts}"
+            ));
+        }
+        for k in updates {
+            self.values[k] = z_high;
+        }
+        Ok(())
+    }
     fn clear(
         &self,
         a: XY,
@@ -2870,6 +2941,20 @@ impl Execution {
         }
         self.transfer(e, g, heights, z, step, p, budget, cancel)?;
         for i in 1..=e.level_start {
+            if g.planar.is_some() {
+                let from = self.position.ok_or("Entrada sin posicion")?;
+                let to = e.points[i];
+                heights.axial_mark(
+                    xy(from),
+                    xy(to),
+                    g.level.radius,
+                    from[2].min(to[2]),
+                    from[2].max(to[2]),
+                    p.entries.max_axial_mm,
+                    budget,
+                    cancel,
+                )?;
+            }
             self.move_to(
                 e.points[i],
                 MoveKind::Entry,
@@ -2880,7 +2965,20 @@ impl Execution {
         }
         // Solo disco final: nunca proyectar toda rampa/helice como retirada a Z.
         let q = xy(e.points[e.level_start]);
-        heights.mark(q, q, g.level.radius, z, budget, cancel)?;
+        if g.planar.is_some() {
+            heights.axial_mark(
+                q,
+                q,
+                g.level.radius,
+                z,
+                z,
+                p.entries.max_axial_mm,
+                budget,
+                cancel,
+            )?;
+        } else {
+            heights.mark(q, q, g.level.radius, z, budget, cancel)?;
+        }
         Ok(())
     }
     fn cut(
@@ -2890,6 +2988,7 @@ impl Execution {
         r: f64,
         z: f64,
         sample_mm: f64,
+        axial_limit: Option<f64>,
         heights: &mut Heights,
         budget: &mut Budget,
         cancel: &AtomicBool,
@@ -2913,6 +3012,9 @@ impl Execution {
                 return Err("Muestras de avance insuficientes".into());
             }
             let n = n as usize;
+            if let Some(step) = axial_limit {
+                heights.axial_mark(a, b, r, z, z, step, budget, cancel)?;
+            }
             let mut cursor = a;
             for j in 1..=n {
                 let sample = samples.next().ok_or("Muestras de avance insuficientes")?;
@@ -2937,7 +3039,9 @@ impl Execution {
             }
             // Certificado de la recta original completa; los puntos de avance
             // son subdivisiones de esta recta, no cambian su geometria.
-            heights.mark(a, b, r, z, budget, cancel)?;
+            if axial_limit.is_none() {
+                heights.mark(a, b, r, z, budget, cancel)?;
+            }
         }
         if samples.next().is_some() {
             return Err("Muestras de avance sobrantes".into());
@@ -3017,6 +3121,7 @@ fn execute(
             r,
             z,
             p.material.load_sample_mm,
+            g.planar.is_some().then_some(p.entries.max_axial_mm),
             heights,
             budget,
             cancel,
@@ -3048,6 +3153,7 @@ fn execute(
             r,
             z,
             p.material.load_sample_mm,
+            g.planar.is_some().then_some(p.entries.max_axial_mm),
             heights,
             budget,
             cancel,
@@ -3501,6 +3607,77 @@ mod tests {
         assert!(next.axial_clear_region([4.0, 3.0], 0.0, -1.0, &c).unwrap());
         assert!(!next.axial_clear_region([4.0, 5.0], 0.0, -1.0, &c).unwrap());
         assert!(budget.cells > 0);
+    }
+    #[test]
+    fn rough_z_multilevel_axial_pending_strip() {
+        let c = AtomicBool::new(false);
+        let mut h = Heights::new(inputs(MaterialInput::Original), 0.25, 20_000, &c).unwrap();
+        let mut budget = Budget {
+            cells: 0,
+            queries: 0,
+            limits: limits(),
+        };
+        let initial = h.values.clone();
+        assert!(
+            h.axial_mark(
+                [2.0, 3.0],
+                [6.0, 3.0],
+                1.0,
+                -2.0,
+                -2.0,
+                1.0,
+                &mut budget,
+                &c
+            )
+            .is_err()
+        );
+        assert_eq!(h.values, initial);
+        for y in [2.5, 3.0, 3.5] {
+            h.axial_mark([0.0, y], [8.0, y], 1.0, -1.0, -1.0, 1.0, &mut budget, &c)
+                .unwrap();
+        }
+        h.axial_mark(
+            [2.0, 3.0],
+            [6.0, 3.0],
+            0.5,
+            -2.0,
+            -2.0,
+            1.0,
+            &mut budget,
+            &c,
+        )
+        .unwrap();
+        assert!(h.values.contains(&-2.0));
+        let before = h.values.clone();
+        assert!(
+            h.axial_mark(
+                [2.0, 5.0],
+                [6.0, 5.0],
+                0.5,
+                -2.0,
+                -1.0,
+                1.0,
+                &mut budget,
+                &c
+            )
+            .is_err()
+        );
+        assert_eq!(h.values, before);
+        c.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            h.axial_mark(
+                [2.0, 3.0],
+                [6.0, 3.0],
+                0.5,
+                -2.0,
+                -2.0,
+                1.0,
+                &mut budget,
+                &c
+            )
+            .is_err()
+        );
+        assert_eq!(h.values, before);
     }
     // Tres escenarios acotados, sin reutilizar las consultas del planificador
     // en la auditoria de movimientos. Solo el acceso STL real exige Windows.
