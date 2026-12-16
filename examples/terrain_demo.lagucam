@@ -17,7 +17,7 @@
       50.252662658691406
     ],
     "sample_fnv64": "b2f043690b9e9f11",
-    "modified_unix_ms": 1794605238846
+    "modified_unix_ms": 1794810971107
   },
   "state": {
     "stock": {
@@ -91,52 +91,8 @@
     ],
     "operations": [
       {
-        "name": "op2",
-        "visible": false,
-        "kind": "rough_z_layered",
-        "area": {
-          "mode": "custom",
-          "bounds": {
-            "min": [
-              0.0,
-              0.0,
-              -40.0
-            ],
-            "max": [
-              200.0,
-              200.0,
-              0.0
-            ]
-          }
-        },
-        "status": "not_calculated",
-        "tool_id": "bf375eed-6157-403c-993a-2abc4ca69b27",
-        "toolpath_id": null,
-        "rough_z_layered": {
-          "parameters": {
-            "material": "original_stock",
-            "direction": "x",
-            "sense": "bidirectional",
-            "max_step_percent": 40.0,
-            "max_axial_mm": 7.0,
-            "allowance_mm": 0.0,
-            "reduced_feed_percent": 50.0,
-            "prefer_lateral": true,
-            "entry": {
-              "kind": "vertical"
-            },
-            "entry_feed_mm_min": 200.0,
-            "contour": true,
-            "radial_reserve_mm": 0.0,
-            "void_height_percent": 100.0,
-            "void_feed_mm_min": 2500.0
-          },
-          "cutting_feed_mm_min": 1000.0,
-          "spindle_rpm": 5000.0
-        }
-      },
-      {
         "name": "Nueva op1",
+        "active": false,
         "visible": false,
         "kind": "parallel_test",
         "area": {
@@ -162,6 +118,53 @@
           "stepover": 10.0,
           "longitudinal": 2.0,
           "along_x": true,
+          "cutting_feed_mm_min": 1000.0,
+          "spindle_rpm": 5000.0
+        }
+      },
+      {
+        "name": "op2",
+        "visible": false,
+        "kind": "rough_z_layered",
+        "area": {
+          "mode": "custom",
+          "bounds": {
+            "min": [
+              0.0,
+              0.0,
+              -40.0
+            ],
+            "max": [
+              200.0,
+              200.0,
+              0.0
+            ]
+          }
+        },
+        "status": "not_calculated",
+        "tool_id": "47d0cfd4-9605-4294-9a61-80fd7e2659e3",
+        "toolpath_id": null,
+        "rough_z_layered": {
+          "parameters": {
+            "material": "original_stock",
+            "direction": "x",
+            "sense": "bidirectional",
+            "max_step_percent": 40.0,
+            "max_axial_mm": 7.0,
+            "allowance_mm": 0.0,
+            "reduced_feed_percent": 50.0,
+            "prefer_lateral": true,
+            "entry": {
+              "kind": "ramp",
+              "length_mm": 8.0,
+              "max_drop_per_pass_mm": 0.5
+            },
+            "entry_feed_mm_min": 200.0,
+            "contour": true,
+            "radial_reserve_mm": 0.0,
+            "void_height_percent": 100.0,
+            "void_feed_mm_min": 2500.0
+          },
           "cutting_feed_mm_min": 1000.0,
           "spindle_rpm": 5000.0
         }

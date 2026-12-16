@@ -1,6 +1,6 @@
 [package]
 name = "cam-libre-visor"
-version = "0.1.293"
+version = "0.1.295"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"

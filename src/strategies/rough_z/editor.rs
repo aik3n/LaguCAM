@@ -62,8 +62,10 @@ fn feed_field(
 pub(crate) fn show_strategy_fields(
     ui: &mut egui::Ui,
     p: &mut RoughZParameters,
+    conditions: CuttingConditions,
     units: WorkUnits,
     running: bool,
+    clearance_mm: f64,
 ) {
     ui.separator();
     ui.add_enabled_ui(!running, |ui| {
@@ -115,16 +117,21 @@ pub(crate) fn show_strategy_fields(
                 ("rough_z_reserve_help", "Banda adicional que conservan las pasadas principales. Solo el contorneado complementario puede retirarla, sin eliminar el sobrematerial XYZ."));
         });
     });
+    ui.separator();
+    ui.label("Entradas y traslados");
+    show_motion_fields(ui, p, units, running, clearance_mm);
+    ui.separator();
+    ui.label("Avances específicos");
+    show_cutting_fields(ui, p, conditions, units, running);
 }
 
-pub(crate) fn show_cutting_fields(
+fn show_cutting_fields(
     ui: &mut egui::Ui,
     p: &mut RoughZParameters,
     conditions: CuttingConditions,
     units: WorkUnits,
     running: bool,
 ) {
-    ui.separator();
     ui.add_enabled_ui(!running, |ui| {
         operation_editor_grid(ui, "rough_z_cutting_fields", |ui| {
             percent_field(ui, "Avance reducido:", &mut p.reduced_feed_percent, 100.0,
@@ -171,7 +178,7 @@ fn select_entry(entry: &mut RoughZEntry, selected: usize) {
     };
 }
 
-pub(crate) fn show_motion_fields(
+fn show_motion_fields(
     ui: &mut egui::Ui,
     p: &mut RoughZParameters,
     units: WorkUnits,

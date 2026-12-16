@@ -1,11 +1,12 @@
 # Desbaste Z — preparación geométrica y material
 
-Núcleo aislado `src/strategies/rough_z/geometry.rs`, fase 1 de
-[PLAN_DESBASTE_Z.md](PLAN_DESBASTE_Z.md). No es todavía una operación integrada.
-Las pruebas del núcleo se compilan en la biblioteca de pruebas; en Windows se
-contrasta además la transformación efectiva del proyecto. No se generan
-trayectorias, G-code ni estados publicados de material. La aceptación requiere
-compilación y ejecución de las regresiones en el entorno de desarrollo.
+Referencia del dominio continuo de `src/strategies/rough_z/geometry.rs`,
+conservada para regresiones y futura validación geométrica. No describe una
+segunda estrategia de producción: LaguCAM 0.1.294 planifica el desbaste Z por
+secciones horizontales 2D, con trayectoria multinivel y simulación experimental.
+Véase [PLAN_DESBASTE_Z.md](PLAN_DESBASTE_Z.md) para el alcance vigente.
+Las consultas de contacto superior descritas a continuación pertenecen al
+modelo continuo de referencia y no certifican el recorrido 2D publicado.
 
 ## Entradas físicas y protección
 

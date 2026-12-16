@@ -9,13 +9,14 @@ use super::material::{
 };
 use super::passes::{PassLimits, PassParameters, segment_envelope};
 use super::planning::{PassSense, PlanningLimits};
+use super::trace_line;
 use super::turns::{TurnLimits, TurnParameters};
 use super::{
-    AreaXY, Bounds, ContactEngineLimits, ContactQuery, CutterGeometry, GeometryAffine, Level,
-    LevelGeometry, LevelInputs, Material, MaterialInput, Rect, cell_envelope, check_cancel,
-    valid_bounds,
+    AreaXY, Bounds, ContactQuery, CutterGeometry, GeometryAffine, Level, LevelGeometry,
+    LevelInputs, Material, MaterialInput, Rect, cell_envelope, check_cancel,
 };
-use super::{TracePhase, trace_line};
+#[cfg(test)]
+use super::{ContactEngineLimits, TracePhase, valid_bounds};
 use std::{ops::Range, path::Path, sync::atomic::AtomicBool};
 
 type XY = [f64; 2];
@@ -1394,10 +1395,24 @@ fn rough_z_slice_probe_topology_preserves_open_and_closed_edges() {
     assert!(probe_topology(&[a, b], &AtomicBool::new(true)).is_err());
 }
 
-// Ensayo de interseccion y reconstruccion de cadenas por igualdad exacta.
+/// Entrada de produccion unica para desbaste Z. La seccion horizontal y su
+/// planificacion no consultan el solver de contacto continuo; solo simulacion.
+pub(crate) fn plan_sections(
+    path: &Path,
+    affine: GeometryAffine,
+    inputs: LevelInputs<'_>,
+    p: LayerParameters,
+    limits: LayerLimits,
+    cancel: &AtomicBool,
+) -> Result<(String, LayeredPlan), String> {
+    let (svg, plan) = measure_slice_probe(path, affine, inputs, p, limits, true, cancel)?;
+    Ok((svg, plan.ok_or("Falta trayectoria multinivel 2D")?))
+}
+
+// El modo de medida sin planificar solo se usa en las regresiones de seccionado.
 // No se cierran huecos, no se proyecta el volumen superior ni se certifican poligonos.
 // La vista SVG no interviene en la trayectoria.
-pub(crate) fn measure_slice_probe(
+fn measure_slice_probe(
     path: &Path,
     affine: GeometryAffine,
     inputs: LevelInputs<'_>,
@@ -1980,12 +1995,14 @@ impl Heights {
         }
         Ok(result)
     }
+    #[cfg(test)]
     fn input(&self) -> MaterialInput<'_> {
         MaterialInput::UpperHeightCells {
             cells: self.dims,
             upper_z: &self.values,
         }
     }
+    #[cfg(test)]
     fn copy(&self) -> Result<Self, String> {
         let mut values = Vec::new();
         values
@@ -2506,10 +2523,9 @@ fn execute(
     Ok(())
 }
 
-/// Equivalente a compileLayered para el dominio STL. La entrada z_mm no
-/// define la secuencia: se resuelve desde el material y el limite inferior.
-/// Un error/cancelacion descarta todo el resultado; Blocked conserva solo
-/// movimientos certificados y no significa una operacion exportable.
+/// Referencia continua conservada exclusivamente para regresiones del solver
+/// anterior y de alturas nominales; no es una ruta de produccion.
+#[cfg(test)]
 pub fn plan_layered(
     path: &Path,
     affine: GeometryAffine,
@@ -3347,10 +3363,10 @@ mod tests {
             &c,
         )
         .unwrap();
-        for axial in [1.0, 0.75] {
+        for (axial, expected_levels) in [(2.0, 1), (1.0, 2), (0.75, 3)] {
             let mut planar_params = p;
             planar_params.entries.max_axial_mm = axial;
-            let (_, result) = measure_slice_probe(
+            let (_, planar) = plan_sections(
                 &tmp.0,
                 GeometryAffine {
                     columns: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -3359,12 +3375,10 @@ mod tests {
                 inputs(MaterialInput::Original),
                 planar_params,
                 l,
-                true,
                 &c,
             )
             .unwrap();
-            let planar = result.unwrap();
-            assert_eq!(planar.layers.len(), if axial == 1.0 { 2 } else { 3 });
+            assert_eq!(planar.layers.len(), expected_levels);
             assert_eq!(planar.layers.last().unwrap().z_mm, -2.0);
             assert!(planar.layers.iter().all(|l| l.step_mm <= axial
                 && l.main_passes > 0

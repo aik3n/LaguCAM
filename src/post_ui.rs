@@ -13,8 +13,36 @@ use std::{
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
+fn integer_feed_spindle(mut profile: PostProcessorProfile) -> PostProcessorProfile {
+    // Los perfiles antiguos conservan su esquema de disco. La salida de la
+    // aplicacion usa siempre F y S enteros, sin cambiar las condiciones CAM.
+    profile.feed_decimals = 0;
+    profile.spindle_decimals = 0;
+    profile
+}
+
+fn default_grbl() -> PostProcessorProfile {
+    integer_feed_spindle(PostProcessorProfile::grbl_3axis_mm())
+}
+
+fn precision_combo(ui: &mut egui::Ui, value: &mut u8) {
+    egui::ComboBox::from_id_salt("post_xyz_decimals")
+        .selected_text(value.to_string())
+        .show_ui(ui, |ui| {
+            for decimals in 1..=4 {
+                ui.selectable_value(value, decimals, decimals.to_string());
+            }
+        });
+}
+
+fn editor_precision_valid(profile: &PostProcessorProfile) -> bool {
+    (1..=4).contains(&profile.xyz_decimals)
+        && profile.feed_decimals == 0
+        && profile.spindle_decimals == 0
+}
+
 fn default_fluidnc() -> PostProcessorProfile {
-    let mut profile = PostProcessorProfile::grbl_3axis_mm();
+    let mut profile = default_grbl();
     profile.id = "fluidnc_3axis_global_v1".into();
     profile.name = "FluidNC - tres ejes (mm)".into();
     profile.controller = "FluidNC".into();
@@ -43,7 +71,7 @@ fn read_profile(path: &Path) -> Result<Option<PostProcessorProfile>, String> {
         format!("JSON no valido: se espera UN postprocesador, no una biblioteca: {e}")
     })?;
     profile.validate().map_err(|e| e.to_string())?;
-    Ok(Some(profile))
+    Ok(Some(integer_feed_spindle(profile)))
 }
 
 fn write_profile(path: &Path, profile: &PostProcessorProfile) -> Result<(), String> {
@@ -129,6 +157,10 @@ impl PostUi {
             self.message = "Sin ruta de configuracion".into();
             return;
         };
+        if !editor_precision_valid(&self.draft) {
+            self.message = "ERROR: Selecciona XYZ 1-4 antes de guardar".into();
+            return;
+        }
         match write_profile(path, &self.draft) {
             Ok(()) => {
                 self.current = self.draft.clone();
@@ -208,7 +240,7 @@ impl PostUi {
                         self.draft = default_fluidnc();
                     }
                     if ui.button("Usar plantilla GRBL 1.1").clicked() {
-                        self.draft = PostProcessorProfile::grbl_3axis_mm();
+                        self.draft = default_grbl();
                     }
                 });
                 ui.colored_label(ui.visuals().warn_fg_color,
@@ -231,10 +263,11 @@ impl PostUi {
                         ui.selectable_value(&mut draft.units, PostUnits::Inches, "G20 inch");
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Decimales XYZ"); ui.add(egui::DragValue::new(&mut draft.xyz_decimals).range(0..=8));
-                        ui.label("F"); ui.add(egui::DragValue::new(&mut draft.feed_decimals).range(0..=6));
-                        ui.label("S"); ui.add(egui::DragValue::new(&mut draft.spindle_decimals).range(0..=3));
+                        ui.label("Decimales XYZ"); precision_combo(ui, &mut draft.xyz_decimals);
                     });
+                    if !editor_precision_valid(draft) {
+                        ui.small("Selecciona los decimales admitidos antes de guardar.");
+                    }
                     ui.checkbox(&mut draft.suppress_unchanged_axes, "Omitir ejes XYZ sin cambio");
                     ui.horizontal(|ui| {
                         ui.label("Final de linea");
@@ -282,6 +315,57 @@ impl PostUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editor_precision_ranges_preserve_legacy_profiles_until_save() {
+        let mut profile = default_fluidnc();
+        assert_eq!(
+            (
+                profile.xyz_decimals,
+                profile.feed_decimals,
+                profile.spindle_decimals
+            ),
+            (3, 0, 0)
+        );
+        assert!(editor_precision_valid(&profile));
+        profile.xyz_decimals = 6;
+        assert!(profile.validate().is_ok());
+        assert!(!editor_precision_valid(&profile));
+        profile.xyz_decimals = 4;
+        assert!(editor_precision_valid(&profile));
+        profile.xyz_decimals = 0;
+        assert!(!editor_precision_valid(&profile));
+        profile.xyz_decimals = 1;
+        profile.feed_decimals = 3;
+        profile.spindle_decimals = 2;
+        assert!(!editor_precision_valid(&profile));
+        let profile = integer_feed_spindle(profile);
+        assert_eq!((profile.feed_decimals, profile.spindle_decimals), (0, 0));
+        assert!(editor_precision_valid(&profile));
+    }
+
+    #[test]
+    fn legacy_profile_uses_integer_feed_and_spindle_without_rewriting_file() {
+        let path =
+            std::env::temp_dir().join(format!("lagucam-postinteger-{}.json", uuid::Uuid::new_v4()));
+        let mut profile = default_fluidnc();
+        profile.xyz_decimals = 6;
+        profile.feed_decimals = 3;
+        profile.spindle_decimals = 2;
+        write_profile(&path, &profile).unwrap();
+        let before = fs::read(&path).unwrap();
+        let effective = read_profile(&path).unwrap().unwrap();
+        assert_eq!(
+            (
+                effective.xyz_decimals,
+                effective.feed_decimals,
+                effective.spindle_decimals
+            ),
+            (6, 0, 0)
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn global_profile_roundtrip_and_legacy_default() {
         let path =

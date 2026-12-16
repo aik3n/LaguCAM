@@ -3,10 +3,12 @@
 //! No genera movimientos ni certifica accesos XYZ, profundidad axial o maquina.
 
 use cam_libre_visor::cam_geometry::contact_solver::{ContactQuery, ContactSolver};
+#[cfg(test)]
 use cam_libre_visor::cam_geometry::service::ContactEngineLimits;
 use cam_libre_visor::cam_geometry::stl::GeometryAffine;
 use cam_libre_visor::cam_geometry::tool_profile::{CutterGeometry, CutterProfile};
 use cam_libre_visor::cam_inputs::{AreaXY, Bounds};
+#[cfg(test)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -35,7 +37,7 @@ pub mod multilevel;
 #[path = "validation_lab.rs"]
 mod validation_lab;
 
-// Diagnostico temporal de rendimiento Z. Solo en fronteras de fases: nunca
+// Diagnostico de rendimiento Z. Solo en fronteras de fases: nunca
 // dentro de consultas, celdas o segmentos. No altera decisiones ni presupuestos.
 // El adaptador instala un receptor por hilo durante el trabajo; el nucleo no
 // depende de la aplicacion ni de la UI. Los tests aislados conservan su traza.
@@ -592,6 +594,7 @@ pub struct LevelGeometry<'a> {
 }
 
 impl<'a> LevelGeometry<'a> {
+    #[cfg(test)]
     pub fn from_stl(
         path: &Path,
         affine: GeometryAffine,

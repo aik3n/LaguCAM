@@ -311,7 +311,9 @@ impl fmt::Display for PostError {
                 "El perfil no implementa la parada exacta solicitada; solo simulacion nominal"
             }
             Self::ZeroLengthMotion => "Movimiento CAM de longitud nula",
-            Self::RoundedMotionLost => "La precision NC hace desaparecer un movimiento CAM",
+            Self::RoundedMotionLost => {
+                "La precision NC hace desaparecer todos los movimientos propios de una operacion"
+            }
             Self::NumericRange => "Valor NC fuera de rango representable",
             Self::OutputTooLarge => {
                 "El programa NC supera el presupuesto de 512 MiB o no hay memoria para reservarlo"
@@ -526,18 +528,39 @@ fn emit_move(
     movement: &PostMove,
     last_written: &mut Option<[String; 3]>,
     feed: Option<&str>,
-) -> Result<(), PostError> {
+) -> Result<bool, PostError> {
     if movement.from_work_mm == movement.to_work_mm {
         return Err(PostError::ZeroLengthMotion);
     }
     let from = formatted_position(movement.from_work_mm, profile.units, profile.xyz_decimals)?;
     let to = formatted_position(movement.to_work_mm, profile.units, profile.xyz_decimals)?;
-    if from == to
-        || last_written
-            .as_ref()
-            .is_some_and(|previous| previous == &to)
+    if last_written
+        .as_ref()
+        .is_some_and(|previous| previous != &from)
     {
-        return Err(PostError::RoundedMotionLost);
+        return Err(PostError::DiscontinuousPath);
+    }
+    if from == to {
+        // Cuantizacion exclusiva de salida. No modifica la trayectoria CAM.
+        // Conservar F modal y la anotacion de parada nominal, sin inventar XYZ.
+        let mut line = String::new();
+        if movement.kind != PlannedMoveKind::RapidTraverse
+            && let Some(feed) = feed
+        {
+            line.push('F');
+            line.push_str(feed);
+        }
+        if movement.stop_after {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str("(CAM STOP REQUIRED - NOMINAL SIMULATION ONLY)");
+        }
+        if !line.is_empty() {
+            output.line(&line)?;
+        }
+        // No adelantar last_written: el primer desplazamiento real conserva XYZ.
+        return Ok(false);
     }
     let first = last_written.is_none();
     let mut line = if movement.kind == PlannedMoveKind::RapidTraverse {
@@ -570,7 +593,7 @@ fn emit_move(
     }
     output.line(&line)?;
     *last_written = Some(to);
-    Ok(())
+    Ok(true)
 }
 
 /// Emite el posicionamiento definido por el planificador. Las ordenes Z y XY
@@ -596,10 +619,11 @@ fn emit_entry(
     for movement in planned.transition.iter().flatten() {
         let from = formatted_position(movement.from_work_mm, profile.units, profile.xyz_decimals)?;
         let to = formatted_position(movement.to_work_mm, profile.units, profile.xyz_decimals)?;
-        if from == to {
-            return Err(PostError::RoundedMotionLost);
+        // Se conservan las ordenes explicitas Z/XY de entrada. Solo contar
+        // desplazamientos que realmente existen en el NC redondeado.
+        if from != to {
+            count += 1;
         }
-        count += 1;
     }
     output.line(&format!("G0 Z{top_z}"))?;
     output.line(&format!("G0 X{} Y{}", target_words[0], target_words[1]))?;
@@ -764,6 +788,7 @@ fn emit_plan(
         // Comparar las palabras realmente redondeadas; no emitir F en G0.
         let mut last_effective: Option<f64> = None;
         let mut modal_feed: Option<String> = None;
+        let mut own_motion_count = 0;
         for movement in operation.moves_work_mm {
             let effective = movement
                 .feed_mm_min
@@ -790,7 +815,7 @@ fn emit_plan(
             let print_feed = next_feed
                 .as_deref()
                 .filter(|word| modal_feed.as_deref() != Some(*word));
-            emit_move(
+            let emitted = emit_move(
                 &mut output,
                 profile,
                 movement,
@@ -800,14 +825,20 @@ fn emit_plan(
             if let Some(word) = next_feed {
                 modal_feed = Some(word);
             }
-            count += 1;
+            if emitted {
+                own_motion_count += 1;
+            }
         }
+        if own_motion_count == 0 {
+            return Err(PostError::RoundedMotionLost);
+        }
+        count += own_motion_count;
         if mode == NcGenerationMode::Batch {
             spans.push(NcOperationSpan {
                 operation_index: i,
                 lines: first_motion_line..output.physical_lines + 1,
-                motion_count: incoming_moves + operation.moves_work_mm.len(),
-                own_motion_count: operation.moves_work_mm.len(),
+                motion_count: incoming_moves + own_motion_count,
+                own_motion_count,
             });
         }
     }
@@ -948,6 +979,44 @@ mod batch_generation_tests {
         assert_eq!(segments.len(), count);
         assert_eq!(segments.first().unwrap().from_model_mm, [0.0, 0.0, 0.0]);
         assert_eq!(segments.last().unwrap().to_model_mm, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn precision_batch_counts_only_interpreted_displacements() {
+        let a = operation([0.0, 0.0, 12.0], [0.0, 0.0, 1.0]);
+        let b = operation([0.00001, 0.0, 12.0], [0.00001, 0.0, 2.0]);
+        let mut b = b.to_vec();
+        let extra = PostMove {
+            kind: PlannedMoveKind::Cutting,
+            from_work_mm: b[0].to_work_mm,
+            to_work_mm: [0.00002, 0.0, 2.0],
+            pass_index: 0,
+            feed_mm_min: Some(125.0),
+            stop_after: false,
+        };
+        b[1].from_work_mm = extra.to_work_mm;
+        // Retract at the same XY; both XY coordinates round identically.
+        b[1].to_work_mm[0] = extra.to_work_mm[0];
+        b.insert(1, extra);
+        let profile = PostProcessorProfile::grbl_3axis_mm();
+        let paths = [op(&a, None, 100.0, 12.0), op(&b, None, 220.0, 12.0)];
+        let nc = generate_simulation_batch_with_provenance(&profile, &paths).unwrap();
+        assert_eq!(nc.nc().cam_move_count, 4);
+        assert!(
+            nc.spans()
+                .iter()
+                .all(|s| s.motion_count == 2 && s.own_motion_count == 2)
+        );
+        use crate::material_sim::{CutterShape, CutterSpec, material_program_from_generated_batch};
+        let cutter = CutterSpec {
+            shape: CutterShape::Flat,
+            diameter_mm: 1.0,
+            cutting_length_mm: 12.0,
+        };
+        let (_, program) =
+            material_program_from_generated_batch(&nc, &[cutter, cutter], Ok).unwrap();
+        assert_eq!(program.operation_range(0).unwrap().len(), 2);
+        assert_eq!(program.operation_range(1).unwrap().len(), 2);
     }
 
     #[test]
@@ -1486,7 +1555,7 @@ mod tests {
     }
 
     #[test]
-    fn precision_must_not_disappear_real_movements() {
+    fn precision_rejects_an_operation_without_any_representable_motion() {
         let path = [PostMove {
             kind: PlannedMoveKind::Cutting,
             from_work_mm: [0.0, 0.0, 0.0],
@@ -1505,6 +1574,119 @@ mod tests {
             )
             .unwrap_err(),
             PostError::RoundedMotionLost
+        );
+    }
+
+    #[test]
+    fn precision_skips_only_equal_rounded_positions_and_preserves_feed() {
+        use crate::nc_contract::{NcDistanceMode, NcEventKind, NcInitialState, NcSpindleMode};
+        use crate::nc_interpreter::interpret_program;
+        let mut path = vec![
+            PostMove {
+                kind: PlannedMoveKind::Cutting,
+                from_work_mm: [0.0, 0.0, 0.0],
+                to_work_mm: [0.00001, 0.0, 0.0],
+                pass_index: 0,
+                feed_mm_min: Some(125.0),
+                stop_after: false,
+            },
+            PostMove {
+                kind: PlannedMoveKind::Cutting,
+                from_work_mm: [0.00001, 0.0, 0.0],
+                to_work_mm: [25.4, 0.0, 0.0],
+                pass_index: 0,
+                feed_mm_min: Some(125.0),
+                stop_after: false,
+            },
+            PostMove {
+                kind: PlannedMoveKind::Cutting,
+                from_work_mm: [25.4, 0.0, 0.0],
+                to_work_mm: [25.40001, 0.0, 0.0],
+                pass_index: 0,
+                feed_mm_min: None,
+                stop_after: false,
+            },
+            PostMove {
+                kind: PlannedMoveKind::Cutting,
+                from_work_mm: [25.40001, 0.0, 0.0],
+                to_work_mm: [50.8, 0.0, 0.0],
+                pass_index: 0,
+                feed_mm_min: None,
+                stop_after: false,
+            },
+        ];
+        for units in [PostUnits::Millimeters, PostUnits::Inches] {
+            for decimals in 1..=4 {
+                let mut profile = PostProcessorProfile::grbl_3axis_mm();
+                profile.units = units;
+                profile.xyz_decimals = decimals;
+                profile.suppress_unchanged_axes = true;
+                let before = path.clone();
+                let nc = generate_program(
+                    &profile,
+                    PostInput {
+                        moves_work_mm: &path,
+                        conditions: conditions(),
+                    },
+                )
+                .unwrap();
+                assert_eq!(path, before);
+                assert_eq!(nc.cam_move_count, 2);
+                let trace = interpret_program(
+                    &nc.text,
+                    NcInitialState {
+                        position_work_mm: nc.required_first_move_position_work_mm,
+                        units: NcUnits::Millimeters,
+                        distance_mode: NcDistanceMode::Absolute,
+                        feed_mm_min: None,
+                        spindle_rpm: None,
+                        spindle_mode: NcSpindleMode::Stopped,
+                        tool_number: None,
+                    },
+                )
+                .unwrap();
+                let motion: Vec<_> = trace
+                    .events
+                    .iter()
+                    .filter_map(|e| match e.kind {
+                        NcEventKind::Motion(m) => Some(m),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(motion.len(), 2);
+                assert_eq!(motion[0].to_work_mm, [25.4, 0.0, 0.0]);
+                assert_eq!(motion[1].to_work_mm, [50.8, 0.0, 0.0]);
+                let expected = 125.0 / units.mm_per_unit();
+                let expected = format_number(expected, profile.feed_decimals)
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+                    * units.mm_per_unit();
+                assert_eq!(motion[0].effective_feed_mm_min, Some(expected));
+                assert_eq!(motion[1].effective_feed_mm_min, Some(254.0));
+                assert!(
+                    nc.text
+                        .lines()
+                        .find(|line| line.starts_with("G1 "))
+                        .is_some_and(|line| line.contains(" Y") && line.contains(" Z"))
+                );
+            }
+        }
+        path[2].stop_after = true;
+        let profile = PostProcessorProfile::grbl_3axis_mm();
+        let input = PostInput {
+            moves_work_mm: &path,
+            conditions: conditions(),
+        };
+        assert_eq!(
+            generate_program(&profile, input),
+            Err(PostError::UnsupportedExactStop)
+        );
+        let nc = generate_simulation_program(&profile, input).unwrap();
+        assert_eq!(nc.cam_move_count, 2);
+        assert!(
+            nc.text
+                .contains("(CAM STOP REQUIRED - NOMINAL SIMULATION ONLY)")
         );
     }
 

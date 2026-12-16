@@ -14,10 +14,10 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
     Ok(())
 }
 
-/// Solo acepta el resultado multinivel completo con corte. La politica
-/// SimulationOnly se asigna en el adaptador de ejecucion CAM.
+/// Convierte la ruta 2D experimental que alcanza el fondo, incluso si queda
+/// residual nominal. Rechaza bloqueos, discontinuidades y resultados sin corte.
+/// El adaptador CAM impone SimulationOnly; no certifica seguridad de maquina.
 /// floor_z y clearance_z proceden de las entradas fisicas ya resueltas.
-/// No existe un plano de aproximacion local unico: approach_z = clearance_z.
 /// pass_index identifica el nivel (no una pasada individual del raster).
 pub(super) fn convert_layered_plan(
     plan: &LayeredPlan,
@@ -25,33 +25,9 @@ pub(super) fn convert_layered_plan(
     clearance_z: f64,
     cancel: &AtomicBool,
 ) -> Result<(PlannedToolpath, ValidationReport), String> {
-    convert_layered(plan, floor_z, clearance_z, false, cancel)
-}
-
-/// Conversion exclusiva de vista experimental: admitir residual nominal al alcanzar
-/// el fondo, nunca un prefijo bloqueado ni una secuencia estructuralmente invalida.
-/// El adaptador CAM impone SimulationOnly.
-pub(super) fn convert_planar_preview(
-    plan: &LayeredPlan,
-    floor_z: f64,
-    clearance_z: f64,
-    cancel: &AtomicBool,
-) -> Result<(PlannedToolpath, ValidationReport), String> {
-    convert_layered(plan, floor_z, clearance_z, true, cancel)
-}
-
-fn convert_layered(
-    plan: &LayeredPlan,
-    floor_z: f64,
-    clearance_z: f64,
-    planar_preview: bool,
-    cancel: &AtomicBool,
-) -> Result<(PlannedToolpath, ValidationReport), String> {
     check_cancel(cancel)?;
     match plan.status {
-        LayerStatus::ReachedFloor => {}
-        LayerStatus::Incomplete if planar_preview => {}
-        LayerStatus::Incomplete => return Err("Desbaste Z incompleto".into()),
+        LayerStatus::ReachedFloor | LayerStatus::Incomplete => {}
         LayerStatus::Blocked { z_mm } => {
             if let Some(layer) = plan.layers.iter().find(|layer| layer.z_mm == z_mm) {
                 return Err(format!(
@@ -278,10 +254,8 @@ mod tests {
     }
 
     #[test]
-    fn rough_z_neutral_adapter_rejects_noncomplete_status_and_wrong_floor() {
+    fn rough_z_neutral_adapter_rejects_blocked_status_and_wrong_floor() {
         let mut source = fixture();
-        source.status = LayerStatus::Incomplete;
-        assert!(convert(&source).unwrap_err().contains("incompleto"));
         source.status = LayerStatus::Blocked { z_mm: 2.0 };
         source.layers[0].deferred = 3;
         source.layers[0].entry_not_found = 2;
@@ -304,16 +278,15 @@ mod tests {
         let mut source = fixture();
         source.status = LayerStatus::Incomplete;
         source.layers[1].residual.unresolved_estimate_mm2 = 2.5;
-        assert!(convert(&source).is_err());
-        let (path, report) = convert_planar_preview(&source, 1.0, 10.0, &c).unwrap();
+        let (path, report) = convert_layered_plan(&source, 1.0, 10.0, &c).unwrap();
         assert_eq!(path.moves.len(), source.moves.len());
         assert!(report.is_structurally_valid());
-        assert!(convert_planar_preview(&source, 0.0, 10.0, &c).is_err());
+        assert!(convert_layered_plan(&source, 0.0, 10.0, &c).is_err());
         source.layers[0].deferred = 1;
-        assert!(convert_planar_preview(&source, 1.0, 10.0, &c).is_err());
+        assert!(convert_layered_plan(&source, 1.0, 10.0, &c).is_err());
         source.layers[0].deferred = 0;
         source.status = LayerStatus::Blocked { z_mm: 2.0 };
-        assert!(convert_planar_preview(&source, 1.0, 10.0, &c).is_err());
+        assert!(convert_layered_plan(&source, 1.0, 10.0, &c).is_err());
     }
 
     #[test]

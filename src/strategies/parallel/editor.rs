@@ -20,6 +20,7 @@ pub(crate) fn show_strategy_fields(
     units: WorkUnits,
     running: bool,
     geometry_step_mm: Option<f64>,
+    clearance_mm: f64,
 ) {
     ui.separator();
     ui.add_enabled_ui(!running, |ui| {
@@ -89,9 +90,12 @@ pub(crate) fn show_strategy_fields(
             ui.colored_label(ui.visuals().warn_fg_color, "Sobrematerial inválido");
         }
     });
+    ui.separator();
+    ui.small("Plano de aproximación nominal sobre bruto/STL; la trayectoria calculada puede requerir una altura mayor.");
+    show_motion_fields(ui, p, units, running, clearance_mm);
 }
 
-pub(crate) fn show_motion_fields(
+fn show_motion_fields(
     ui: &mut egui::Ui,
     p: &mut Parameters,
     units: WorkUnits,

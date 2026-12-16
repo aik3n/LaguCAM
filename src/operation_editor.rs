@@ -64,7 +64,6 @@ enum OperationEditorTab {
     Estrategia,
     Area,
     Condiciones,
-    Movimientos,
 }
 
 /// Editor unico de seis cotas en el sistema de trabajo.
@@ -356,7 +355,7 @@ impl OperationEditor {
         if project.selection == Selection::Operations {
             return Some((Target::Clearance, project.clearance_mm));
         }
-        if self.editor_tab != OperationEditorTab::Movimientos || self.confirm_delete_operation {
+        if self.editor_tab != OperationEditorTab::Estrategia || self.confirm_delete_operation {
             return None;
         }
         let index = self.editing?;
@@ -477,9 +476,6 @@ impl OperationEditor {
                     }
                     if ui.selectable_label(tab == OperationEditorTab::Condiciones, "Condiciones").clicked() {
                         tab = OperationEditorTab::Condiciones;
-                    }
-                    if ui.selectable_label(tab == OperationEditorTab::Movimientos, "Movimientos").clicked() {
-                        tab = OperationEditorTab::Movimientos;
                     }
                 });
                 ui.separator();
@@ -607,10 +603,10 @@ impl OperationEditor {
                                 }
                                 match &mut draft.kind {
                                     OperationKind::ParallelTest(p) => parallel_editor::show_strategy_fields(
-                                        ui, p, units, running, cam.geometry_step_mm(),
+                                        ui, p, units, running, cam.geometry_step_mm(), project.clearance_mm,
                                     ),
                                     OperationKind::RoughZ(p) => rough_z_editor::show_strategy_fields(
-                                        ui, p, units, running,
+                                        ui, p, draft.conditions, units, running, project.clearance_mm,
                                     ),
                                     OperationKind::Placeholder => {
                                         ui.small("Selecciona una estrategia para acceder a sus parametros.");
@@ -649,24 +645,6 @@ impl OperationEditor {
                                     });
                                 } else {
                                     ui.small("Selecciona una estrategia disponible para configurar F y S.");
-                                }
-                                if let OperationKind::RoughZ(p) = &mut draft.kind {
-                                    rough_z_editor::show_cutting_fields(ui, p, draft.conditions, units, running);
-                                }
-                            }
-                            OperationEditorTab::Movimientos => {
-                                ui.heading("Movimientos");
-                                match &mut draft.kind {
-                                    OperationKind::ParallelTest(p) => {
-                                        ui.small("Plano de aproximación nominal sobre bruto/STL; la trayectoria calculada puede requerir una altura mayor.");
-                                        parallel_editor::show_motion_fields(ui, p, units, running, project.clearance_mm);
-                                    }
-                                    OperationKind::RoughZ(p) => rough_z_editor::show_motion_fields(
-                                        ui, p, units, running, project.clearance_mm,
-                                    ),
-                                    OperationKind::Placeholder => {
-                                        ui.small("Selecciona una estrategia para configurar las alturas.");
-                                    }
                                 }
                             }
                         }
@@ -958,6 +936,38 @@ mod operation_editor_tabs_tests {
         assert!(draft.validate().is_err());
         draft.conditions.feed_mm_min = Some(1000.0);
         assert!(draft.validate().is_ok());
+    }
+
+    #[test]
+    fn approach_gizmo_belongs_only_to_strategy_tab() {
+        use crate::{motion_height_gizmo::Target, project::selection::Selection};
+        let mut project = Project::default();
+        let index = project.operations.add_parallel_test().unwrap();
+        project.selection = Selection::Operation(index);
+        let mut editor = OperationEditor::default();
+        editor.open_editor(index, &project);
+        assert_eq!(editor.height_context(&project), None);
+        editor.editor_tab = OperationEditorTab::Estrategia;
+        let approach = match &editor.editor_draft.as_ref().unwrap().kind {
+            OperationKind::ParallelTest(p) => p.approach_mm,
+            _ => panic!("Falta estrategia paralela"),
+        };
+        assert_eq!(
+            editor.height_context(&project),
+            Some((Target::Approach(index), approach))
+        );
+        editor.editor_tab = OperationEditorTab::Condiciones;
+        assert_eq!(editor.height_context(&project), None);
+        editor.editor_tab = OperationEditorTab::Area;
+        assert_eq!(editor.height_context(&project), None);
+        editor.editor_tab = OperationEditorTab::Estrategia;
+        editor.editor_draft.as_mut().unwrap().select_strategy(2);
+        assert_eq!(editor.height_context(&project), None);
+        project.selection = Selection::Operations;
+        assert_eq!(
+            editor.height_context(&project),
+            Some((Target::Clearance, project.clearance_mm))
+        );
     }
 
     #[test]
