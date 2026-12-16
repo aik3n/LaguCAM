@@ -623,9 +623,430 @@ fn rough_z_slice_probe_prepared_offsets_xy_and_obstacles() {
     );
 }
 
-// Backend XY experimental del laboratorio HTML. No hay proyeccion superior,
-// contacto STL ni publicacion de un resultado CAM/NC. El planificador conserva
-// sus candidatos, estado nominal de material, entradas, enlaces y avances.
+// Laboratorio Proyeccion Superior 03: union de proyecciones de bandas Z.
+// Se conserva la geometria convexa (tambien puntos/aristas) para consultar
+// filas de distinta densidad y certificar segmentos entre filas.
+const MAX_UPPER_POLYGONS: usize = 262_144;
+
+#[derive(Clone, Copy)]
+struct UpperPolygon {
+    points: [XY; 6],
+    len: usize,
+    bounds: Rect,
+}
+
+fn upper_clip(poly: &[XYZ], z: f64, above: bool) -> Vec<XYZ> {
+    let mut out = Vec::with_capacity(6);
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let inside = |p: XYZ| if above { p[2] >= z } else { p[2] <= z };
+        let ia = inside(a);
+        let ib = inside(b);
+        if ia {
+            out.push(a);
+        }
+        if ia != ib {
+            let (lo, hi) = if a[2] < b[2] { (a, b) } else { (b, a) };
+            let t = (z - lo[2]) / (hi[2] - lo[2]);
+            out.push([lo[0] + (hi[0] - lo[0]) * t, lo[1] + (hi[1] - lo[1]) * t, z]);
+        }
+    }
+    out
+}
+
+fn upper_polygon(tri: [XYZ; 3], lower: f64, higher: f64) -> Result<Option<UpperPolygon>, String> {
+    let clipped = upper_clip(&tri, lower, true);
+    let clipped = if higher.is_finite() {
+        upper_clip(&clipped, higher, false)
+    } else {
+        clipped
+    };
+    if clipped.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("Proyeccion superior no finita".into());
+    }
+    let mut points: Vec<XY> = clipped.into_iter().map(xy).collect();
+    points.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    points.dedup();
+    if points.is_empty() {
+        return Ok(None);
+    }
+    // Envolvente convexa del recorte de un triangulo; sin aproximar por caja.
+    fn half<'a>(iter: impl Iterator<Item = &'a XY>) -> Vec<XY> {
+        let mut h: Vec<XY> = Vec::with_capacity(6);
+        for &p in iter {
+            while h.len() >= 2
+                && xy_cross(
+                    xy_sub(h[h.len() - 1], h[h.len() - 2]),
+                    xy_sub(p, h[h.len() - 1]),
+                ) <= 0.0
+            {
+                h.pop();
+            }
+            h.push(p);
+        }
+        h
+    }
+    if points.len() > 2 {
+        let mut a = half(points.iter());
+        let mut b = half(points.iter().rev());
+        a.pop();
+        b.pop();
+        a.extend(b);
+        points = a;
+    }
+    if points.len() > 6 {
+        return Err("Poligono de proyeccion invalido".into());
+    }
+    let mut bounds = Rect {
+        min: points[0],
+        max: points[0],
+    };
+    let mut vertices = [[0.0; 2]; 6];
+    for (i, &p) in points.iter().enumerate() {
+        vertices[i] = p;
+        for axis in 0..2 {
+            bounds.min[axis] = bounds.min[axis].min(p[axis]);
+            bounds.max[axis] = bounds.max[axis].max(p[axis]);
+        }
+    }
+    Ok(Some(UpperPolygon {
+        points: vertices,
+        len: points.len(),
+        bounds,
+    }))
+}
+
+// El STL se lee una vez. Cada cara solo se recorta en las bandas que toca,
+// incluida toda la geometria por encima de la primera cota. Las bandas se
+// acumulan sin volver a dilatar ni recortar las anteriores.
+fn upper_add_triangle(
+    tri: [XYZ; 3],
+    cuts: &[f64],
+    bands: &mut [Vec<UpperPolygon>],
+    total: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let lo = tri[0][2].min(tri[1][2]).min(tri[2][2]);
+    let hi = tri[0][2].max(tri[1][2]).max(tri[2][2]);
+    let first = cuts.partition_point(|&z| z > hi);
+    let end = cuts
+        .partition_point(|&z| z > lo)
+        .saturating_add(1)
+        .min(cuts.len());
+    for i in first..end {
+        check_cancel(cancel)?;
+        let higher = if i == 0 { f64::INFINITY } else { cuts[i - 1] };
+        if let Some(poly) = upper_polygon(tri, cuts[i], higher)? {
+            if *total >= MAX_UPPER_POLYGONS {
+                return Err("Presupuesto de poligonos de proyeccion superior agotado".into());
+            }
+            push(&mut bands[i], poly)?;
+            *total += 1;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct UpperNode {
+    bounds: Rect,
+    range: Range<usize>,
+    children: Option<[usize; 2]>,
+}
+#[derive(Default)]
+struct UpperProjection {
+    polygons: Vec<UpperPolygon>,
+    nodes: Vec<UpperNode>,
+}
+fn upper_bounds_intersect(a: Rect, b: Rect) -> bool {
+    (0..2).all(|i| a.min[i] <= b.max[i] && b.min[i] <= a.max[i])
+}
+fn upper_index(
+    polys: &mut [UpperPolygon],
+    start: usize,
+    nodes: &mut Vec<UpperNode>,
+    cancel: &AtomicBool,
+) -> Result<usize, String> {
+    check_cancel(cancel)?;
+    let mut bounds = polys[0].bounds;
+    for p in &*polys {
+        for i in 0..2 {
+            bounds.min[i] = bounds.min[i].min(p.bounds.min[i]);
+            bounds.max[i] = bounds.max[i].max(p.bounds.max[i]);
+        }
+    }
+    let id = nodes.len();
+    push(
+        nodes,
+        UpperNode {
+            bounds,
+            range: start..start + polys.len(),
+            children: None,
+        },
+    )?;
+    if polys.len() > 8 {
+        let axis = if bounds.max[1] - bounds.min[1] > bounds.max[0] - bounds.min[0] {
+            1
+        } else {
+            0
+        };
+        let mid = polys.len() / 2;
+        polys.select_nth_unstable_by(mid, |a, b| {
+            a.bounds.min[axis].total_cmp(&b.bounds.min[axis])
+        });
+        let (left, right) = polys.split_at_mut(mid);
+        let l = upper_index(left, start, nodes, cancel)?;
+        let r = upper_index(right, start + mid, nodes, cancel)?;
+        nodes[id].children = Some([l, r]);
+    }
+    Ok(id)
+}
+impl UpperProjection {
+    fn add_band(
+        &mut self,
+        band: &mut Vec<UpperPolygon>,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        if band.is_empty() {
+            return Ok(());
+        }
+        self.polygons
+            .try_reserve(band.len())
+            .map_err(|_| "Memoria insuficiente para proyeccion superior")?;
+        self.polygons.append(band);
+        // Liberar almacenamiento de la banda ya incorporada.
+        *band = Vec::new();
+        self.nodes.clear();
+        upper_index(&mut self.polygons, 0, &mut self.nodes, cancel)?;
+        Ok(())
+    }
+    fn visit(
+        &self,
+        id: usize,
+        bounds: Rect,
+        queries: &mut usize,
+        cap: usize,
+        cancel: &AtomicBool,
+        f: &mut impl FnMut(&UpperPolygon) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        check_cancel(cancel)?;
+        let node = &self.nodes[id];
+        *queries = queries.saturating_add(1);
+        if *queries > cap {
+            return Err("Presupuesto de consultas de proyeccion superior agotado".into());
+        }
+        if !upper_bounds_intersect(node.bounds, bounds) {
+            return Ok(false);
+        }
+        if let Some([a, b]) = node.children {
+            return Ok(self.visit(a, bounds, queries, cap, cancel, f)?
+                || self.visit(b, bounds, queries, cap, cancel, f)?);
+        }
+        for p in &self.polygons[node.range.clone()] {
+            *queries = queries.saturating_add(1);
+            if *queries > cap {
+                return Err("Presupuesto de consultas de proyeccion superior agotado".into());
+            }
+            if upper_bounds_intersect(p.bounds, bounds) && f(p)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn blocked(&self, a: XY, b: XY, r: f64, cancel: &AtomicBool) -> Result<bool, String> {
+        if self.nodes.is_empty() {
+            return Ok(false);
+        }
+        let bounds = Rect {
+            min: std::array::from_fn(|i| a[i].min(b[i]) - r),
+            max: std::array::from_fn(|i| a[i].max(b[i]) + r),
+        };
+        let rr = (r - PLANAR_EPS).max(0.0).powi(2);
+        self.visit(0, bounds, &mut 0, usize::MAX, cancel, &mut |poly| {
+            let p = &poly.points[..poly.len];
+            let mut ina = false;
+            let mut inb = false;
+            for i in 0..p.len() {
+                let c = p[i];
+                let d = p[(i + 1) % p.len()];
+                ina ^= probe_crossing(c, d, a[1]).is_some_and(|x| a[0] < x);
+                inb ^= probe_crossing(c, d, b[1]).is_some_and(|x| b[0] < x);
+                let distance = planar_segment_distance2(a, b, c, d);
+                if distance < rr || distance == 0.0 {
+                    return Ok(true);
+                }
+            }
+            Ok(ina || inb)
+        })
+    }
+    fn intervals(
+        &self,
+        y: f64,
+        lo: f64,
+        hi: f64,
+        swap: bool,
+        radius: f64,
+        out: &mut Vec<XY>,
+        queries: &mut usize,
+        cap: usize,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        if self.nodes.is_empty() {
+            return Ok(());
+        }
+        let orient = |p: XY| if swap { [p[1], p[0]] } else { p };
+        let bounds = Rect {
+            min: orient([lo - radius, y - radius]),
+            max: orient([hi + radius, y + radius]),
+        };
+        self.visit(0, bounds, queries, cap, cancel, &mut |poly| {
+            let points = poly.points.map(orient);
+            let p = &points[..poly.len];
+            // Interior convexo + franjas de arista + discos de vertice, como LAB03.
+            let mut min = f64::INFINITY;
+            let mut max = f64::NEG_INFINITY;
+            let mut include = |v: f64| {
+                min = min.min(v);
+                max = max.max(v);
+            };
+            for i in 0..p.len() {
+                let a = p[i];
+                let b = p[(i + 1) % p.len()];
+                if a[1] == y {
+                    include(a[0]);
+                }
+                if let Some(x) = probe_crossing(a, b, y) {
+                    include(x);
+                }
+                let dy = (y - a[1]).abs();
+                if dy <= radius {
+                    let dx = ((radius - dy) * (radius + dy)).sqrt();
+                    include(a[0] - dx);
+                    include(a[0] + dx);
+                }
+                let d = xy_sub(b, a);
+                let length = xy_len(d);
+                if length > 0.0 {
+                    let n = [-d[1] / length * radius, d[0] / length * radius];
+                    let strip = [xy_add(a, n), xy_add(b, n), xy_sub(b, n), xy_sub(a, n)];
+                    for j in 0..4 {
+                        if strip[j][1] == y {
+                            include(strip[j][0]);
+                        }
+                        if let Some(x) = probe_crossing(strip[j], strip[(j + 1) % 4], y) {
+                            include(x);
+                        }
+                    }
+                }
+            }
+            // Cada poligono dilatado es convexo, por tanto su corte es un intervalo.
+            if min <= max {
+                push(out, [min, max])?;
+            }
+            Ok(false)
+        })?;
+        Ok(())
+    }
+}
+
+#[test]
+fn rough_z_upper_projection_accumulates_between_planes() {
+    let c = AtomicBool::new(false);
+    let tri = [[0.0, 0.0, 24.0], [10.0, 0.0, 22.0], [10.0, 10.0, 22.0]];
+    let cuts = [30.0, 20.0, 10.0];
+    let mut bands = vec![Vec::new(); 3];
+    let mut total = 0;
+    upper_add_triangle(tri, &cuts, &mut bands, &mut total, &c).unwrap();
+    assert_eq!(total, 1);
+    let mut upper = UpperProjection::default();
+    upper.add_band(&mut bands[0], &c).unwrap();
+    assert!(!upper.blocked([8.0, 2.0], [8.0, 2.0], 1.0, &c).unwrap());
+    for band in &mut bands[1..] {
+        upper.add_band(band, &c).unwrap();
+        assert!(upper.blocked([8.0, 2.0], [8.0, 2.0], 1.0, &c).unwrap());
+        assert!(upper.blocked([-2.0, 2.0], [12.0, 2.0], 1.0, &c).unwrap());
+        assert!(!upper.blocked([20.0, 2.0], [20.0, 2.0], 1.0, &c).unwrap());
+        let mut ranges = Vec::new();
+        upper
+            .intervals(2.0, -20.0, 30.0, false, 1.0, &mut ranges, &mut 0, 1000, &c)
+            .unwrap();
+        probe_union_intervals(&mut ranges).unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert!((ranges[0][1] - 11.0).abs() < 1e-8);
+        ranges.clear();
+        upper
+            .intervals(8.0, -20.0, 30.0, true, 1.0, &mut ranges, &mut 0, 1000, &c)
+            .unwrap();
+        assert!(ranges[0][0] <= 0.0 && ranges[0][1] > 8.0);
+    }
+}
+
+#[test]
+fn rough_z_upper_projection_incremental_matches_direct_rows() {
+    let c = AtomicBool::new(false);
+    let tris = [
+        [[0.0, 0.0, 32.0], [10.0, 0.0, 5.0], [0.0, 10.0, 16.0]],
+        [[4.0, 2.0, 23.0], [12.0, 2.0, 23.0], [12.0, 8.0, 23.0]],
+        [[-2.0, 4.0, 27.0], [-2.0, 4.0, 4.0], [-2.0, 4.0, 15.0]],
+    ];
+    let cuts = [30.0, 20.0, 10.0, 0.0];
+    let mut bands = vec![Vec::new(); cuts.len()];
+    let mut total = 0;
+    for tri in tris {
+        upper_add_triangle(tri, &cuts, &mut bands, &mut total, &c).unwrap();
+    }
+    let mut accumulated = UpperProjection::default();
+    for (i, band) in bands.iter_mut().enumerate() {
+        accumulated.add_band(band, &c).unwrap();
+        let mut direct = UpperProjection::default();
+        let mut polys = Vec::new();
+        for tri in tris {
+            if let Some(p) = upper_polygon(tri, cuts[i], f64::INFINITY).unwrap() {
+                polys.push(p);
+            }
+        }
+        direct.add_band(&mut polys, &c).unwrap();
+        for swap in [false, true] {
+            for j in -8..=56 {
+                let y = f64::from(j) * 0.25;
+                let mut a = Vec::new();
+                let mut b = Vec::new();
+                accumulated
+                    .intervals(y, -30.0, 30.0, swap, 1.5, &mut a, &mut 0, 10000, &c)
+                    .unwrap();
+                direct
+                    .intervals(y, -30.0, 30.0, swap, 1.5, &mut b, &mut 0, 10000, &c)
+                    .unwrap();
+                probe_union_intervals(&mut a).unwrap();
+                probe_union_intervals(&mut b).unwrap();
+                // Las bandas adyacentes pueden tocar con error de ultima cifra.
+                let merge_close = |v: Vec<XY>| {
+                    let mut out: Vec<XY> = Vec::new();
+                    for p in v {
+                        if let Some(last) = out.last_mut() {
+                            if p[0] <= last[1] + 1e-8 {
+                                last[1] = last[1].max(p[1]);
+                                continue;
+                            }
+                        }
+                        out.push(p);
+                    }
+                    out
+                };
+                let a = merge_close(a);
+                let b = merge_close(b);
+                assert_eq!(a.len(), b.len(), "z={} y={y} swap={swap}", cuts[i]);
+                for (p, q) in a.iter().zip(&b) {
+                    assert!((p[0] - q[0]).abs() < 1e-7 && (p[1] - q[1]).abs() < 1e-7);
+                }
+            }
+        }
+    }
+}
+
+// Backend XY experimental: seccion y proyeccion acumulada; conserva el
+// planificador existente. No certifica colisiones 3D ni exportacion NC.
 const PLANAR_EPS: f64 = 1e-6;
 
 pub(super) struct PlanarSection {
@@ -637,6 +1058,7 @@ pub(super) struct PlanarSection {
     material: Rect,
     workspace: Rect,
     offset: ProbeOffset,
+    upper: UpperProjection,
     axis: super::passes::PassAxis,
     tool: f64,
     allowance: f64,
@@ -811,6 +1233,7 @@ impl PlanarSection {
             material,
             workspace: Rect::area(inputs.workspace),
             offset,
+            upper: UpperProjection::default(),
             axis,
             tool,
             allowance: inputs.allowance_mm,
@@ -824,6 +1247,9 @@ impl PlanarSection {
         cancel: &AtomicBool,
     ) -> Result<bool, String> {
         check_cancel(cancel)?;
+        if self.upper.blocked(a, b, r, cancel)? {
+            return Ok(true);
+        }
         if !self.model_box.is_some_and(|q| planar_near_box(q, a, b, r)) {
             return Ok(false);
         }
@@ -958,6 +1384,8 @@ impl PlanarSection {
         graph.pitch_mm = Some(pitch);
         let mut crossings = Vec::new();
         let mut excluded = Vec::new();
+        let mut upper_queries = 0_usize;
+        let upper_cap = limits.max_queries - count.saturating_mul(cost);
         for j in 0..count {
             check_cancel(cancel)?;
             let y = bounds.min[across] + (j as f64 + 0.5) * pitch;
@@ -975,6 +1403,17 @@ impl PlanarSection {
                 let hi = (self.material.max[along] + dx).min(bounds.max[along]);
                 self.offset
                     .intervals(y, &mut crossings, &mut excluded, cancel)?;
+                self.upper.intervals(
+                    y,
+                    lo,
+                    hi,
+                    along == 1,
+                    self.offset.radius,
+                    &mut excluded,
+                    &mut upper_queries,
+                    upper_cap,
+                    cancel,
+                )?;
                 for &q in &self.exterior {
                     let dy = (q.min[across] - y).max(y - q.max[across]).max(0.0);
                     if dy <= self.tool {
@@ -1011,7 +1450,7 @@ impl PlanarSection {
             }
             graph.rows.push(row);
         }
-        graph.queries = count.saturating_mul(cost);
+        graph.queries = count.saturating_mul(cost).saturating_add(upper_queries);
         graph.edges = build_edges(&graph.rows, limits, cancel)?;
         Ok(graph)
     }
@@ -1151,7 +1590,7 @@ fn rough_z_planar_html_square_and_graph() {
         material: MaterialInput::Original,
     };
     for axis in [super::passes::PassAxis::X, super::passes::PassAxis::Y] {
-        let s = PlanarSection::new(&topology, input, axis, 1.0, &c).unwrap();
+        let mut s = PlanarSection::new(&topology, input, axis, 1.0, &c).unwrap();
         assert_eq!(
             s.classify([3.0, 4.0], [3.0, 8.0], 0.0, 0.0, &c).unwrap(),
             super::CenterClass::PossibleCut
@@ -1187,6 +1626,49 @@ fn rough_z_planar_html_square_and_graph() {
                 assert!(!s.model_blocked(e[0], e[1], 1.0, &c).unwrap());
             }
         }
+        // Un saliente superior no presente en la seccion modifica el grafo
+        // y la certificacion de segmentos en ambas direcciones.
+        let orient = |p: XYZ| {
+            if matches!(axis, super::passes::PassAxis::Y) {
+                [p[1], p[0], p[2]]
+            } else {
+                p
+            }
+        };
+        let point = xy(orient([10.5, 6.0, 0.0]));
+        assert!(!s.model_blocked(point, point, 1.0, &c).unwrap());
+        let tri = [[10.0, 5.0, 0.0], [12.0, 5.0, 0.0], [10.0, 7.0, 0.0]].map(orient);
+        let mut band = vec![upper_polygon(tri, -1.0, f64::INFINITY).unwrap().unwrap()];
+        s.upper.add_band(&mut band, &c).unwrap();
+        assert!(s.model_blocked(point, point, 1.0, &c).unwrap());
+        assert_eq!(
+            s.classify(point, point, 0.0, 0.0, &c).unwrap(),
+            super::CenterClass::ProtectedModel
+        );
+        let protected = s
+            .graph(
+                super::passes::scan_bounds(&level).unwrap(),
+                PassParameters {
+                    axis,
+                    max_step_percent: 100.0,
+                    boundary_resolution_mm: 0.05,
+                },
+                PassLimits {
+                    max_rows: 100,
+                    max_queries: 10000,
+                    max_edges: 1000,
+                },
+                &c,
+            )
+            .unwrap();
+        assert!(protected.queries > g.queries);
+        assert!(
+            protected.rows[3]
+                .intervals
+                .iter()
+                .all(|i| !(i.along_mm[0]..=i.along_mm[1]).contains(&10.5))
+        );
+        assert!(!protected.rows[3].intervals.is_empty());
     }
 }
 
@@ -1410,7 +1892,8 @@ pub(crate) fn plan_sections(
 }
 
 // El modo de medida sin planificar solo se usa en las regresiones de seccionado.
-// No se cierran huecos, no se proyecta el volumen superior ni se certifican poligonos.
+// No se cierran huecos. La planificacion incorpora las bandas superiores;
+// la medida aislada conserva la seccion original.
 // La vista SVG no interviene en la trayectoria.
 fn measure_slice_probe(
     path: &Path,
@@ -1442,6 +1925,16 @@ fn measure_slice_probe(
         .try_reserve_exact(targets.len())
         .map_err(|_| "Memoria insuficiente para ensayo STL")?;
     sections.resize_with(targets.len(), ProbeSection::default);
+    // Sobrematerial axial una sola vez; la dilatacion XY se aplica en consulta.
+    let projection_cuts: Vec<f64> = targets.iter().map(|z| z - inputs.allowance_mm).collect();
+    if projection_cuts.iter().any(|z| !z.is_finite())
+        || projection_cuts.windows(2).any(|w| w[0] <= w[1])
+    {
+        return Err("Cotas de proyeccion superior no representables".into());
+    }
+    let mut upper_bands = vec![Vec::<UpperPolygon>::new(); targets.len()];
+    let mut upper_total = 0_usize;
+    let mut upper_clip_s = 0.0;
     let started = Instant::now();
     let mut options = OpenOptions::new();
     options.read(true);
@@ -1486,6 +1979,17 @@ fn measure_slice_probe(
         }
         let lo = tri[0][2].min(tri[1][2]).min(tri[2][2]);
         let hi = tri[0][2].max(tri[1][2]).max(tri[2][2]);
+        if planar_preview {
+            let t = Instant::now();
+            upper_add_triangle(
+                tri,
+                &projection_cuts,
+                &mut upper_bands,
+                &mut upper_total,
+                cancel,
+            )?;
+            upper_clip_s += t.elapsed().as_secs_f64();
+        }
         let first = targets.partition_point(|&z| z > hi);
         let end = targets.partition_point(|&z| z >= lo);
         for i in first..end {
@@ -1515,6 +2019,13 @@ fn measure_slice_probe(
     }
     let cut_s = started.elapsed().as_secs_f64();
     let mut planar_s = 0.0;
+    let mut upper = UpperProjection::default();
+    if planar_preview {
+        trace_line(format_args!(
+            "UPPER_BEGIN bands={} polygons={upper_total} clip_s={upper_clip_s:.6}",
+            targets.len()
+        ));
+    }
     let mut planar_levels = 0_usize;
     let mut planar_passes = 0_usize;
     let mut planar_complements = 0_usize;
@@ -1572,14 +2083,27 @@ fn measure_slice_probe(
     }
     let swap = matches!(p.passes.axis, super::passes::PassAxis::Y);
     trace_line(format_args!(
-        "SLICE_OFFSET_BEGIN tool_radius={tool} finish_radius={finish} rough_radius={rough} pitch_mm={pitch} axis={:?} projection=none",
+        "SLICE_OFFSET_BEGIN tool_radius={tool} finish_radius={finish} rough_radius={rough} pitch_mm={pitch} axis={:?} projection=accumulated_for_planning",
         p.passes.axis
     ));
     let height = 100 + 395 * targets.len().div_ceil(3);
     let mut svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' width='1190' height='{height}' viewBox='0 0 1190 {height}' font-family='sans-serif'><rect width='100%' height='100%' fill='#e2e8f0'/><text x='20' y='32' font-size='22' font-weight='bold' fill='#172554'>LaguCAM · Offsets de secciones horizontales</text><text x='20' y='57' font-size='13' fill='#334155'>Gris: modelo · Azul claro: radio + sobrematerial · Amarillo: reserva lateral · Rojo: obstáculos de la sección + radio</text><text x='20' y='75' font-size='12' fill='#334155'>Radio={tool:.3} mm · offset final={finish:.3} · offset desbaste={rough:.3} · Sin proyección superior ni control de colisiones</text>"
+        "<svg xmlns='http://www.w3.org/2000/svg' width='1190' height='{height}' viewBox='0 0 1190 {height}' font-family='sans-serif'><rect width='100%' height='100%' fill='#e2e8f0'/><text x='20' y='32' font-size='22' font-weight='bold' fill='#172554'>LaguCAM · Offsets de secciones horizontales</text><text x='20' y='57' font-size='13' fill='#334155'>Gris: modelo · Azul claro: radio + sobrematerial · Amarillo: reserva lateral · Rojo: obstáculos de la sección + radio</text><text x='20' y='75' font-size='12' fill='#334155'>Radio={tool:.3} mm · offset final={finish:.3} · offset desbaste={rough:.3} · Vista de sección original (proyección superior aplicada al cálculo, no dibujada); sin certificación 3D</text>"
     );
     for (i, (section, &z)) in sections.iter().zip(&targets).enumerate() {
+        if planar_preview {
+            let t = Instant::now();
+            let added = upper_bands[i].len();
+            upper.add_band(&mut upper_bands[i], cancel)?;
+            trace_line(format_args!(
+                "UPPER_LEVEL level={}/{} z={z} added={added} polygons={} nodes={} index_s={:.6}",
+                i + 1,
+                targets.len(),
+                upper.polygons.len(),
+                upper.nodes.len(),
+                t.elapsed().as_secs_f64()
+            ));
+        }
         check_cancel(cancel)?;
         let t = Instant::now();
         reserved_bytes = reserved_bytes.saturating_add(
@@ -1688,7 +2212,7 @@ fn measure_slice_probe(
             operation.max[2] = previous;
             // Igual que planSlice: material nominal independiente por seccion.
             // Las alturas de material barrido se conservan solo para los traslados.
-            // No proyectar geometria superior ni verificar colisiones.
+            // Proyeccion superior del modelo; no audita material pendiente ni colisiones 3D.
             let local = LevelInputs {
                 stock,
                 operation,
@@ -1696,7 +2220,8 @@ fn measure_slice_probe(
                 material: MaterialInput::Original,
                 ..inputs
             };
-            let planar = PlanarSection::new(&topology, local, p.passes.axis, tool, cancel)?;
+            let mut planar = PlanarSection::new(&topology, local, p.passes.axis, tool, cancel)?;
+            planar.upper = std::mem::take(&mut upper);
             let mut geometry = LevelGeometry {
                 level: Level::new(local, cancel)?,
                 solver: None,
@@ -1763,6 +2288,14 @@ fn measure_slice_probe(
                 &mut planar_out,
                 cancel,
             )?;
+            // Reutilizar la proyeccion, no duplicarla para el siguiente nivel.
+            upper = std::mem::take(
+                &mut geometry
+                    .planar
+                    .as_mut()
+                    .ok_or("Falta dominio planar")?
+                    .upper,
+            );
             push(
                 &mut planar_records,
                 LayerRecord {

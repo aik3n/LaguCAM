@@ -2,8 +2,9 @@
 
 Referencia del dominio continuo de `src/strategies/rough_z/geometry.rs`,
 conservada para regresiones y futura validación geométrica. No describe una
-segunda estrategia de producción: LaguCAM 0.1.294 planifica el desbaste Z por
-secciones horizontales 2D, con trayectoria multinivel y simulación experimental.
+segunda estrategia de producción: LaguCAM planifica el desbaste Z por
+secciones horizontales 2D con proyección superior acumulada, trayectoria multinivel
+y simulación experimental; la validación de la revisión 0.1.296 está pendiente.
 Véase [PLAN_DESBASTE_Z.md](PLAN_DESBASTE_Z.md) para el alcance vigente.
 Las consultas de contacto superior descritas a continuación pertenecen al
 modelo continuo de referencia y no certifican el recorrido 2D publicado.
