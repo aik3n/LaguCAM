@@ -2819,40 +2819,6 @@ impl LevelGeometry<'_> {
         limits: ComplementLimits,
         cancel: &AtomicBool,
     ) -> Result<ComplementedLevel, String> {
-        self.plan_complemented_level_filtered(
-            pass_params,
-            pass_limits,
-            material_params,
-            material_limits,
-            sense,
-            planning_limits,
-            turn_params,
-            turn_limits,
-            entry_params,
-            entry_limits,
-            params,
-            limits,
-            cancel,
-            |_| Ok(true),
-        )
-    }
-    pub(super) fn plan_complemented_level_filtered(
-        &mut self,
-        pass_params: PassParameters,
-        pass_limits: PassLimits,
-        material_params: MaterialParameters,
-        material_limits: MaterialLimits,
-        sense: PassSense,
-        planning_limits: PlanningLimits,
-        turn_params: TurnParameters,
-        turn_limits: TurnLimits,
-        entry_params: EntryParameters,
-        entry_limits: EntryLimits,
-        params: ComplementParameters,
-        limits: ComplementLimits,
-        cancel: &AtomicBool,
-        mut admissible: impl FnMut(&ComplementedLevel) -> Result<bool, String>,
-    ) -> Result<ComplementedLevel, String> {
         validate(params, limits, pass_params.max_step_percent)?;
         let mut best: Option<(ComplementedLevel, [f64; 4])> = None;
         let mut graphs = CandidateGraphs::default();
@@ -2915,27 +2881,14 @@ impl LevelGeometry<'_> {
             ));
             trace.finish();
             if best.as_ref().is_none_or(|(_, old)| lab_better(&rank, old)) {
-                if admissible(&candidate)? {
-                    best = Some((candidate, rank));
-                } else {
-                    trace_line(format_args!(
-                        "AXIAL_CANDIDATE_REJECT z={} candidate={}",
-                        self.level.inputs.z_mm,
-                        index + 1
-                    ));
-                }
+                best = Some((candidate, rank));
             }
         }
         // El replay final no consume los grafos. Liberarlos antes de reservar
         // el dominio fresco y las muestras de avance de la ruta elegida.
         drop(graphs);
         check_cancel(cancel)?;
-        let (mut plan, _) = best.ok_or_else(|| {
-            format!(
-                "No hay candidato Z compatible con el material anterior en Z={}",
-                self.level.inputs.z_mm
-            )
-        })?;
+        let (mut plan, _) = best.ok_or_else(|| "No hay candidato Z".to_string())?;
         trace_line(format_args!(
             "SELECTED z={} candidate={}",
             self.level.inputs.z_mm,

@@ -327,7 +327,7 @@ impl ZReport {
         let file = std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
             .map(std::path::PathBuf::from)
-            .map(|p| p.join("Desktop").join("LaguCAM_0.1.300_desbaste_Z.txt"))
+            .map(|p| p.join("Desktop").join("LaguCAM_0.1.301_desbaste_Z.txt"))
             .ok_or_else(|| "No se encuentra el escritorio".to_string())
             .and_then(|p| std::fs::File::create(p).map_err(|e| e.to_string()));
         match file {
@@ -337,7 +337,7 @@ impl ZReport {
         z_report_line(concat!(
             "LaguCAM ",
             env!("CARGO_PKG_VERSION"),
-            " Rough Z stock geometrico"
+            " Rough Z nominal por secciones; sin certificacion axial por barrido"
         ));
         Self
     }
@@ -502,7 +502,7 @@ pub(super) fn start(
                     return Err("El STL cambio durante el calculo Z".into());
                 }
                 z_report_line(&format!(
-                    "[CAM Z TRACE] PLANAR_PUBLISH levels={} moves={} residual_sum_mm2={residual:.6} policy=SimulationOnly collision_check=none",
+                    "[CAM Z TRACE] PLANAR_PUBLISH levels={} moves={} residual_sum_mm2={residual:.6} policy=SimulationOnly collision_check=none axial_certification=none",
                     match &outcome.details {
                         StrategyResultDetails::RoughZ(d) => d.levels,
                         _ => 0,

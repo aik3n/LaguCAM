@@ -18,10 +18,6 @@ pub mod passes;
 #[path = "material.rs"]
 pub mod material;
 
-#[cfg(test)]
-#[path = "axial_stock.rs"]
-mod axial_stock;
-
 #[path = "planning.rs"]
 pub mod planning;
 

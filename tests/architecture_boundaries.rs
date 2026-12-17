@@ -53,8 +53,6 @@ const CORES: &[(&str, &[&str])] = &[
             "geometry.rs",
             "passes.rs",
             "material.rs",
-            "axial_stock.rs",
-            "swept_stock.rs",
             "planning.rs",
             "turns.rs",
             "entries.rs",
