@@ -17,7 +17,7 @@
       50.252662658691406
     ],
     "sample_fnv64": "b2f043690b9e9f11",
-    "modified_unix_ms": 1794605238846
+    "modified_unix_ms": 1794810971107
   },
   "state": {
     "stock": {
@@ -142,7 +142,7 @@
           }
         },
         "status": "not_calculated",
-        "tool_id": "bf375eed-6157-403c-993a-2abc4ca69b27",
+        "tool_id": "47d0cfd4-9605-4294-9a61-80fd7e2659e3",
         "toolpath_id": null,
         "rough_z_layered": {
           "parameters": {
