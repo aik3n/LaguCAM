@@ -68,8 +68,22 @@ impl MaterialMailbox {
     }
 
     fn receive(&mut self) -> Result<Option<MaterialFrame>, String> {
+        self.receive_at(None)
+    }
+
+    // Keep absolute tile updates accumulated until the requested paused cursor
+    // is reached. A newer target supersedes the older one without dropping tiles.
+    fn receive_at(&mut self, target: Option<f64>) -> Result<Option<MaterialFrame>, String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
+        }
+        if let Some(target) = target {
+            if self.cursor != Some(target) {
+                if self.finished {
+                    return Err("Trabajador de material desconectado".into());
+                }
+                return Ok(None);
+            }
         }
         if let Some(cursor) = self.cursor.take() {
             return Ok(Some(MaterialFrame {
@@ -288,10 +302,25 @@ impl SparseRuntime {
     }
 
     pub fn receive(&self) -> Result<Option<MaterialFrame>, String> {
-        self.mailbox
+        // Serialize the decision with control changes; the worker never holds
+        // the clock and mailbox locks together.
+        let clock = self
+            .playback_clock
             .lock()
-            .map_err(|_| "Trabajador de material desconectado".to_string())?
-            .receive()
+            .map_err(|_| "Reloj de simulacion desconectado".to_string())?;
+        let target = clock.as_ref().and_then(|clock| {
+            let state = clock.state();
+            (!state.playing).then_some(state.playhead)
+        });
+        let mut mailbox = self
+            .mailbox
+            .lock()
+            .map_err(|_| "Trabajador de material desconectado".to_string())?;
+        if target.is_some() {
+            mailbox.receive_at(target)
+        } else {
+            mailbox.receive()
+        }
     }
 }
 
@@ -428,6 +457,46 @@ mod tests {
         assert_eq!(frame.cursor, 4.0);
         assert!(!frame.regions.is_empty());
         assert!(runtime.receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn paused_seek_hides_intermediate_frames_and_keeps_latest_tiles() {
+        let mut mailbox = MaterialMailbox::default();
+        mailbox.publish(MaterialFrame {
+            cursor: 1.0,
+            regions: vec![region(0, 5.0), region(1, 4.0)],
+        });
+        assert!(mailbox.receive_at(Some(4.0)).unwrap().is_none());
+        mailbox.publish(MaterialFrame {
+            cursor: 2.0,
+            regions: vec![region(0, 3.0)],
+        });
+        assert!(mailbox.receive_at(Some(3.0)).unwrap().is_none());
+        mailbox.publish(MaterialFrame {
+            cursor: 3.0,
+            regions: vec![region(1, 2.0)],
+        });
+        let frame = mailbox.receive_at(Some(3.0)).unwrap().unwrap();
+        assert_eq!(frame.cursor, 3.0);
+        assert_eq!(frame.regions.len(), 2);
+        assert_eq!(frame.regions[0].values, vec![3.0]);
+        assert_eq!(frame.regions[1].values, vec![2.0]);
+        assert!(mailbox.receive_at(Some(3.0)).unwrap().is_none());
+        mailbox.publish(MaterialFrame {
+            cursor: 0.0,
+            regions: vec![region(0, 10.0), region(1, 10.0)],
+        });
+        assert_eq!(mailbox.receive_at(Some(0.0)).unwrap().unwrap().cursor, 0.0);
+    }
+
+    #[test]
+    fn paused_seek_does_not_hide_worker_failure() {
+        let mut mailbox = MaterialMailbox::default();
+        mailbox.error = Some("error de prueba".into());
+        assert!(mailbox.receive_at(Some(4.0)).is_err());
+        mailbox.error = None;
+        mailbox.finished = true;
+        assert!(mailbox.receive_at(Some(4.0)).is_err());
     }
 
     #[test]
