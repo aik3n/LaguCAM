@@ -327,7 +327,7 @@ impl ZReport {
         let file = std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
             .map(std::path::PathBuf::from)
-            .map(|p| p.join("Desktop").join("LaguCAM_0.1.301_desbaste_Z.txt"))
+            .map(|p| p.join("Desktop").join("LaguCAM_0.1.302_desbaste_Z.txt"))
             .ok_or_else(|| "No se encuentra el escritorio".to_string())
             .and_then(|p| std::fs::File::create(p).map_err(|e| e.to_string()));
         match file {

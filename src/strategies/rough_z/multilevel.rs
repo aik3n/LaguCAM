@@ -200,8 +200,104 @@ fn probe_cut(triangle: [[f64; 3]; 3], z: f64) -> Result<ProbeCut, String> {
 #[derive(Default)]
 struct ProbeSection {
     endpoints: Vec<[u64; 2]>,
+    // Aristas contenidas en Z: extremos canonicos y tercer vertice por encima.
+    plane_edges: Vec<([[u64; 2]; 2], bool)>,
     tangencies: usize,
     coplanar: usize,
+}
+
+impl ProbeSection {
+    fn add_triangle(
+        &mut self,
+        tri: [XYZ; 3],
+        z: f64,
+        endpoint_count: &mut usize,
+        limit: usize,
+    ) -> Result<(), String> {
+        match probe_cut(tri, z)? {
+            ProbeCut::Empty => {}
+            ProbeCut::Tangent => self.tangencies += 1,
+            ProbeCut::Coplanar => self.coplanar += 1,
+            ProbeCut::Segment(points) => {
+                if (*endpoint_count).saturating_add(2) > limit {
+                    return Err("Ensayo STL: limite de extremos alcanzado".into());
+                }
+                let mut keys = points.map(|p| p.map(|v| if v == 0.0 { 0 } else { v.to_bits() }));
+                if tri.iter().filter(|p| p[2] == z).count() == 2 {
+                    keys.sort_unstable();
+                    push(&mut self.plane_edges, (keys, tri.iter().any(|p| p[2] > z)))?;
+                } else {
+                    self.endpoints
+                        .try_reserve(2)
+                        .map_err(|_| "Memoria insuficiente para extremos STL")?;
+                    self.endpoints.extend_from_slice(&keys);
+                }
+                *endpoint_count += 2;
+            }
+        }
+        Ok(())
+    }
+
+    // Conserva los anillos exactos de la seccion si son validos (incluidas las
+    // tapas). Las caras coplanares completas y contactos aislados permanecen
+    // protegidos por UpperProjection, que recorta con >= y conserva puntos y
+    // segmentos. No introducir las diagonales de triangulacion en los anillos.
+    // Si una arista compartida en Z duplica o ramifica el contorno, reconstruir
+    // el limite desde arriba mediante paridad, sin mover el plano de corte.
+    fn topology(
+        &self,
+        planar_preview: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(ProbeTopology, bool), String> {
+        if self.plane_edges.is_empty() {
+            return Ok((probe_topology(&self.endpoints, cancel)?, false));
+        }
+        let mut endpoints = Vec::new();
+        endpoints
+            .try_reserve_exact(self.endpoints.len() + 2 * self.plane_edges.len())
+            .map_err(|_| "Memoria insuficiente para topologia STL")?;
+        endpoints.extend_from_slice(&self.endpoints);
+        for (edge, _) in &self.plane_edges {
+            check_cancel(cancel)?;
+            endpoints.extend_from_slice(edge);
+        }
+        let raw = probe_topology(&endpoints, cancel)?;
+        if !planar_preview || raw.chains.iter().all(|chain| chain.closed) {
+            return Ok((raw, false));
+        }
+        let mut edges = Vec::new();
+        edges
+            .try_reserve_exact(self.plane_edges.len())
+            .map_err(|_| "Memoria insuficiente para aristas en plano STL")?;
+        edges.extend_from_slice(&self.plane_edges);
+        edges.sort_unstable_by_key(|(edge, _)| *edge);
+        // Sin aristas repetidas no hay evidencia de una costura tangencial:
+        // conservar el rechazo original de una seccion abierta.
+        if !edges.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Ok((raw, false));
+        }
+        drop(raw);
+        endpoints.truncate(self.endpoints.len());
+        let mut start = 0;
+        while start < edges.len() {
+            check_cancel(cancel)?;
+            let mut end = start + 1;
+            while end < edges.len() && edges[end].0 == edges[start].0 {
+                end += 1;
+            }
+            // En una malla manifold una arista tiene a lo sumo dos caras
+            // no coplanares incidentes. No ocultar geometria no manifold.
+            if end - start > 2 {
+                return Err("Seccion STL: arista en plano con mas de dos caras".into());
+            }
+            let above = edges[start..end].iter().filter(|(_, up)| *up).count();
+            if above % 2 == 1 {
+                endpoints.extend_from_slice(&edges[start].0);
+            }
+            start = end;
+        }
+        Ok((probe_topology(&endpoints, cancel)?, true))
+    }
 }
 
 // Topologia de diagnostico: igualdad exacta de extremos, sin soldar huecos.
@@ -2021,26 +2117,7 @@ fn measure_slice_probe(
         for i in first..end {
             check_cancel(cancel)?;
             let section = &mut sections[i];
-            match probe_cut(tri, targets[i])? {
-                ProbeCut::Empty => {}
-                ProbeCut::Tangent => section.tangencies += 1,
-                ProbeCut::Coplanar => section.coplanar += 1,
-                ProbeCut::Segment(points) => {
-                    if endpoint_count > MAX_ENDPOINTS - 2 {
-                        return Err("Ensayo STL: limite de extremos alcanzado".into());
-                    }
-                    section
-                        .endpoints
-                        .try_reserve(2)
-                        .map_err(|_| "Memoria insuficiente para extremos STL")?;
-                    for point in points {
-                        section
-                            .endpoints
-                            .push(point.map(|v| if v == 0.0 { 0 } else { v.to_bits() }));
-                    }
-                    endpoint_count += 2;
-                }
-            }
+            section.add_triangle(tri, targets[i], &mut endpoint_count, MAX_ENDPOINTS)?;
         }
     }
     let cut_s = started.elapsed().as_secs_f64();
@@ -2138,7 +2215,19 @@ fn measure_slice_probe(
                 .capacity()
                 .saturating_mul(std::mem::size_of::<[u64; 2]>()),
         );
-        let topology = probe_topology(&section.endpoints, cancel)?;
+        reserved_bytes = reserved_bytes.saturating_add(
+            section
+                .plane_edges
+                .capacity()
+                .saturating_mul(std::mem::size_of::<([[u64; 2]; 2], bool)>()),
+        );
+        let (topology, upper_limit) = section.topology(planar_preview, cancel)?;
+        if planar_preview && (section.coplanar != 0 || section.tangencies != 0 || upper_limit) {
+            trace_line(format_args!(
+                "SLICE_CRITICAL z={z} coplanar={} tangent={} upper_limit={upper_limit}",
+                section.coplanar, section.tangencies
+            ));
+        }
         let segments = topology.edges.len();
         let open = topology.adjacency.iter().filter(|v| v.len() == 1).count();
         let degree_two = topology.adjacency.iter().filter(|v| v.len() == 2).count();
@@ -2180,7 +2269,12 @@ fn measure_slice_probe(
                 ));
             }
         }
-        let radii = if other != 0 || section.coplanar != 0 || section.tangencies != 0 {
+        // El modo nominal protege las caras y tangencias en la proyeccion
+        // superior. Solo rechazar topologia abierta/ramificada; no rechazar
+        // una tapa valida por el mero hecho de coincidir con una cota Z.
+        let radii = if other != 0
+            || (!planar_preview && (section.coplanar != 0 || section.tangencies != 0))
+        {
             trace_line(format_args!(
                 "SLICE_OFFSET_SKIP z={z} other_chains={other} coplanar={} tangent={}",
                 section.coplanar, section.tangencies
@@ -2423,6 +2517,140 @@ fn measure_slice_probe(
         svg.len()
     ));
     Ok((svg, layered))
+}
+
+#[test]
+fn rough_z_slice_probe_critical_caps_and_seam() {
+    let c = AtomicBool::new(false);
+    // Caja con una costura horizontal triangulada en Z=1, sin cara interna.
+    let ring = [[0.0, 0.0], [8.0, 0.0], [8.0, 6.0], [0.0, 6.0]];
+    let mut tris = vec![
+        [xyz(ring[0], 0.0), xyz(ring[2], 0.0), xyz(ring[1], 0.0)],
+        [xyz(ring[0], 0.0), xyz(ring[3], 0.0), xyz(ring[2], 0.0)],
+        [xyz(ring[0], 2.0), xyz(ring[1], 2.0), xyz(ring[2], 2.0)],
+        [xyz(ring[0], 2.0), xyz(ring[2], 2.0), xyz(ring[3], 2.0)],
+    ];
+    for (lo, hi) in [(0.0, 1.0), (1.0, 2.0)] {
+        for i in 0..4 {
+            let a = ring[i];
+            let b = ring[(i + 1) % 4];
+            tris.push([xyz(a, lo), xyz(b, lo), xyz(b, hi)]);
+            tris.push([xyz(a, lo), xyz(b, hi), xyz(a, hi)]);
+        }
+    }
+    for z in [0.0, 0.5, 1.0, 1.5, 2.0] {
+        let mut section = ProbeSection::default();
+        let mut count = 0;
+        for &tri in &tris {
+            section.add_triangle(tri, z, &mut count, 1024).unwrap();
+        }
+        let (topo, upper_limit) = section.topology(true, &c).unwrap();
+        assert_eq!(upper_limit, z == 1.0);
+        assert_eq!(topo.chains.len(), 1, "Z={z}");
+        assert!(topo.chains[0].closed, "Z={z}");
+        assert!(topo.adjacency.iter().all(|e| e.len() == 2));
+        let area: f64 = topo.chains[0]
+            .vertices
+            .windows(2)
+            .map(|w| {
+                xy_cross(
+                    topo.points[w[0]].map(f64::from_bits),
+                    topo.points[w[1]].map(f64::from_bits),
+                )
+            })
+            .sum();
+        assert_eq!(area.abs() * 0.5, 48.0, "Z={z}");
+        if z == 0.0 || z == 2.0 {
+            assert_eq!(section.coplanar, 2);
+            assert_eq!(topo.edges.len(), 4);
+        }
+    }
+}
+
+#[test]
+fn rough_z_slice_probe_critical_nested_rings_and_open() {
+    let c = AtomicBool::new(false);
+    let mut section = ProbeSection::default();
+    let mut count = 0;
+    // Dos anillos anidados (pared exterior y cavidad) en una costura Z.
+    for ring in [
+        [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+        [[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0]],
+    ] {
+        for i in 0..4 {
+            let a = ring[i];
+            let b = ring[(i + 1) % 4];
+            for z in [-1.0, 1.0] {
+                section
+                    .add_triangle([xyz(a, 0.0), xyz(b, 0.0), xyz(a, z)], 0.0, &mut count, 1024)
+                    .unwrap();
+            }
+        }
+    }
+    let (topo, upper_limit) = section.topology(true, &c).unwrap();
+    assert!(upper_limit);
+    assert_eq!(topo.chains.len(), 2);
+    assert!(topo.chains.iter().all(|chain| chain.closed));
+    assert_eq!(topo.edges.len(), 8);
+    // Una seccion genuinamente abierta no se cierra ni se acepta.
+    let mut open = ProbeSection::default();
+    let mut count = 0;
+    open.add_triangle(
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        0.0,
+        &mut count,
+        1024,
+    )
+    .unwrap();
+    let (topo, upper_limit) = open.topology(true, &c).unwrap();
+    assert!(!upper_limit && topo.chains.iter().any(|chain| !chain.closed));
+    let mut below = ProbeSection::default();
+    let mut count = 0;
+    below
+        .add_triangle(
+            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+            0.0,
+            &mut count,
+            1024,
+        )
+        .unwrap();
+    let (topo, upper_limit) = below.topology(true, &c).unwrap();
+    assert!(!upper_limit && topo.chains.iter().any(|chain| !chain.closed));
+    // Dos caras de arriba que comparten una arista tangente se anulan
+    // topologicamente, pero el segmento queda en la proyeccion superior.
+    let mut tangent = ProbeSection::default();
+    let mut count = 0;
+    for tri in [
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 1.0]],
+        [[2.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, -1.0, 1.0]],
+    ] {
+        tangent.add_triangle(tri, 0.0, &mut count, 1024).unwrap();
+    }
+    let (topo, upper_limit) = tangent.topology(true, &c).unwrap();
+    assert!(upper_limit && topo.chains.is_empty());
+}
+
+#[test]
+fn rough_z_slice_probe_critical_projection_protects_faces_and_contacts() {
+    let c = AtomicBool::new(false);
+    let cuts = [1.0, 0.0];
+    let mut bands = vec![Vec::new(); 2];
+    let mut total = 0;
+    for tri in [
+        [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0]],
+        [[8.0, 0.0, 0.0], [10.0, 0.0, 0.0], [8.0, 0.0, -1.0]],
+        [[14.0, 0.0, 0.0], [14.0, 1.0, -1.0], [15.0, 0.0, -1.0]],
+    ] {
+        upper_add_triangle(tri, &cuts, &mut bands, &mut total, &c).unwrap();
+    }
+    let mut upper = UpperProjection::default();
+    upper.add_band(&mut bands[0], &c).unwrap();
+    assert!(!upper.blocked([1.0, 1.0], [1.0, 1.0], 0.5, &c).unwrap());
+    upper.add_band(&mut bands[1], &c).unwrap();
+    for p in [[1.0, 1.0], [9.0, 0.0], [14.0, 0.0]] {
+        assert!(upper.blocked(p, p, 0.5, &c).unwrap(), "{p:?}");
+    }
+    assert!(!upper.blocked([6.0, 5.0], [6.0, 5.0], 0.5, &c).unwrap());
 }
 
 #[test]
@@ -4065,6 +4293,34 @@ mod tests {
                         && m.to_mm[2] == planar_params.entries.approach_z_mm)
             );
         }
+        // Regresion real STL: los niveles -3 y -4 coinciden exactamente
+        // con las dos caras horizontales. Las capas vacias no abortan el plan.
+        let mut exact_inputs = inputs(MaterialInput::Original);
+        exact_inputs.stock.min[2] = -4.0;
+        exact_inputs.operation = exact_inputs.stock;
+        let (_, exact) = plan_sections(
+            &tmp.0,
+            GeometryAffine {
+                columns: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                offset: [0.0; 3],
+            },
+            exact_inputs,
+            p,
+            l,
+            &c,
+        )
+        .unwrap();
+        assert_eq!(exact.layers.len(), 4);
+        assert_eq!(exact.layers.last().unwrap().z_mm, -4.0);
+        assert!(!exact.moves.is_empty());
+        assert!(
+            exact
+                .layers
+                .iter()
+                .all(|layer| layer.deferred == 0 && layer.entry_not_found == 0)
+        );
+        assert!(exact.moves.windows(2).all(|w| w[0].to_mm == w[1].from_mm));
+        assert_eq!(exact.layers.last().unwrap().moves.end, exact.moves.len());
         let result = plan_layered(
             &tmp.0,
             GeometryAffine {
