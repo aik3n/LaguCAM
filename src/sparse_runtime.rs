@@ -1,4 +1,5 @@
 //! Ejecucion asicrona del barrido NC; la interfaz nunca llama a SparseMaterial::seek.
+use crate::simulation_clock::{ClockState, CompactPlaybackClock};
 use cam_libre_visor::{
     material_sim::{CutSegment, MaterialProgram},
     sparse_material::{
@@ -6,10 +7,10 @@ use cam_libre_visor::{
     },
 };
 use std::{
+    collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -45,7 +46,52 @@ pub struct MaterialFrame {
 pub struct SparseRuntime {
     desired: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
-    rx: Receiver<Result<MaterialFrame, String>>,
+    mailbox: Arc<Mutex<MaterialMailbox>>,
+    playback_clock: Arc<Mutex<Option<CompactPlaybackClock>>>,
+}
+
+/// Latest absolute tile values, independent of graphical frame consumption.
+#[derive(Default)]
+struct MaterialMailbox {
+    cursor: Option<f64>,
+    regions: BTreeMap<(usize, usize), MaterialRegion>,
+    error: Option<String>,
+    finished: bool,
+}
+
+impl MaterialMailbox {
+    fn publish(&mut self, frame: MaterialFrame) {
+        for region in frame.regions {
+            self.regions.insert((region.x, region.y), region);
+        }
+        self.cursor = Some(frame.cursor);
+    }
+
+    fn receive(&mut self) -> Result<Option<MaterialFrame>, String> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if let Some(cursor) = self.cursor.take() {
+            return Ok(Some(MaterialFrame {
+                cursor,
+                regions: std::mem::take(&mut self.regions).into_values().collect(),
+            }));
+        }
+        if self.finished {
+            return Err("Trabajador de material desconectado".into());
+        }
+        Ok(None)
+    }
+}
+
+// Also marks unexpected worker exits, including unwinding.
+struct WorkerExit(Arc<Mutex<MaterialMailbox>>);
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        if let Ok(mut mailbox) = self.0.lock() {
+            mailbox.finished = true;
+        }
+    }
 }
 
 enum PlaybackInput {
@@ -112,15 +158,19 @@ impl SparseRuntime {
     fn spawn(mut field: SparseMaterial, input: PlaybackInput) -> Result<Self, String> {
         let desired = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
         let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::sync_channel(2);
+        let mailbox = Arc::new(Mutex::new(MaterialMailbox::default()));
+        let output = Arc::clone(&mailbox);
+        let playback_clock = Arc::new(Mutex::new(None::<CompactPlaybackClock>));
+        let worker_clock = Arc::clone(&playback_clock);
         let wanted = Arc::clone(&desired);
         let stop = Arc::clone(&cancel);
         thread::Builder::new()
             .name("lagucam-material-worker".to_string())
             .spawn(move || {
+                let _exit = WorkerExit(Arc::clone(&output));
                 let segments = match ValidatedInput::new(input) {
                     Ok(segments) => segments,
-                    Err(error) => { let _ = tx.send(Err(error)); return; }
+                    Err(error) => { output.lock().unwrap().error = Some(error); return; }
                 };
                 let diagnostics = std::env::var_os("LAGUCAM_HEIGHTFIELD_PLAYBACK_DIAG").is_some_and(|v| v == "1");
                 let mut previous = 0.0;
@@ -132,9 +182,16 @@ impl SparseRuntime {
                 let mut copy_ms = 0.0_f64;
                 let mut wait_ms = 0.0_f64;
                 while !stop.load(Ordering::Relaxed) {
-                    let requested = f64::from_bits(wanted.load(Ordering::Relaxed));
+                    let requested = {
+                        let mut clock = worker_clock.lock().unwrap();
+                        if let Some(clock) = clock.as_mut() {
+                            clock.tick(Instant::now(), previous)
+                        } else {
+                            f64::from_bits(wanted.load(Ordering::Relaxed))
+                        }
+                    };
                     if !segments.contains_cursor(requested) {
-                        let _ = tx.send(Err("Posicion de reproduccion NC invalida".into()));
+                        output.lock().unwrap().error = Some("Posicion de reproduccion NC invalida".into());
                         break;
                     }
                     let target = batch_target(previous, requested, batch);
@@ -159,15 +216,10 @@ impl SparseRuntime {
                                     copy_ms += elapsed.saturating_sub(after_seek-tick).as_secs_f64()*1000.0;
                                 }
                                 let send_start = Instant::now();
-                                if tx
-                                    .send(Ok(MaterialFrame {
-                                        cursor: target,
-                                        regions,
-                                    }))
-                                    .is_err()
-                                {
-                                    break;
-                                }
+                                output.lock().unwrap().publish(MaterialFrame {
+                                    cursor: target,
+                                    regions,
+                                });
                                 if diagnostics {
                                     wait_ms += send_start.elapsed().as_secs_f64()*1000.0;
                                     let seconds = report.elapsed().as_secs_f64();
@@ -179,7 +231,7 @@ impl SparseRuntime {
                                 }
                             }
                             Err(error) => {
-                                let _ = tx.send(Err(error));
+                                output.lock().unwrap().error = Some(error);
                                 break;
                             }
                         }
@@ -192,8 +244,41 @@ impl SparseRuntime {
         Ok(Self {
             desired,
             cancel,
-            rx,
+            mailbox,
+            playback_clock,
         })
+    }
+
+    pub(crate) fn clock_state(&self) -> Option<ClockState> {
+        self.playback_clock
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(CompactPlaybackClock::state)
+    }
+
+    pub(crate) fn install_clock(&self, clock: CompactPlaybackClock) {
+        if let Ok(mut slot) = self.playback_clock.lock() {
+            if slot.is_none() {
+                *slot = Some(clock);
+            }
+        }
+    }
+
+    pub(crate) fn update_clock(
+        &self,
+        playing: Option<bool>,
+        speed: Option<f64>,
+        seek: Option<f64>,
+    ) {
+        if playing.is_none() && speed.is_none() && seek.is_none() {
+            return;
+        }
+        if let Ok(mut slot) = self.playback_clock.lock() {
+            if let Some(clock) = slot.as_mut() {
+                clock.apply_controls(playing, speed, seek);
+            }
+        }
     }
 
     pub fn request(&self, cursor: f64) {
@@ -203,12 +288,10 @@ impl SparseRuntime {
     }
 
     pub fn receive(&self) -> Result<Option<MaterialFrame>, String> {
-        match self.rx.try_recv() {
-            Ok(Ok(frame)) => Ok(Some(frame)),
-            Ok(Err(error)) => Err(error),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err("Trabajador de material desconectado".into()),
-        }
+        self.mailbox
+            .lock()
+            .map_err(|_| "Trabajador de material desconectado".to_string())?
+            .receive()
     }
 }
 
@@ -221,6 +304,131 @@ impl Drop for SparseRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn region(x: usize, value: f32) -> MaterialRegion {
+        MaterialRegion {
+            x,
+            y: 0,
+            width: 1,
+            height: 1,
+            values: vec![value],
+        }
+    }
+
+    #[test]
+    fn mailbox_merges_absolute_tiles_without_consumption() {
+        let mut mailbox = MaterialMailbox::default();
+        mailbox.publish(MaterialFrame {
+            cursor: 1.0,
+            regions: vec![region(0, 5.0), region(1, 4.0)],
+        });
+        for i in 2..1000 {
+            mailbox.publish(MaterialFrame {
+                cursor: i as f64,
+                regions: vec![region(0, 3.0)],
+            });
+        }
+        assert_eq!(mailbox.regions.len(), 2);
+        let frame = mailbox.receive().unwrap().unwrap();
+        assert_eq!(frame.cursor, 999.0);
+        assert_eq!(frame.regions[0].values, vec![3.0]);
+        assert_eq!(frame.regions[1].values, vec![4.0]);
+        assert!(mailbox.receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn mailbox_preserves_rewind_empty_frames_and_disconnect() {
+        let mut mailbox = MaterialMailbox::default();
+        mailbox.publish(MaterialFrame {
+            cursor: 2.0,
+            regions: vec![region(0, 3.0)],
+        });
+        mailbox.publish(MaterialFrame {
+            cursor: 0.0,
+            regions: vec![region(0, 10.0)],
+        });
+        let frame = mailbox.receive().unwrap().unwrap();
+        assert_eq!(frame.cursor, 0.0);
+        assert_eq!(frame.regions[0].values, vec![10.0]);
+        mailbox.publish(MaterialFrame {
+            cursor: 3.0,
+            regions: vec![],
+        });
+        mailbox.finished = true;
+        assert_eq!(mailbox.receive().unwrap().unwrap().cursor, 3.0);
+        assert!(mailbox.receive().is_err());
+    }
+
+    #[test]
+    fn worker_plays_and_stops_without_consuming_graphical_frames() {
+        use crate::simulation_clock::{MotionTimeline, ProgramStops, SharedSlice};
+        use cam_libre_visor::{
+            material_sim::{CutterShape, CutterSpec, StockBox},
+            sparse_material::SparseConfig,
+        };
+        let field = SparseMaterial::new(SparseConfig {
+            stock: StockBox {
+                min_mm: [0.0; 3],
+                size_mm: [8.0, 8.0, 5.0],
+            },
+            cutter: CutterSpec {
+                shape: CutterShape::Flat,
+                diameter_mm: 2.0,
+                cutting_length_mm: 4.0,
+            },
+            spacing_mm: 0.5,
+            checkpoint_every: 2,
+            max_checkpoints: 3,
+            height_budget_mib: 16,
+        })
+        .unwrap();
+        let segments = (0..4)
+            .map(|i| CutSegment {
+                from_model_mm: [1.0 + i as f64, 3.0, 2.0],
+                to_model_mm: [2.0 + i as f64, 3.0, 2.0],
+                spindle_on: true,
+                rapid: false,
+                nc_line: i + 1,
+            })
+            .collect();
+        let runtime = SparseRuntime::new(field, segments).unwrap();
+        runtime.install_clock(CompactPlaybackClock::new(
+            Arc::new(MotionTimeline {
+                cumulative_secs: SharedSlice::new(vec![0.0, 0.05, 0.1, 0.15, 0.2]),
+            }),
+            Arc::new(vec![(2, 42)]),
+            ClockState {
+                playhead: 0.0,
+                program_stops: ProgramStops::default(),
+                playing: true,
+                speed: 1.0,
+            },
+        ));
+        let wait_for_pause = |cursor: f64, line: Option<usize>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let state = runtime.clock_state().unwrap();
+                if !state.playing {
+                    assert_eq!(state.playhead, cursor);
+                    assert_eq!(state.program_stops.paused_line, line);
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "worker did not advance without a renderer"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // No receive() or request() calls while advancing or at the stop.
+        wait_for_pause(2.0, Some(42));
+        runtime.update_clock(Some(true), None, None);
+        wait_for_pause(4.0, None);
+        let frame = runtime.receive().unwrap().unwrap();
+        assert_eq!(frame.cursor, 4.0);
+        assert!(!frame.regions.is_empty());
+        assert!(runtime.receive().unwrap().is_none());
+    }
 
     #[test]
     fn batches_preserve_exact_targets_and_rewinds() {

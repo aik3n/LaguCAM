@@ -5,6 +5,11 @@
 
 #[path = "deviation_view.rs"]
 mod deviation_view;
+#[cfg(test)]
+use crate::simulation_clock::material_limited_cursor;
+use crate::simulation_clock::{
+    ClockState, CompactPlaybackClock, MotionTimeline, ProgramStops, SharedSlice, next_tick,
+};
 use deviation_view::DeviationView;
 
 use crate::{
@@ -265,52 +270,6 @@ fn position_at(initial: [f64; 3], motions: &DisplayPath, playhead: f64) -> [f64;
     })
 }
 
-/// Vista de solo lectura de un vector compartido. Los rangos son absolutos
-/// respecto al buffer, no respecto a la seleccion anterior.
-#[derive(Clone, Debug)]
-struct SharedSlice<T> {
-    data: Arc<Vec<T>>,
-    range: std::ops::Range<usize>,
-}
-
-impl<T> SharedSlice<T> {
-    fn new(data: Vec<T>) -> Self {
-        let range = 0..data.len();
-        Self {
-            data: Arc::new(data),
-            range,
-        }
-    }
-
-    fn view(&self, range: std::ops::Range<usize>) -> Result<Self, String> {
-        if range.start > range.end || range.end > self.data.len() {
-            return Err("Rango de reproduccion NC invalido".into());
-        }
-        Ok(Self {
-            data: Arc::clone(&self.data),
-            range,
-        })
-    }
-
-    fn capacity(&self) -> usize {
-        self.data.capacity()
-    }
-}
-
-impl<T> std::ops::Deref for SharedSlice<T> {
-    type Target = [T];
-    fn deref(&self) -> &Self::Target {
-        &self.data[self.range.clone()]
-    }
-}
-
-/// Una tabla cronologica por programa NC compartido. Cada vista tiene su cero.
-/// Se conserva f64; el tiempo es una estimacion, no una consigna de maquina.
-#[derive(Clone, Debug)]
-struct MotionTimeline {
-    cumulative_secs: SharedSlice<f64>,
-}
-
 impl MotionTimeline {
     fn from_motions(motions: &DisplayPath) -> Result<Self, String> {
         let mut cumulative_secs = Vec::with_capacity(motions.len() + 1);
@@ -343,75 +302,11 @@ impl MotionTimeline {
             cumulative_secs: SharedSlice::new(cumulative_secs),
         })
     }
-
-    fn view(&self, range: std::ops::Range<usize>) -> Result<Self, String> {
-        if range.start > range.end {
-            return Err("Rango de tiempo NC invalido".into());
-        }
-        let end = range
-            .end
-            .checked_add(1)
-            .ok_or("Rango de tiempo NC invalido")?;
-        Ok(Self {
-            cumulative_secs: self.cumulative_secs.view(range.start..end)?,
-        })
-    }
-
-    fn total(&self) -> f64 {
-        self.cumulative_secs.last().copied().unwrap_or(0.0) - self.cumulative_secs[0]
-    }
-
-    fn seconds_at(&self, playhead: f64) -> f64 {
-        let n = self.cumulative_secs.len() - 1;
-        if n == 0 || playhead <= 0.0 {
-            return 0.0;
-        }
-        if playhead >= n as f64 {
-            return self.total();
-        }
-        let i = playhead.floor() as usize;
-        let fraction = playhead - i as f64;
-        let start = self.cumulative_secs[i] - self.cumulative_secs[0];
-        start + (self.cumulative_secs[i + 1] - self.cumulative_secs[i]) * fraction
-    }
-
-    fn playhead_at(&self, seconds: f64) -> f64 {
-        let n = self.cumulative_secs.len() - 1;
-        if n == 0 || seconds <= 0.0 {
-            return 0.0;
-        }
-        if seconds >= self.total() {
-            return n as f64;
-        }
-        let base = self.cumulative_secs[0];
-        let i = self
-            .cumulative_secs
-            .partition_point(|value| *value - base <= seconds)
-            .saturating_sub(1)
-            .min(n - 1);
-        let duration = self.cumulative_secs[i + 1] - self.cumulative_secs[i];
-        if duration <= 0.0 {
-            return i as f64;
-        }
-        i as f64 + ((seconds - (self.cumulative_secs[i] - base)) / duration).clamp(0.0, 1.0)
-    }
 }
 
 fn estimated_clock(seconds: f64) -> String {
     let s = seconds.max(0.0).floor() as u64;
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
-}
-
-fn next_tick(
-    playhead: f64,
-    elapsed_secs: f64,
-    speed_factor: f64,
-    timeline: &MotionTimeline,
-) -> f64 {
-    // Evitar saltos tras una pausa del proceso o del sistema operativo.
-    let delta = elapsed_secs.clamp(0.0, 0.1) * speed_factor;
-    let next_seconds = (timeline.seconds_at(playhead) + delta).min(timeline.total());
-    timeline.playhead_at(next_seconds)
 }
 
 fn validate_source_file(path: &Path) -> Result<String, String> {
@@ -664,12 +559,6 @@ impl PlaybackSession {
     }
 }
 
-#[derive(Default)]
-struct ProgramStops {
-    next: usize,
-    paused_line: Option<usize>,
-}
-
 fn program_stops(trace: &NcTrace) -> Vec<(usize, usize)> {
     let mut moves = 0;
     let mut stops = Vec::new();
@@ -681,31 +570,6 @@ fn program_stops(trace: &NcTrace) -> Vec<(usize, usize)> {
         }
     }
     stops
-}
-
-impl ProgramStops {
-    fn seek(&mut self, stops: &[(usize, usize)], target: f64) {
-        self.next = stops.partition_point(|&(pos, _)| (pos as f64) < target);
-        self.paused_line = None;
-    }
-
-    fn pending(&self, stops: &[(usize, usize)]) -> bool {
-        self.next < stops.len()
-    }
-
-    fn limit(&mut self, stops: &[(usize, usize)], proposed: f64, confirmed: f64) -> f64 {
-        if let Some(&(pos, line)) = stops.get(self.next) {
-            let pos = pos as f64;
-            if proposed >= pos {
-                if confirmed == pos {
-                    self.next += 1;
-                    self.paused_line = Some(line);
-                }
-                return pos;
-            }
-        }
-        proposed
-    }
 }
 
 #[derive(Clone)]
@@ -1123,30 +987,6 @@ struct PendingPreparation {
 }
 
 type VerificationSnapshot = (VerificationReport, Tool, [f64; 3], [f64; 3]);
-
-/// Acota la cola por tiempo NC, no por cantidad de segmentos.
-/// La fresa visible sigue el material confirmado; el trabajador procesa todos
-/// los movimientos intermedios. El reloj solicitado nunca retrocede.
-fn material_limited_cursor(
-    current: f64,
-    proposed: f64,
-    confirmed: f64,
-    speed: f64,
-    timeline: &MotionTimeline,
-) -> f64 {
-    if !current.is_finite()
-        || !proposed.is_finite()
-        || !confirmed.is_finite()
-        || !speed.is_finite()
-        || speed <= 0.0
-    {
-        return current;
-    }
-    // Hasta 250 ms de reproduccion solicitada por delante del material.
-    let horizon = timeline.seconds_at(confirmed) + 0.25 * speed;
-    let max_ahead = timeline.playhead_at(horizon).max(current);
-    proposed.max(current).min(max_ahead)
-}
 
 #[cfg(test)]
 mod compact_material_cursor_tests {
@@ -2643,33 +2483,16 @@ impl NcPlaybackUi {
 
         let total = self.playback.as_ref().map_or(0, |pb| pb.moves.len());
         if self.compact_progressive {
-            let now = Instant::now();
-            if self.playing && self.material.progressive_ready() {
-                let elapsed = self.last_update.map_or(0.0, |last| {
-                    now.saturating_duration_since(last).as_secs_f64()
-                });
-                let pb = self.playback.as_ref().expect("Sesion compacta");
-                let proposed = next_tick(self.playhead, elapsed, self.speed, &pb.timeline);
-                let confirmed = self.material.visual_cursor(self.playhead);
-                let proposed = material_limited_cursor(
-                    self.playhead,
-                    proposed,
-                    confirmed,
-                    self.speed,
-                    &pb.timeline,
-                );
-                self.playhead = self.program_stops.limit(&pb.stops, proposed, confirmed);
-                if self.program_stops.paused_line.is_some()
-                    || (self.playhead >= total as f64
-                        && confirmed >= total as f64
-                        && !self.program_stops.pending(&pb.stops))
-                {
-                    self.playing = false;
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(16));
-                }
+            if let Some(state) = self.material.compact_clock_state() {
+                self.playhead = state.playhead;
+                self.playing = state.playing;
+                self.speed = state.speed;
+                self.program_stops = state.program_stops;
             }
-            self.last_update = Some(now);
+            if self.playing {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            self.last_update = None;
         } else {
             self.playing = false;
             self.last_update = None;
@@ -2731,6 +2554,8 @@ impl NcPlaybackUi {
         }
         let final_ready = self.cached_final().is_some();
         let preparing = self.material.processing_progress().is_some();
+        let before_playing = self.playing;
+        let before_speed = self.speed;
         let mut start_playback = false;
 
         let mut close = false;
@@ -2935,6 +2760,7 @@ impl NcPlaybackUi {
         // No se reinterpreta el NC ni se regeneran operaciones CAM.
 
         if close {
+            self.material.update_compact_clock(Some(false), None, None);
             return true;
         }
         if spacing_changed {
@@ -2988,6 +2814,30 @@ impl NcPlaybackUi {
                 }
             }
             ctx.request_repaint();
+        }
+        // Install once per prepared material runtime. Afterwards only commands
+        // from the controls may modify its independent clock.
+        if self.compact_progressive && self.material.progressive_ready() {
+            if self.material.compact_clock_state().is_none() {
+                let pb = self.playback.as_ref().expect("Sesion compacta");
+                self.material
+                    .install_compact_clock(CompactPlaybackClock::new(
+                        Arc::clone(&pb.timeline),
+                        Arc::clone(&pb.stops),
+                        ClockState {
+                            playhead: self.playhead,
+                            program_stops: self.program_stops.clone(),
+                            playing: self.playing,
+                            speed: self.speed,
+                        },
+                    ));
+            } else {
+                let seek = seek_target.map(|_| self.playhead);
+                let playing =
+                    (before_playing != self.playing || seek.is_some()).then_some(self.playing);
+                let speed = (before_speed != self.speed).then_some(self.speed);
+                self.material.update_compact_clock(playing, speed, seek);
+            }
         }
         // El indicador sigue el material confirmado, no el movimiento del slider.
         // Durante Play el pequeno desfase es normal y no debe generar parpadeos.

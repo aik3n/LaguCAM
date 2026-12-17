@@ -2,6 +2,7 @@
 //! Resolucion del calculo independiente del tamano STL; dibujo desacoplado y
 //! simplificado para no crear cientos de miles de triangulos egui por frame.
 
+use crate::simulation_clock::{ClockState, CompactPlaybackClock};
 use crate::sparse_runtime::SparseRuntime;
 use crate::sparse_scene_gpu::Surface;
 use crate::{
@@ -23,6 +24,7 @@ use cam_libre_visor::{
 };
 use eframe::egui;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::{
     sync::{
         Arc,
@@ -75,7 +77,7 @@ pub struct MaterialUi {
     sparse_cache: RefCell<Option<(f64, Arc<Surface>)>>,
     sparse_runtime: Option<SparseRuntime>,
     sparse_display_cursor: f64,
-    sparse_pending: RefCell<Vec<MaterialRegion>>,
+    sparse_pending: RefCell<BTreeMap<(usize, usize), MaterialRegion>>,
     job: Option<MaterialJob>,
     snapshot: Option<Snapshot>,
     message: String,
@@ -98,7 +100,7 @@ impl Default for MaterialUi {
             sparse_cache: RefCell::new(None),
             sparse_runtime: None,
             sparse_display_cursor: 0.0,
-            sparse_pending: RefCell::new(Vec::new()),
+            sparse_pending: RefCell::new(BTreeMap::new()),
             job: None,
             snapshot: None,
             message: String::new(),
@@ -422,6 +424,34 @@ impl MaterialUi {
     pub fn progressive_ready(&self) -> bool {
         self.sparse_runtime.is_some() && !self.message.starts_with("ERROR")
     }
+    pub(crate) fn compact_clock_state(&self) -> Option<ClockState> {
+        self.sparse_runtime.as_ref()?.clock_state()
+    }
+
+    pub(crate) fn install_compact_clock(&self, clock: CompactPlaybackClock) {
+        if let Some(runtime) = &self.sparse_runtime {
+            runtime.install_clock(clock);
+        }
+    }
+
+    pub(crate) fn update_compact_clock(
+        &self,
+        playing: Option<bool>,
+        speed: Option<f64>,
+        seek: Option<f64>,
+    ) {
+        if let Some(runtime) = &self.sparse_runtime {
+            runtime.update_clock(playing, speed, seek);
+        }
+    }
+
+    fn queue_pending_regions(&self, regions: Vec<MaterialRegion>) {
+        let mut pending = self.sparse_pending.borrow_mut();
+        for region in regions {
+            pending.insert((region.x, region.y), region);
+        }
+    }
+
     /// El visor compacto mantiene al dia el material incluso sin panel inferior.
     pub fn tick_compact(
         &mut self,
@@ -444,7 +474,11 @@ impl MaterialUi {
         let Some(runtime) = self.sparse_runtime.as_ref() else {
             return;
         };
-        runtime.request(playhead);
+        // The compact worker owns its clock once prepared. The technical NC
+        // player and the initial preparation still use explicit requests.
+        if runtime.clock_state().is_none() {
+            runtime.request(playhead);
+        }
         // Procesar lotes entregados, sin esperar al hilo de simulacion.
         for _ in 0..12 {
             match runtime.receive() {
@@ -454,7 +488,7 @@ impl MaterialUi {
                     if let Some((_, surface)) = self.sparse_cache.borrow().as_ref() {
                         surface.queue_regions(frame.regions);
                     } else {
-                        self.sparse_pending.borrow_mut().extend(frame.regions);
+                        self.queue_pending_regions(frame.regions);
                     }
                     self.message = format!(
                         "Material NC {:.2} / {:.2} | {} bloques modificados",
@@ -464,6 +498,7 @@ impl MaterialUi {
                 }
                 Ok(None) => break,
                 Err(error) => {
+                    runtime.update_clock(Some(false), None, None);
                     self.message = format!("ERROR trabajador de material: {error}");
                     break;
                 }
@@ -571,7 +606,11 @@ impl MaterialUi {
             return Ok(Some(Arc::clone(existing)));
         }
         let built = Arc::new(Surface::build(project, field)?);
-        built.queue_regions(std::mem::take(&mut *self.sparse_pending.borrow_mut()));
+        built.queue_regions(
+            std::mem::take(&mut *self.sparse_pending.borrow_mut())
+                .into_values()
+                .collect(),
+        );
         *self.sparse_cache.borrow_mut() = Some((0.0, Arc::clone(&built)));
         Ok(Some(built))
     }
@@ -607,7 +646,8 @@ impl MaterialUi {
         self.visible = true;
         self.final_only = true;
         self.snapshot = snapshot;
-        *self.sparse_pending.borrow_mut() = field.all_regions();
+        self.sparse_pending.borrow_mut().clear();
+        self.queue_pending_regions(field.all_regions());
         self.sparse_field = Some(field);
         self.message = "Resultado final recuperado de cache".into();
         Ok(())
@@ -810,7 +850,8 @@ impl MaterialUi {
                     Ok((mut initial, runtime)) => {
                         // La GPU empieza con el bruto plano: publicar el estado de
                         // entrada antes del primer movimiento, incluso en pausa.
-                        *self.sparse_pending.borrow_mut() = initial.take_dirty_regions();
+                        self.sparse_pending.borrow_mut().clear();
+                        self.queue_pending_regions(initial.take_dirty_regions());
                         *self.sparse_cache.borrow_mut() = None;
                         self.sparse_field = Some(Arc::new(initial));
                         self.sparse_runtime = Some(runtime);
@@ -850,7 +891,7 @@ impl MaterialUi {
                     }
                     let changed = regions.len();
                     self.sparse_pending.borrow_mut().clear();
-                    self.sparse_pending.borrow_mut().extend(regions);
+                    self.queue_pending_regions(regions);
                     *self.sparse_cache.borrow_mut() = None;
                     self.sparse_runtime = None;
                     self.sparse_field = Some(Arc::new(field));

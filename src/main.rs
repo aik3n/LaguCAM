@@ -49,6 +49,7 @@ mod sample_overlay;
 mod scene_pick;
 #[allow(dead_code)] // Diagnostico experimental fuera de la UI; conservar contratos y pruebas.
 mod section_overlay;
+mod simulation_clock;
 mod sparse_runtime;
 mod sparse_scene_gpu;
 mod stl;

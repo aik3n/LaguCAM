@@ -134,6 +134,7 @@ fn simulator_and_interpreter_do_not_consume_cam_paths() {
         "src/sparse_material.rs",
         "src/sparse_nc.rs",
         "src/sparse_runtime.rs",
+        "src/simulation_clock.rs",
         "src/nc_contract.rs",
         "src/nc_interpreter.rs",
         "src/nc_verify.rs",
@@ -200,4 +201,22 @@ fn library_and_postprocessor_do_not_pull_in_strategy_kernels() {
             "nc_playback_ui",
         ],
     );
+}
+
+#[test]
+fn simulation_clock_and_worker_do_not_depend_on_graphics() {
+    for path in ["src/simulation_clock.rs", "src/sparse_runtime.rs"] {
+        let src = source(path);
+        forbid(
+            path,
+            production(&src),
+            &[
+                "egui",
+                "eframe",
+                "nc_playback_ui",
+                "material_ui",
+                "sparse_scene_gpu",
+            ],
+        );
+    }
 }
