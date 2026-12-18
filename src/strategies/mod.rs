@@ -132,17 +132,13 @@ impl StrategyCalculationInputs {
     pub(crate) fn capture_mounting(
         self,
         project: &Project,
-    ) -> Result<Option<rough_z_domain::RoughZMounting>, String> {
+    ) -> Result<Option<crate::project::cam_mounting::CamMounting>, String> {
+        use crate::project::cam_mounting::{CamMounting, resolve_clearance, resolve_stock};
         match self {
-            Self::Parallel(_) => Ok(None),
-            Self::RoughZ(_) => {
-                let stock = rough_z_domain::resolve_stock(project)?;
-                let clearance_z = rough_z_domain::resolve_clearance(project, stock)?;
-                Ok(Some(rough_z_domain::RoughZMounting::capture(
-                    project,
-                    stock,
-                    clearance_z,
-                )?))
+            Self::Parallel(_) | Self::RoughZ(_) => {
+                let stock = resolve_stock(project)?;
+                let clearance_z = resolve_clearance(project, stock)?;
+                Ok(Some(CamMounting::capture(project, stock, clearance_z)?))
             }
         }
     }

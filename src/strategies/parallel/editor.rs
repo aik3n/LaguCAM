@@ -1,13 +1,13 @@
 //! Editor del acabado paralelo: parametros propios y estimacion de calculo.
 //! No posee el borrador general, los resultados ni el ciclo de vida CAM.
 use super::{
-    GIB, SamplingPlan, ensure_geometry_supported, params::ParallelTestParameters as Parameters,
+    GIB, ensure_geometry_supported, job::prepare_plan, params::ParallelTestParameters as Parameters,
 };
 use crate::{
     cam_session::CamSession,
     operation_editor::{operation_editor_grid, operation_editor_label},
     project::Project,
-    project::operations::AreaXY,
+    project::operations::OperationArea,
     tools::{cam_adapter::resolve_cutter, model::ToolLibrary},
     work_units::WorkUnits,
 };
@@ -124,23 +124,19 @@ fn show_motion_fields(
 pub(crate) fn show_estimate(
     ui: &mut egui::Ui,
     p: &Parameters,
-    area_xy: Option<AreaXY>,
+    area: OperationArea,
     project: &Project,
     tool_id: Option<&str>,
     tool_library: &ToolLibrary,
     cam: &CamSession,
     validation_ok: bool,
 ) {
-    let plan = if let Some(bounds) = project.model.as_ref().map(|m| m.bounds) {
+    let plan = if project.model.is_some() {
         Some(
             resolve_cutter(tool_library, tool_id, 1.0).and_then(|resolved| {
                 ensure_geometry_supported(*p, cam.geometry_step_mm(), &resolved)?;
-                let mut effective = *p;
-                // El diametro serializado es legado: no es fuente CAM.
-                effective.diameter = resolved.diameter_model();
-                SamplingPlan::for_domain(bounds, effective, area_xy, project.clearance_mm)
+                prepare_plan(project, area, *p, &resolved, tool_library)
                     .and_then(|plan| plan.with_geometry(cam.geometry_step_mm()))
-                    .and_then(|plan| plan.with_stock(project.stock.as_ref()))
                     .and_then(|plan| {
                         plan.with_memory_budget(
                             cam.memory().budget_bytes()?,

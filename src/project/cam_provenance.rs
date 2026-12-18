@@ -3,8 +3,8 @@
 //! No almacena trayectorias en .lagucam ni certifica colisiones. Se conserva
 //! la hipotesis actual: una unidad STL equivale a un milimetro.
 
-use super::{Project, persistence::sample_identity};
-use crate::strategies::{StrategyCalculationInputs, rough_z_domain::RoughZMounting};
+use super::{Project, cam_mounting::CamMounting, persistence::sample_identity};
+use crate::strategies::StrategyCalculationInputs;
 use crate::tools::{
     cam_adapter::{ToolSignature, signature_current},
     model::ToolLibrary,
@@ -32,7 +32,7 @@ pub struct CamProvenance {
     stock_size: [f64; 3],
     tool: ToolSignature,
     calculation: StrategyCalculationInputs,
-    mounting: Option<RoughZMounting>,
+    mounting: Option<CamMounting>,
     area: super::operations::OperationArea,
     area_in_model: super::operations::AreaBounds,
     clearance_mm: f64,
@@ -328,12 +328,30 @@ mod tests {
     }
 
     #[test]
-    fn rough_z_registration_parallel_remains_independent_of_mounting() {
+    fn parallel_provenance_tracks_mounting_not_visibility() {
         use crate::project::obstacle::Obstacle;
         let (mut project, library, path, stamp) = sample_fixture();
-        project.workspace.margins[0] = 50.0;
-        project.obstacles.push(Obstacle::new("Mordaza".into()));
+        project.workspace.visible = !project.workspace.visible;
         assert!(stamp.is_current(&project, 0, &library, None));
+        project.workspace.margins[0] = 50.0;
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        assert!(stamp.target_geometry_current(&project, None));
+        project.workspace.margins[0] = 0.0;
+        let mut obstacle = Obstacle::new("Mordaza".into());
+        obstacle.size = [1.0; 3];
+        obstacle.active = false;
+        project.obstacles.push(obstacle);
+        assert!(stamp.is_current(&project, 0, &library, None));
+        project.obstacles[0].active = true;
+        assert!(!stamp.is_current(&project, 0, &library, None));
+        let mounted =
+            CamProvenance::capture(&project, 0, &path, stamp.tool_signature().clone(), None)
+                .unwrap();
+        assert!(mounted.same_target_geometry(&stamp));
+        project.obstacles[0].visible = false;
+        assert!(mounted.is_current(&project, 0, &library, None));
+        project.obstacles[0].offset[0] += 1.0;
+        assert!(!mounted.is_current(&project, 0, &library, None));
         fs::remove_file(path).unwrap();
     }
 

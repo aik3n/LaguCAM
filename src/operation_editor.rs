@@ -662,7 +662,7 @@ impl OperationEditor {
                 }
                 match &draft.kind {
                     OperationKind::ParallelTest(p) => parallel_editor::show_estimate(
-                        ui, p, draft.area.parallel_xy(project).ok().flatten(), project, draft.tool_id.as_deref(), tool_library, cam, validation.is_ok() && area_support.is_ok(),
+                        ui, p, draft.area, project, draft.tool_id.as_deref(), tool_library, cam, validation.is_ok() && area_support.is_ok(),
                     ),
                     OperationKind::RoughZ(p) => {
                         if p.material == MaterialSource::PreviousActiveOperations {

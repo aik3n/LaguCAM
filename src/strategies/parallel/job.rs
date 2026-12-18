@@ -6,10 +6,51 @@ use super::{
 use crate::{
     cam_execution::CamJob,
     cam_session::CamSession,
-    project::{Project, cam_provenance::CamProvenance},
-    tools::{cam_adapter::resolve_cutter, model::ToolLibrary},
+    project::{
+        Project,
+        cam_mounting::{CamMounting, resolve_clearance, resolve_stock},
+        cam_provenance::CamProvenance,
+        operations::OperationArea,
+    },
+    tools::{
+        cam_adapter::{ResolvedCutter, resolve_cutter},
+        model::ToolLibrary,
+    },
 };
 use std::path::Path;
+
+/// Resolver solo datos fisicos del acabado; usado tambien por la estimacion UI.
+pub(super) fn prepare_plan(
+    project: &Project,
+    area: OperationArea,
+    mut params: ParallelTestParameters,
+    tool: &ResolvedCutter,
+    library: &ToolLibrary,
+) -> Result<SamplingPlan, String> {
+    let model = project
+        .model
+        .as_ref()
+        .ok_or("No hay un modelo STL cargado")?;
+    let stock = resolve_stock(project)?;
+    let mounting = CamMounting::capture(project, stock, resolve_clearance(project, stock)?)?;
+    params.diameter = tool.diameter_model();
+    let shank = library
+        .get(&tool.signature.tool_id)
+        .ok_or("La fresa asignada ya no existe")?
+        .shank_diameter_mm;
+    let envelope_radius = params.diameter.max(shank) * 0.5;
+    SamplingPlan::for_mounted_domain(
+        model.bounds,
+        params,
+        area.parallel_xy(project)?,
+        project.clearance_mm,
+        area.parallel_z(project)?,
+        mounting.workspace,
+        mounting.obstacles,
+        envelope_radius,
+    )?
+    .with_stock(project.stock.as_ref())
+}
 
 pub(crate) fn start(
     cam: &mut CamSession,
@@ -30,7 +71,6 @@ pub(crate) fn start(
         .ok_or("La operacion ya no existe")?;
     let area = operation.area;
     params.validate()?;
-    let area_xy = area.parallel_xy(project)?;
     let conditions = operation.conditions;
     conditions.validate_optional().map_err(|e| e.to_string())?;
     let model = project
@@ -52,14 +92,11 @@ pub(crate) fn start(
     } else {
         Some(project.model_transform.affine(&model.raw_bounds)?)
     };
-    cam.prepare_geometry_cache(&provenance);
-    let mut effective = params;
-    effective.diameter = tool.diameter_model();
-    let plan = SamplingPlan::for_domain(model.bounds, effective, area_xy, project.clearance_mm)?
+    let plan = prepare_plan(project, area, params, &tool, tool_library)?
         .with_conditions(conditions)?
         .with_geometry(cam.geometry_step_mm())?
-        .with_stock(project.stock.as_ref())?
         .with_memory_budget(cam.memory().budget_bytes()?, model.triangles)?;
+    cam.prepare_geometry_cache(&provenance);
     eprintln!("{}", plan.memory_log(model.triangles)?);
     let path = path.to_path_buf();
     let expected_size = model.size_bytes;

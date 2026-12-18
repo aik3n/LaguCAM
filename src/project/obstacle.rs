@@ -243,7 +243,7 @@ impl Obstacle {
                 }
             }
         }
-        text.push_str("\nLa activación aún no interviene en CAM ni verifica colisiones.");
+        text.push_str("\nLa activación interviene en las restricciones nominales de montaje CAM; no certifica colisiones.");
         text
     }
 }

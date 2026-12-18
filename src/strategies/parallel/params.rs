@@ -73,7 +73,7 @@ impl SavedParallelParameters {
 }
 
 // Cambiar al modificar la semantica del muestreo o la planificacion de enlaces.
-pub(crate) const CALCULATION_VERSION: u32 = 4;
+pub(crate) const CALCULATION_VERSION: u32 = 5;
 
 /// Parametros que determinan el contacto y los movimientos en coordenadas modelo.
 /// No incluye F/S (tecnologia), nombre ni el diametro legado: la herramienta

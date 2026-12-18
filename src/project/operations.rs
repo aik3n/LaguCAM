@@ -225,16 +225,9 @@ impl OperationArea {
         b.project(|p| frame.model_to_work(p).map_err(|e| e.to_string()))
     }
     pub(crate) fn parallel_xy(self, project: &super::Project) -> Result<Option<AreaXY>, String> {
-        if matches!(self, Self::Legacy { z: Some(_), .. }) {
-            return Err("El acabado paralelo aun no admite limites Z legados".into());
-        }
         let b = self.model_bounds(project)?;
         let (_, model) = Self::references(project)?;
         // El acabado solo muestrea la superficie objetivo: recortar XY a su dominio.
-        // No ignorar un recorte Z que el algoritmo aun no puede aplicar.
-        if b.min[2] > model.min[2] || b.max[2] < model.max[2] {
-            return Err("El acabado paralelo aun no admite recortar el modelo en Z".into());
-        }
         if matches!(self, Self::Legacy { xy: Some(_), .. })
             && (b.min[0] < model.min[0]
                 || b.max[0] > model.max[0]
@@ -251,6 +244,20 @@ impl OperationArea {
         };
         xy.validate()?;
         Ok(Some(xy))
+    }
+
+    /// Limites fisicos de la punta en corte. Model y Legacy solo XY recorren
+    /// la superficie completa, con sus compensaciones, como antes.
+    pub(crate) fn parallel_z(self, project: &super::Project) -> Result<Option<[f64; 2]>, String> {
+        let b = self.model_bounds(project)?;
+        if matches!(self, Self::Model | Self::Legacy { z: None, .. }) {
+            return Ok(None);
+        }
+        let range = [b.min[2], b.max[2]];
+        if !range.iter().all(|v| v.is_finite()) || range[0] >= range[1] {
+            return Err("Limites Z del acabado invalidos".into());
+        }
+        Ok(Some(range))
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -288,7 +295,10 @@ impl OperationKind {
         area.validate()?;
         match self {
             Self::Placeholder => Ok(()),
-            Self::ParallelTest(_) => area.parallel_xy(project).map(|_| ()),
+            Self::ParallelTest(_) => {
+                area.parallel_xy(project)?;
+                area.parallel_z(project).map(|_| ())
+            }
             Self::RoughZ(_) => rough_z_domain::resolve_operation(
                 project,
                 area,
@@ -630,7 +640,7 @@ mod operation_area_tests {
     }
 
     #[test]
-    fn unsupported_limits_are_not_silently_ignored() {
+    fn parallel_area_resolves_xy_and_z_without_clipping_the_stl() {
         let project = fixture();
         let stock = OperationArea::Stock;
         let parallel = OperationKind::ParallelTest(Default::default());
@@ -648,7 +658,23 @@ mod operation_area_tests {
         assert!(
             parallel
                 .validate_area_for_calculation(area, &project)
-                .is_err()
+                .is_ok()
+        );
+        assert_eq!(area.parallel_z(&project).unwrap(), Some([44., 50.]));
+        assert_eq!(stock.parallel_z(&project).unwrap(), Some([30., 50.]));
+        assert_eq!(OperationArea::Model.parallel_z(&project).unwrap(), None);
+        let legacy = OperationArea::Legacy {
+            xy: None,
+            z: Some(AreaZ {
+                top_depth_mm: 1.,
+                bottom_depth_mm: 5.,
+            }),
+        };
+        assert_eq!(legacy.parallel_z(&project).unwrap(), Some([45., 49.]));
+        assert!(
+            parallel
+                .validate_area_for_calculation(legacy, &project)
+                .is_ok()
         );
         let partial = OperationArea::Custom {
             bounds: AreaBounds {

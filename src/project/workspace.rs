@@ -175,7 +175,7 @@ impl Workspace {
         } else {
             text.push_str("\nSin bruto válido para resolver los límites.\n");
         }
-        text.push_str("\nSolo visualización; no limita ni verifica movimientos CAM.");
+        text.push_str("\nLimita los centros de herramienta según las restricciones de la estrategia CAM. No certifica colisiones.");
         text
     }
 }

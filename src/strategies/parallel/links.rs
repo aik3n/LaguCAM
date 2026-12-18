@@ -40,7 +40,25 @@ pub(crate) fn build(
     approach_above_top_mm: f64,
     clearance_above_top_mm: f64,
 ) -> Result<PlannedToolpath, PlanningError> {
-    if !model_stock_top_z.is_finite()
+    build_with_reference(
+        path,
+        model_stock_top_z,
+        approach_above_top_mm,
+        clearance_above_top_mm,
+        None,
+    )
+}
+
+/// El montaje puede aumentar la referencia local, nunca el despeje global.
+pub(super) fn build_with_reference(
+    path: &Toolpath,
+    model_stock_top_z: f64,
+    approach_above_top_mm: f64,
+    clearance_above_top_mm: f64,
+    mounting_top_z: Option<f64>,
+) -> Result<PlannedToolpath, PlanningError> {
+    if mounting_top_z.is_some_and(|z| !z.is_finite())
+        || !model_stock_top_z.is_finite()
         || !approach_above_top_mm.is_finite()
         || !clearance_above_top_mm.is_finite()
         || approach_above_top_mm <= 0.0
@@ -50,7 +68,7 @@ pub(crate) fn build(
         return Err(PlanningError::InvalidHeights);
     }
 
-    let mut reference_z = model_stock_top_z;
+    let mut reference_z = model_stock_top_z.max(mounting_top_z.unwrap_or(model_stock_top_z));
     for segment in &path.segments {
         if segment.points.is_empty() {
             return Err(PlanningError::NonFiniteContact);

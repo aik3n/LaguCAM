@@ -11,7 +11,7 @@ use cam_libre_visor::{
     },
     cam_inputs::{AreaXY, Bounds, validate_geometry_step},
     toolpath::{ContactRasterBuilder, Toolpath},
-    toolpath_links::PlannedToolpath,
+    toolpath_links::{PlannedMoveKind, PlannedToolpath},
     toolpath_validation::ValidationReport,
 };
 use std::{
@@ -39,6 +39,9 @@ pub(crate) struct SamplingPlan {
     memory_budget: usize,
     model_bounds: Bounds,
     bounds: Bounds,
+    z_limits: Option<[f64; 2]>,
+    workspace_centres: Option<AreaXY>,
+    obstacles: Vec<Bounds>,
     pub(crate) lines: usize,
     pub(crate) samples: usize,
     pub(super) reference_z: f64,
@@ -130,9 +133,219 @@ impl SamplingPlan {
             model_bounds,
             reference_z: bounds.max[2],
             bounds,
+            z_limits: None,
+            workspace_centres: None,
+            obstacles: Vec::new(),
             lines,
             samples,
         })
+    }
+
+    /// Construir el mismo raster sobre centros permitidos por el montaje.
+    /// Los motores de contacto conservan siempre la geometria STL completa.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_mounted_domain(
+        bounds: Bounds,
+        params: Parameters,
+        area_xy: Option<AreaXY>,
+        clearance_mm: f64,
+        z_limits: Option<[f64; 2]>,
+        workspace: AreaXY,
+        mut obstacles: Vec<Bounds>,
+        envelope_radius: f64,
+    ) -> Result<Self, String> {
+        workspace.validate()?;
+        if !envelope_radius.is_finite() || envelope_radius <= 0.0 {
+            return Err("Radio de montaje del acabado invalido".into());
+        }
+        if z_limits.is_some_and(|[lo, hi]| !lo.is_finite() || !hi.is_finite() || lo >= hi) {
+            return Err("Limites Z del acabado invalidos".into());
+        }
+        let centres = AreaXY {
+            x_min: workspace.x_min + envelope_radius,
+            x_max: workspace.x_max - envelope_radius,
+            y_min: workspace.y_min + envelope_radius,
+            y_max: workspace.y_max - envelope_radius,
+        };
+        centres
+            .validate()
+            .map_err(|_| "Sin espacio XY para la herramienta en el area de trabajo")?;
+        let area = area_xy.unwrap_or(AreaXY {
+            x_min: bounds.min[0],
+            x_max: bounds.max[0],
+            y_min: bounds.min[1],
+            y_max: bounds.max[1],
+        });
+        area.validate()?;
+        let clipped = AreaXY {
+            x_min: area.x_min.max(centres.x_min),
+            x_max: area.x_max.min(centres.x_max),
+            y_min: area.y_min.max(centres.y_min),
+            y_max: area.y_max.min(centres.y_max),
+        };
+        clipped
+            .validate()
+            .map_err(|_| "Sin interseccion XY entre acabado y area de trabajo util")?;
+        // Envolvente conservadora: caja XY expandida por radio nominal y 1 um.
+        // Se protege toda la columna por debajo del techo, sin suponer huecos.
+        let padding = envelope_radius + 0.001;
+        for obstacle in &mut obstacles {
+            if !(0..3).all(|i| {
+                obstacle.min[i].is_finite()
+                    && obstacle.max[i].is_finite()
+                    && obstacle.min[i] < obstacle.max[i]
+            }) {
+                return Err("Obstaculo de acabado invalido".into());
+            }
+            for i in 0..2 {
+                obstacle.min[i] -= padding;
+                obstacle.max[i] += padding;
+            }
+            obstacle.max[2] += 0.001;
+            if !obstacle
+                .min
+                .iter()
+                .chain(obstacle.max.iter())
+                .all(|v| v.is_finite())
+            {
+                return Err("Envolvente de obstaculo fuera de rango".into());
+            }
+        }
+        let mut plan = Self::for_domain(bounds, params, Some(clipped), clearance_mm)?;
+        plan.z_limits = z_limits;
+        plan.workspace_centres = Some(centres);
+        plan.obstacles = obstacles;
+        Ok(plan)
+    }
+
+    fn z_allowed(&self, z: f64) -> bool {
+        self.z_limits.is_none_or(|[lo, hi]| z >= lo && z <= hi)
+    }
+
+    // Intervalo del segmento dentro de la caja XY cerrada. Tangencias incluidas.
+    fn xy_interval(a: [f64; 3], b: [f64; 3], obstacle: &Bounds) -> Option<(f64, f64)> {
+        let mut lo: f64 = 0.0;
+        let mut hi: f64 = 1.0;
+        for axis in 0..2 {
+            if a[axis].max(b[axis]) < obstacle.min[axis]
+                || a[axis].min(b[axis]) > obstacle.max[axis]
+            {
+                return None;
+            }
+            let delta = b[axis] - a[axis];
+            if delta == 0.0 {
+                continue;
+            }
+            if !delta.is_finite() {
+                return Some((0.0, 1.0));
+            }
+            let t0 = (obstacle.min[axis] - a[axis]) / delta;
+            let t1 = (obstacle.max[axis] - a[axis]) / delta;
+            if !t0.is_finite() || !t1.is_finite() {
+                return Some((0.0, 1.0));
+            }
+            lo = lo.max(t0.min(t1));
+            hi = hi.min(t0.max(t1));
+            if lo > hi {
+                return None;
+            }
+        }
+        Some((lo, hi))
+    }
+
+    fn obstacle_hit(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+        self.obstacles.iter().any(|obstacle| {
+            let top = obstacle.max[2];
+            if a[2].min(b[2]) > top {
+                return false;
+            }
+            let Some((lo, hi)) = Self::xy_interval(a, b, obstacle) else {
+                return false;
+            };
+            let dz = b[2] - a[2];
+            let z0 = a[2] + dz * lo;
+            let z1 = a[2] + dz * hi;
+            !z0.is_finite() || !z1.is_finite() || z0.min(z1) <= top
+        })
+    }
+
+    // None conserva la semantica de hueco del ensamblador existente. Si dos
+    // muestras validas cruzan una caja estrecha, omitir la segunda evita el puente.
+    fn filter_contact(
+        &self,
+        point: Option<[f64; 3]>,
+        previous: Option<[f64; 3]>,
+    ) -> Option<[f64; 3]> {
+        point.filter(|p| {
+            // No ocultar errores numericos: el ensamblador los rechaza.
+            if p.iter().any(|v| !v.is_finite()) {
+                return true;
+            }
+            self.z_allowed(p[2])
+                && !self.obstacle_hit(*p, *p)
+                && previous.is_none_or(|a| !self.obstacle_hit(a, *p))
+        })
+    }
+
+    // Mantener todos los enlaces internos a la misma aproximacion. Solo elevar
+    // su referencia si una travesia cruza un obstaculo; el despeje global es fijo.
+    fn required_link_top(
+        &self,
+        path: &Toolpath,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<f64>, String> {
+        let mut top: Option<f64> = None;
+        if self.obstacles.is_empty() {
+            return Ok(top);
+        }
+        for pair in path.segments.windows(2) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Calculo cancelado".into());
+            }
+            let a = *pair[0].points.last().ok_or("Tramo CAM vacio")?;
+            let b = *pair[1].points.first().ok_or("Tramo CAM vacio")?;
+            for obstacle in &self.obstacles {
+                if Self::xy_interval(a, b, obstacle).is_some() {
+                    top = Some(top.map_or(obstacle.max[2], |z| z.max(obstacle.max[2])));
+                }
+            }
+        }
+        Ok(top)
+    }
+
+    fn validate_mounting(
+        &self,
+        path: &PlannedToolpath,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        let Some(workspace) = self.workspace_centres else {
+            return Ok(());
+        };
+        for (i, movement) in path.moves.iter().enumerate() {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Calculo cancelado".into());
+            }
+            for p in [movement.from, movement.to] {
+                if p.iter().any(|v| !v.is_finite())
+                    || p[0] < workspace.x_min
+                    || p[0] > workspace.x_max
+                    || p[1] < workspace.y_min
+                    || p[1] > workspace.y_max
+                {
+                    return Err(format!(
+                        "Movimiento {} fuera del area de trabajo util",
+                        i + 1
+                    ));
+                }
+                if movement.kind == PlannedMoveKind::Cutting && !self.z_allowed(p[2]) {
+                    return Err(format!("Corte {} fuera de los limites Z", i + 1));
+                }
+            }
+            if self.obstacle_hit(movement.from, movement.to) {
+                return Err(format!("Movimiento {} invade un obstaculo activo", i + 1));
+            }
+        }
+        Ok(())
     }
 
     /// Captura F/S de la operacion junto al trabajo, no de los parametros geometricos.
@@ -444,7 +657,10 @@ pub(super) fn sample_bvh(
                     stats.cached_queries += 1
                 }
             }
-            let point = hit.tip_z_model.map(|z| [x, y, z + plan.params.offset_z_mm]);
+            let point = plan.filter_contact(
+                hit.tip_z_model.map(|z| [x, y, z + plan.params.offset_z_mm]),
+                row.last().copied().flatten(),
+            );
             stats.contacts += usize::from(point.is_some());
             row.push(point);
             // Reduce atomic cache-line contention between workers.
@@ -654,7 +870,10 @@ pub(super) fn sample_grid(
             let [x, y] = plan.xy(line, sample);
             let (height, stats) = grid.query_with_stats(bank, x, y)?;
             row_stats.accumulate(stats);
-            let hit = height.map(|z| [x, y, z + plan.params.offset_z_mm]);
+            let hit = plan.filter_contact(
+                height.map(|z| [x, y, z + plan.params.offset_z_mm]),
+                row.last().copied().flatten(),
+            );
             hits += usize::from(hit.is_some());
             row.push(hit);
             if (sample + 1) % 256 == 0 {
@@ -789,12 +1008,26 @@ pub(super) fn finish_contact_path(
     cancelled: &AtomicBool,
 ) -> Result<CorePath, String> {
     let planning_start = std::time::Instant::now();
-    let linked = links::build(
-        toolpath,
-        plan.reference_z,
-        plan.params.approach_mm,
-        plan.clearance_mm,
-    )
+    if plan.workspace_centres.is_some() && toolpath.segments.is_empty() {
+        return Err("Sin contactos de acabado dentro del dominio y montaje configurados".into());
+    }
+    let top = plan.required_link_top(toolpath, cancelled)?;
+    let linked = if let Some(top) = top {
+        links::build_with_reference(
+            toolpath,
+            plan.reference_z,
+            plan.params.approach_mm,
+            plan.clearance_mm,
+            Some(top),
+        )
+    } else {
+        links::build(
+            toolpath,
+            plan.reference_z,
+            plan.params.approach_mm,
+            plan.clearance_mm,
+        )
+    }
     .map_err(|e| format!("Error planificando movimientos propuestos: {e}"))?;
     // La validacion es inmutable y trabaja con la secuencia final de movimientos.
     let planning_secs = planning_start.elapsed().as_secs_f64();
@@ -803,6 +1036,7 @@ pub(super) fn finish_contact_path(
     }
     advance_phase(4);
     let validation_start = std::time::Instant::now();
+    plan.validate_mounting(&linked, cancelled)?;
     let validation = validation::validate_cancelable(&linked, || {
         if cancelled.load(Ordering::Relaxed) {
             Err("Calculo cancelado".to_owned())
@@ -897,6 +1131,171 @@ mod isolated_tests {
         assert!(result.validation.cutting_moves > 0);
         assert_eq!(result.linked.clearance_z, 16.0);
         assert!(result.planning_secs >= 0.0 && result.validation_secs >= 0.0);
+    }
+
+    fn mounted_fixture(step: Option<f64>, z_limits: [f64; 2]) -> SamplingPlan {
+        let baseline = fixture_plan(step);
+        SamplingPlan::for_mounted_domain(
+            baseline.model_bounds,
+            baseline.params,
+            None,
+            baseline.clearance_mm,
+            Some(z_limits),
+            AreaXY {
+                x_min: -1.,
+                x_max: 3.,
+                y_min: -1.,
+                y_max: 3.,
+            },
+            vec![Bounds {
+                min: [0.85, 0.65, 0.],
+                max: [1.15, 1.35, 7.],
+            }],
+            0.05,
+        )
+        .unwrap()
+        .with_geometry(step)
+        .unwrap()
+        .with_stock_top(6.)
+        .unwrap()
+        .with_memory_budget(128 * MIB, 2)
+        .unwrap()
+    }
+
+    #[test]
+    fn mounted_domain_clips_centres_and_blocks_crossings() {
+        let plan = SamplingPlan::for_mounted_domain(
+            Bounds {
+                min: [0.; 3],
+                max: [10., 10., 5.],
+            },
+            Parameters {
+                diameter: 2.,
+                stepover: 1.,
+                longitudinal: 1.,
+                ..Default::default()
+            },
+            None,
+            10.,
+            Some([2., 5.]),
+            AreaXY {
+                x_min: 0.,
+                x_max: 10.,
+                y_min: 0.,
+                y_max: 10.,
+            },
+            vec![Bounds {
+                min: [4., 4., 0.],
+                max: [5., 6., 8.],
+            }],
+            1.,
+        )
+        .unwrap()
+        .with_stock_top(6.)
+        .unwrap();
+        assert_eq!(plan.xy(0, 0), [1., 1.]);
+        assert_eq!(plan.xy(plan.lines - 1, plan.samples - 1), [9., 9.]);
+        assert_eq!(plan.filter_contact(Some([2., 5., 1.]), None), None);
+        assert_eq!(plan.filter_contact(Some([2., 5., 6.]), None), None);
+        let a = [2., 5., 4.];
+        let b = [7., 5., 4.];
+        assert_eq!(plan.filter_contact(Some(a), None), Some(a));
+        assert_eq!(plan.filter_contact(Some(b), None), Some(b));
+        assert_eq!(plan.filter_contact(Some([4., 5., 4.]), None), None);
+        assert_eq!(plan.filter_contact(Some(b), Some(a)), None);
+        let path = Toolpath::from_contact_grid_with_pattern(
+            vec![vec![
+                Some([1., 5., 4.]),
+                Some(a),
+                None,
+                Some(b),
+                Some([8., 5., 4.]),
+            ]],
+            5,
+            RasterPattern::Unidirectional,
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = finish_contact_path(&path, &plan, &|_| {}, &cancel).unwrap();
+        assert!(result.validation.is_structurally_valid());
+        assert!(result.linked.approach_z > 8.);
+        assert_eq!(result.linked.clearance_z, 16.);
+        let bad = Toolpath::from_contact_grid_with_pattern(
+            vec![vec![Some(a), Some(b)]],
+            2,
+            RasterPattern::Unidirectional,
+        )
+        .unwrap();
+        assert!(finish_contact_path(&bad, &plan, &|_| {}, &cancel).is_err());
+        let mut low = plan.clone();
+        low.clearance_mm = 3.;
+        assert!(finish_contact_path(&path, &low, &|_| {}, &cancel).is_err());
+    }
+
+    #[test]
+    fn mounted_bvh_and_zgrid_filter_the_same_domain() {
+        let path = write_plane();
+        let _cleanup = Cleanup(path.clone());
+        let cancel = AtomicBool::new(false);
+        let cutter = CutterGeometry::BallNose {
+            diameter_model: 0.1,
+        };
+        for range in [[4., 6.], [6.5, 7.5]] {
+            let bvh = mounted_fixture(None, range);
+            let limits = bvh.bvh_limits().unwrap();
+            let (engine, report) = ContactSolver::open_stl(&path, limits, &cancel).unwrap();
+            let (sample_b, engines) = sample_bvh(
+                engine,
+                &report,
+                limits,
+                &bvh,
+                cutter,
+                &cancel,
+                &AtomicUsize::new(0),
+                1,
+                Instant::now(),
+                &|_| {},
+                || Ok(()),
+            )
+            .unwrap();
+            drop(engines);
+            let step = 0.025;
+            let grid = mounted_fixture(Some(step), range);
+            let (budget, estimate, workspace) = grid.grid_requirements(step).unwrap();
+            let (bank, grid_budget) = grid
+                .grid_bank(cutter, step, budget, estimate, workspace)
+                .unwrap();
+            let source = GridSource::open(&path, step, grid_budget, None, &cancel).unwrap();
+            let sample_g = sample_grid(
+                source.grid(),
+                &bank,
+                &grid,
+                step,
+                workspace,
+                &cancel,
+                &AtomicUsize::new(0),
+                1,
+                Instant::now(),
+                &|_| {},
+                || source.check_source(),
+            )
+            .unwrap();
+            for (sample, plan) in [(sample_b, &bvh), (sample_g, &grid)] {
+                if range[0] > 6. {
+                    assert_eq!(sample.contacts, 0);
+                    assert!(finish_contact_path(&sample.toolpath, plan, &|_| {}, &cancel).is_err());
+                } else {
+                    assert!(sample.contacts > 0 && sample.contacts < plan.total());
+                    for segment in &sample.toolpath.segments {
+                        for p in &segment.points {
+                            assert!(plan.z_allowed(p[2]));
+                            assert!(!plan.obstacle_hit(*p, *p));
+                        }
+                    }
+                    verify_sample(sample, plan, &cancel);
+                }
+            }
+        }
     }
 
     #[test]
