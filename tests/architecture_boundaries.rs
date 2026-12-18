@@ -249,6 +249,43 @@ fn material_geometry_is_independent_of_cam_and_nc_consumers() {
 }
 
 #[test]
+fn cam_material_uses_neutral_paths_not_simulation_or_strategy_state() {
+    let path = "src/cam_material.rs";
+    let src = source(path);
+    forbid(
+        path,
+        production(&src),
+        &[
+            "strategies",
+            "Project",
+            "CamSession",
+            "CamResult",
+            "nc_contract",
+            "nc_interpreter",
+            "nc_post",
+            "material_sim",
+            "sparse_material",
+            "sparse_nc",
+            "sparse_runtime",
+            "egui",
+            "eframe",
+        ],
+    );
+    for path in [
+        "src/material_sim.rs",
+        "src/sparse_material.rs",
+        "src/sparse_nc.rs",
+    ] {
+        let src = source(path);
+        forbid(
+            path,
+            production(&src),
+            &["cam_material", "CamMaterial", "MaterialPass"],
+        );
+    }
+}
+
+#[test]
 fn legacy_material_types_are_the_shared_physical_types() {
     use cam_libre_visor::{material_geometry as physical, material_sim as legacy};
 

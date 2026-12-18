@@ -60,6 +60,8 @@ impl CamResult {
 #[derive(Clone)]
 struct StoredCamResult {
     id: u64,
+    // Identidad de la trayectoria, no de la revision tecnologica NC.
+    geometry_id: u64,
     outcome: Arc<CamResult>,
     provenance: CamProvenance,
     conditions: CuttingConditions,
@@ -78,10 +80,12 @@ pub(crate) struct CamResults {
 impl CamResults {
     pub(crate) fn publish(&mut self, index: usize, outcome: CamResult, provenance: CamProvenance) {
         let conditions = outcome.conditions;
+        let id = next_result_id();
         self.entries.insert(
             index,
             Arc::new(StoredCamResult {
-                id: next_result_id(),
+                id,
+                geometry_id: id,
                 outcome: Arc::new(outcome),
                 provenance,
                 conditions,
@@ -121,6 +125,28 @@ impl CamResults {
             entry.conditions = conditions;
             entry.id = next_result_id();
         }
+    }
+
+    /// Fuente neutral de material CAM; la vigencia la comprueba el adaptador.
+    /// No exige permiso de exportacion ni utiliza las revisiones F/S del NC.
+    #[allow(
+        dead_code,
+        reason = "Adaptador de prefijo antes de integrar el consumidor"
+    )]
+    pub(crate) fn material_input(
+        &self,
+        index: usize,
+    ) -> Option<(u64, Arc<CamResult>, &CamProvenance)> {
+        let entry = self.entries.get(&index)?;
+        let valid = entry.outcome.validation.is_structurally_valid()
+            && entry.outcome.validation.cutting_moves != 0;
+        valid.then(|| {
+            (
+                entry.geometry_id,
+                Arc::clone(&entry.outcome),
+                &entry.provenance,
+            )
+        })
     }
 
     pub(crate) fn provenance(&self, index: &usize) -> Option<&CamProvenance> {

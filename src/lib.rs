@@ -3,6 +3,7 @@
 pub mod cam_contract;
 pub mod cam_geometry;
 pub mod cam_inputs;
+pub mod cam_material;
 pub mod cam_plan;
 pub mod deviation;
 pub mod material_geometry;

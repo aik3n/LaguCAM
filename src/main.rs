@@ -5,6 +5,12 @@ mod cam_combined_nc;
 mod cam_execution;
 mod cam_geometry_cache;
 mod cam_markers_3d;
+// Se conecta al ejecutar las operaciones dependientes en la siguiente fase.
+#[allow(
+    dead_code,
+    reason = "Adaptador de prefijo antes de integrar la invalidacion transitiva"
+)]
+mod cam_material_prefix;
 mod cam_panel;
 mod cam_results;
 mod cam_session;
