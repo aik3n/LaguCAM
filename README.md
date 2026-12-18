@@ -13,6 +13,7 @@ Leer, en este orden:
 3. **[AGENTS.md](AGENTS.md)** — reglas de trabajo y entrega de cambios.
 
 4. **[docs/PLAN_DESBASTE_Z.md](docs/PLAN_DESBASTE_Z.md)** — requisitos y hoja de ruta del desbaste por niveles Z.
+5. **[docs/PLAN_CONSOLIDACION.md](docs/PLAN_CONSOLIDACION.md)** — prioridad vigente y hoja de ruta del producto completo.
 
 Después, consultar el **código del commit o de la copia local** antes de modificarlo. La documentación no sustituye a la inspección del código ni acredita pruebas ejecutadas.
 

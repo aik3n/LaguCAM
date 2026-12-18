@@ -12,7 +12,7 @@ Se priorizan **simplicidad de uso, rendimiento, robustez, mantenimiento y portab
 
 **Decisión arquitectónica vigente:** estrategias de mecanizado totalmente independientes entre sí y simulador NC independiente de las estrategias. La independencia prevalece sobre la reutilización de código; se admite duplicar lógica específica para evitar acoplamiento. Compartir infraestructura, geometría, datos físicos y contratos comunes, no políticas de mecanizado. El núcleo de simulación consume los movimientos del NC definitivo interpretado, nunca la trayectoria neutral ni el material interno de una estrategia. El material CAM necesario para planificar operaciones se mantiene separado del estado de simulación, aunque ambos puedan reutilizar matemáticas de barrido.
 
-**Prioridad vigente:** consolidación del desbaste Z por secciones integrado en LaguCAM conforme a [PLAN_DESBASTE_Z.md](PLAN_DESBASTE_Z.md). El usuario confirma funcionamiento de planificación, trayectorias y simulación en 0.1.293. La ruta 2D es la única ruta de producción de 0.1.294; pendiente validación local de esta revisión. No se ha autorizado exportación NC.
+**Prioridad vigente:** consolidar LaguCAM como producto completo conforme a [PLAN_CONSOLIDACION.md](PLAN_CONSOLIDACION.md). Mantener operativas e independientes las dos estrategias existentes: acabado paralelo y desbaste por niveles Z. El [PLAN_DESBASTE_Z.md](PLAN_DESBASTE_Z.md) conserva los requisitos específicos de esa estrategia. La hoja de ruta no autoriza exportación NC ni acredita seguridad de máquina.
 
 ```text
 STL externo -> proyecto (.lagucam) -> bruto / origen de trabajo
