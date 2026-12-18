@@ -77,9 +77,9 @@ pub(crate) fn show_strategy_fields(
                     MaterialSource::PreviousActiveOperations => "Operaciones anteriores",
                 }).show_ui(ui, |ui| {
                     ui.selectable_value(&mut p.material, MaterialSource::OriginalStock, "Bruto original");
-                    ui.selectable_value(&mut p.material, MaterialSource::PreviousActiveOperations, "Operaciones anteriores (pendiente)");
+                    ui.selectable_value(&mut p.material, MaterialSource::PreviousActiveOperations, "Operaciones anteriores");
                 });
-            help(ui, "rough_z_material_help", "Material de entrada", "Bruto original: caja completa del proyecto. El material restante de operaciones activas anteriores podrá configurarse, pero su cálculo todavía no está disponible. No se sustituye por bruto original.");
+            help(ui, "rough_z_material_help", "Material de entrada", "Bruto original: caja completa del proyecto. Operaciones anteriores: material CAM estimado a partir de las trayectorias vigentes de todas las operaciones activas anteriores, en orden. Si falta un resultado, no se sustituye por bruto original. Independiente de la resolución de simulación.");
             ui.end_row();
             operation_editor_label(ui, "Dirección principal:");
             ui.horizontal(|ui| {

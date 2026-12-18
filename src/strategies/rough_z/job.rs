@@ -13,11 +13,14 @@ use super::{
         with_trace_sink,
     },
     rough_z_neutral::convert_layered_plan,
-    rough_z_params::{RoughZCalculationInputs, RoughZDirection, RoughZEntry, RoughZSense},
+    rough_z_params::{
+        MaterialSource, RoughZCalculationInputs, RoughZDirection, RoughZEntry, RoughZSense,
+    },
     rough_z_physical::RoughZPhysicalInputs,
 };
 use crate::{
     cam_execution::CamJob,
+    cam_material_prefix::CamMaterialPrefix,
     cam_results::{CamResult, NcExportPolicy},
     cam_session::CamSession,
     project::{Project, cam_provenance::CamProvenance, operations::OperationKind},
@@ -26,6 +29,7 @@ use crate::{
 use cam_libre_visor::{
     cam_contract::CuttingConditions,
     cam_geometry::{service::ContactEngineLimits, tool_profile::CutterProfile},
+    cam_material::MaterialLimits as PrefixLimits,
 };
 use std::{
     path::Path,
@@ -37,6 +41,11 @@ use std::{
 // Si cambian las constantes que afectan a la trayectoria, revisar CALCULATION_VERSION.
 const BOUNDARY_MM: f64 = 0.01;
 const PHASES: &[&str] = &["Planificacion multinivel Z", "Validacion neutral Z"];
+const RESIDUAL_PHASES: &[&str] = &[
+    "Material CAM previo",
+    "Planificacion multinivel Z",
+    "Validacion neutral Z",
+];
 const MIB: usize = 1024 * 1024;
 // Reserva presupuestaria base para planificacion y conversion, escalada por
 // geometria. No es una medicion ni un limite estricto del RSS.
@@ -402,18 +411,48 @@ pub(super) fn start(
     )?;
     let model = project.model.as_ref().ok_or("Falta el STL del proyecto")?;
     let params = parameters(physical.calculation, physical.clearance_z)?;
-    let (_engine, limits) = limits(
-        cam.memory().budget_bytes()?,
-        model.triangles,
-        physical.level_inputs(),
-        params,
-    )?;
-    let provenance = CamProvenance::capture(
+    let residual =
+        physical.calculation.parameters.material == MaterialSource::PreviousActiveOperations;
+    let mut budget = cam.memory().budget_bytes()?;
+    let (prefix, height_bytes) = if residual {
+        // La rejilla es propia del material CAM, no de la resolucion del visor NC.
+        let cells = [
+            grid_count(
+                physical.stock.max[0] - physical.stock.min[0],
+                params.material.cell_mm,
+            )?,
+            grid_count(
+                physical.stock.max[1] - physical.stock.min[1],
+                params.material.cell_mm,
+            )?,
+        ];
+        let n = budget_mul(cells[0], cells[1])?;
+        let height_bytes = budget_mul(n, std::mem::size_of::<f64>())?;
+        // Reserva estimada adicional para estado de entrada, copia nominal e indice de filas.
+        // No reducir la resolucion para ajustar memoria; conservar el presupuesto Z restante.
+        budget = budget
+            .checked_sub(budget_mul(n, 128)?)
+            .ok_or("Presupuesto insuficiente para material CAM previo Z")?;
+        let prefix = CamMaterialPrefix::capture(
+            project,
+            index,
+            cam.results(),
+            library,
+            cam.geometry_step_mm(),
+            cells,
+        )?;
+        (Some(prefix), height_bytes)
+    } else {
+        (None, 0)
+    };
+    let (_engine, limits) = limits(budget, model.triangles, physical.level_inputs(), params)?;
+    let provenance = CamProvenance::capture_with_material(
         project,
         index,
         &physical.source_path,
         physical.tool.signature.clone(),
         cam.geometry_step_mm(),
+        prefix.as_ref().map(CamMaterialPrefix::identity),
     )?;
     // La estrategia usa secciones del STL original y no necesita el indice anterior.
     // Liberar la cache de otro trabajo antes de planificar.
@@ -421,7 +460,7 @@ pub(super) fn start(
     let repaint = ctx.clone();
     let job = CamJob::start(
         "lagucam-rough-z",
-        PHASES,
+        if residual { RESIDUAL_PHASES } else { PHASES },
         // No hay unidades de avance medidas por el nucleo en esta revision.
         usize::MAX,
         0,
@@ -436,12 +475,33 @@ pub(super) fn start(
                 if !provenance.source_samples_current() {
                     return Err("El STL cambio antes del calculo Z".into());
                 }
+                // Calcular en el hilo cancelable, no en la UI. Liberar los Arc del prefijo
+                // al terminar el barrido; la procedencia conserva solo sus identidades.
+                let material = match prefix {
+                    Some(prefix) => {
+                        let state = prefix.calculate(
+                            PrefixLimits {
+                                max_height_bytes: height_bytes,
+                                max_cell_visits: limits.max_height_cell_visits,
+                            },
+                            cancel,
+                        )?;
+                        z_report_line(&format!(
+                            "[CAM Z TRACE] MATERIAL_INPUT cells={:?} source=previous_active",
+                            state.cells()
+                        ));
+                        phases.advance(1);
+                        Some(state)
+                    }
+                    None => None,
+                };
+                let input = physical.level_inputs_with_material(material.as_ref())?;
                 // Ruta unica de produccion: planificar secciones y ejecutar XYZ.
                 let (svg, plan) = with_trace_sink(z_report_line, || {
                     plan_sections(
                         &physical.source_path,
                         physical.affine,
-                        physical.level_inputs(),
+                        input,
                         params,
                         limits,
                         cancel,
@@ -490,7 +550,7 @@ pub(super) fn start(
                     .iter()
                     .map(|l| l.residual.unresolved_estimate_mm2)
                     .sum();
-                phases.advance(1);
+                phases.advance(if material.is_some() { 2 } else { 1 });
                 let outcome = finish(
                     plan,
                     physical.floor_z,

@@ -1,7 +1,8 @@
 //! Resultados CAM en memoria. Independiente del editor y de los consumidores NC.
-use crate::project::{cam_provenance::CamProvenance, operations::remap_index_after_move};
+use crate::project::{Project, cam_provenance::CamProvenance, operations::remap_index_after_move};
 use crate::strategies::StrategyResultDetails;
 use crate::tools::cam_adapter::ToolSignature;
+use crate::tools::model::ToolLibrary;
 use cam_libre_visor::{
     cam_contract::CuttingConditions, toolpath_links::PlannedToolpath,
     toolpath_validation::ValidationReport,
@@ -147,6 +148,50 @@ impl CamResults {
                 &entry.provenance,
             )
         })
+    }
+
+    /// Vigencia propia y transitiva en orden de proyecto. El prefijo de cada
+    /// operacion solo consulta flags anteriores: no hay ciclos ni recursion.
+    /// No exigir corte a un resultado independiente para conservar diagnosticos;
+    /// material_input si exige corte y validez estructural a cada predecesor activo.
+    pub(crate) fn current_flags(
+        &self,
+        project: &Project,
+        library: &ToolLibrary,
+        geometry_step_mm: Option<f64>,
+        end: usize,
+    ) -> Vec<bool> {
+        let end = end.min(project.operations.items.len());
+        let mut current = Vec::with_capacity(end);
+        for index in 0..end {
+            let valid = self.provenance(&index).is_some_and(|stamp| {
+                stamp.local_current(project, index, library, geometry_step_mm)
+                    && stamp.material_identity().is_none_or(|identity| {
+                        identity.matches_prefix(project, index, self, geometry_step_mm, &current)
+                    })
+            });
+            current.push(valid);
+        }
+        current
+    }
+
+    /// Verifica tambien una procedencia de un trabajo aun no publicado.
+    pub(crate) fn provenance_current(
+        &self,
+        project: &Project,
+        index: usize,
+        stamp: &CamProvenance,
+        library: &ToolLibrary,
+        geometry_step_mm: Option<f64>,
+    ) -> bool {
+        let Some(identity) = stamp.material_identity() else {
+            return stamp.is_current(project, index, library, geometry_step_mm);
+        };
+        if !stamp.local_current(project, index, library, geometry_step_mm) {
+            return false;
+        }
+        let current = self.current_flags(project, library, geometry_step_mm, index);
+        identity.matches_prefix(project, index, self, geometry_step_mm, &current)
     }
 
     pub(crate) fn provenance(&self, index: &usize) -> Option<&CamProvenance> {

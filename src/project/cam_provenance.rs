@@ -4,10 +4,13 @@
 //! la hipotesis actual: una unidad STL equivale a un milimetro.
 
 use super::{Project, cam_mounting::CamMounting, persistence::sample_identity};
-use crate::strategies::StrategyCalculationInputs;
 use crate::tools::{
     cam_adapter::{ToolSignature, signature_current},
     model::ToolLibrary,
+};
+use crate::{
+    cam_material_prefix::CamMaterialIdentity,
+    strategies::{MaterialRequirement, StrategyCalculationInputs},
 };
 use std::{
     fs,
@@ -32,6 +35,7 @@ pub struct CamProvenance {
     stock_size: [f64; 3],
     tool: ToolSignature,
     calculation: StrategyCalculationInputs,
+    material_identity: Option<CamMaterialIdentity>,
     mounting: Option<CamMounting>,
     area: super::operations::OperationArea,
     area_in_model: super::operations::AreaBounds,
@@ -53,6 +57,26 @@ impl CamProvenance {
         tool: ToolSignature,
         geometry_step_mm: Option<f64>,
     ) -> Result<Self, String> {
+        Self::capture_with_material(
+            project,
+            operation_index,
+            source_path,
+            tool,
+            geometry_step_mm,
+            None,
+        )
+    }
+
+    /// La identidad debe proceder del prefijo capturado antes de lanzar el trabajo.
+    /// La sesion verifica su vigencia al sincronizar y al publicar.
+    pub(crate) fn capture_with_material(
+        project: &Project,
+        operation_index: usize,
+        source_path: &Path,
+        tool: ToolSignature,
+        geometry_step_mm: Option<f64>,
+        material_identity: Option<CamMaterialIdentity>,
+    ) -> Result<Self, String> {
         crate::options::validate_geometry_step(geometry_step_mm)?;
         let model = project.model.as_ref().ok_or("Falta el STL del proyecto")?;
         let stock = project.stock.as_ref().ok_or("Falta configurar el bruto")?;
@@ -72,7 +96,12 @@ impl CamProvenance {
             .kind
             .validate_area_for_calculation(operation.area, project)?;
         let area_in_model = operation.area.model_bounds(project)?;
-        calculation.material_requirement().ensure_supported()?;
+        let requirement = calculation.material_requirement();
+        if material_identity.is_none() {
+            requirement.ensure_supported()?;
+        } else if requirement != MaterialRequirement::PreviousActiveOperations {
+            return Err("Una estrategia independiente no admite material CAM previo".into());
+        }
         let mounting = calculation.capture_mounting(project)?;
         if operation.tool_id.as_deref() != Some(tool.tool_id.as_str()) {
             return Err("La herramienta CAM no coincide con la operacion".into());
@@ -106,6 +135,7 @@ impl CamProvenance {
             stock_size: stock.size,
             tool,
             calculation,
+            material_identity,
             mounting,
             area: operation.area,
             area_in_model,
@@ -125,6 +155,24 @@ impl CamProvenance {
         library: &ToolLibrary,
         geometry_step_mm: Option<f64>,
     ) -> bool {
+        // Sin el registro de resultados no se puede acreditar un prefijo.
+        self.material_identity.is_none()
+            && self.local_current(project, operation_index, library, geometry_step_mm)
+    }
+
+    pub(crate) fn material_identity(&self) -> Option<&CamMaterialIdentity> {
+        self.material_identity.as_ref()
+    }
+
+    /// Vigencia de las entradas propias. No acredita las dependencias externas.
+    /// CamResults valida el prefijo en orden, sin recursion.
+    pub(crate) fn local_current(
+        &self,
+        project: &Project,
+        operation_index: usize,
+        library: &ToolLibrary,
+        geometry_step_mm: Option<f64>,
+    ) -> bool {
         let Some(model) = &project.model else {
             return false;
         };
@@ -138,10 +186,8 @@ impl CamProvenance {
         else {
             return false;
         };
-        if calculation
-            .material_requirement()
-            .ensure_supported()
-            .is_err()
+        if (calculation.material_requirement() == MaterialRequirement::PreviousActiveOperations)
+            != self.material_identity.is_some()
             || self.model_session != project.model_session
             || self.version != calculation.version()
             || self.geometry_step_mm != geometry_step_mm

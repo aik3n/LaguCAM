@@ -221,19 +221,26 @@ impl CamSession {
         }) {
             self.grid_cache = None;
         }
+        let current = self.results.current_flags(
+            project,
+            library,
+            self.geometry_step_mm,
+            project.operations.items.len(),
+        );
         let stale: Vec<usize> = self
             .results
             .keys()
             .copied()
-            .filter(|&i| {
-                self.results.provenance(&i).is_none_or(|stamp| {
-                    !stamp.is_current(project, i, library, self.geometry_step_mm)
-                })
-            })
+            .filter(|&i| !current.get(i).copied().unwrap_or(false))
             .collect();
         let cancel_running = self.active_job.as_ref().is_some_and(|(i, job)| {
-            !job.provenance()
-                .is_current(project, *i, library, self.geometry_step_mm)
+            !self.results.provenance_current(
+                project,
+                *i,
+                job.provenance(),
+                library,
+                self.geometry_step_mm,
+            )
         });
         let had_stale = !stale.is_empty();
         for index in stale {
@@ -251,7 +258,7 @@ impl CamSession {
         }
         if had_stale || cancel_running {
             self.message =
-                "Cambio de geometria, STL, bruto, fresa o estrategia: CAM invalidado".into();
+                "Cambio de entradas o material CAM previo: resultados invalidados".into();
         }
     }
 
@@ -268,10 +275,13 @@ impl CamSession {
             self.message = "Calculo cancelado.".into();
             return None;
         }
-        if !job
-            .provenance()
-            .is_current(project, index, library, self.geometry_step_mm)
-        {
+        if !self.results.provenance_current(
+            project,
+            index,
+            job.provenance(),
+            library,
+            self.geometry_step_mm,
+        ) {
             self.discard_result(project, index, OperationStatus::NotCalculated);
             self.message = "Entradas CAM cambiadas durante el calculo: resultado descartado".into();
             return None;

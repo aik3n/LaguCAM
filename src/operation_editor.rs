@@ -10,7 +10,6 @@ use crate::{
     strategies::{
         parallel::{editor as parallel_editor, params::ParallelTestParameters as Parameters},
         rough_z_editor,
-        rough_z_params::MaterialSource,
     },
     tools::model::ToolLibrary,
     work_units::WorkUnits,
@@ -664,10 +663,7 @@ impl OperationEditor {
                     OperationKind::ParallelTest(p) => parallel_editor::show_estimate(
                         ui, p, draft.area, project, draft.tool_id.as_deref(), tool_library, cam, validation.is_ok() && area_support.is_ok(),
                     ),
-                    OperationKind::RoughZ(p) => {
-                        if p.material == MaterialSource::PreviousActiveOperations {
-                            ui.colored_label(ui.visuals().warn_fg_color, "Material previo: cálculo aún no disponible.");
-                        }
+                    OperationKind::RoughZ(_) => {
                         ui.small("Desbaste Z experimental: exportacion NC deshabilitada.");
                     }
                     OperationKind::Placeholder => {
@@ -909,7 +905,7 @@ mod operation_editor_tabs_tests {
 
     #[test]
     fn rough_z_editor_validates_parameters_and_keeps_previous_material_configurable() {
-        use crate::strategies::rough_z_params::{RoughZEntry, RoughZParameters};
+        use crate::strategies::rough_z_params::{MaterialSource, RoughZEntry, RoughZParameters};
         let mut project = Project::default();
         let index = project.operations.add_new().unwrap();
         let mut draft = OperationEditorDraft::from_operation(&project.operations.items[index]);

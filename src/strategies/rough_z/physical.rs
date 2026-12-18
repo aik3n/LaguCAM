@@ -3,7 +3,7 @@
 use super::{
     rough_z_domain::{RoughZMounting, resolve_clearance, resolve_operation, resolve_stock},
     rough_z_geometry::{LevelInputs, MaterialInput},
-    rough_z_params::{RoughZCalculationInputs, RoughZParameters},
+    rough_z_params::{MaterialSource, RoughZCalculationInputs, RoughZParameters},
 };
 use crate::{
     project::{Project, operations::OperationArea, persistence::sample_identity},
@@ -16,6 +16,7 @@ use cam_libre_visor::{
     cam_contract::CuttingConditions,
     cam_geometry::{stl::GeometryAffine, tool_profile::CutterGeometry},
     cam_inputs::{AreaXY, Bounds},
+    cam_material::CamMaterial,
 };
 use std::path::{Path, PathBuf};
 
@@ -97,9 +98,8 @@ impl RoughZPhysicalInputs {
         })
     }
 
-    /// Vista prestada de entradas al nucleo. plan_layered sustituye z_mm por
-    /// el primer nivel calculado; aqui se usa el fondo efectivo, no un supuesto
-    /// estado ya mecanizado. No se recorta ni amplia el area configurada.
+    /// Entradas geometricas base para estimar presupuestos, sin material derivado.
+    /// El trabajo de produccion debe usar level_inputs_with_material.
     pub(super) fn level_inputs(&self) -> LevelInputs<'_> {
         LevelInputs {
             stock: self.stock,
@@ -112,6 +112,34 @@ impl RoughZPhysicalInputs {
             z_mm: self.floor_z,
             material: MaterialInput::Original,
         }
+    }
+
+    /// No sustituir un prefijo pendiente por la caja completa del bruto.
+    pub(super) fn level_inputs_with_material<'a>(
+        &'a self,
+        material: Option<&'a CamMaterial>,
+    ) -> Result<LevelInputs<'a>, String> {
+        let mut input = self.level_inputs();
+        match (self.calculation.parameters.material, material) {
+            (MaterialSource::OriginalStock, None) => {}
+            (MaterialSource::PreviousActiveOperations, Some(state)) => {
+                let stock = state.stock();
+                let max: [f64; 3] = std::array::from_fn(|i| stock.min_mm[i] + stock.size_mm[i]);
+                if stock.min_mm != self.stock.min || max != self.stock.max {
+                    return Err("Material CAM previo incompatible con el bruto Z".into());
+                }
+                input.material = MaterialInput::UpperHeightCells {
+                    cells: state.cells(),
+                    upper_z: state.upper_z(),
+                };
+            }
+            _ => {
+                return Err(
+                    "Material de entrada Z no disponible o incompatible; no se sustituye".into(),
+                );
+            }
+        }
+        Ok(input)
     }
 }
 
@@ -354,14 +382,43 @@ mod tests {
     }
 
     #[test]
-    fn rough_z_physical_rejects_wrong_tool_previous_material_and_changed_source() {
+    fn rough_z_physical_requires_previous_material_and_rejects_wrong_tool_and_changed_source() {
         use super::super::rough_z_params::MaterialSource;
         let mut f = Fixture::new();
         let p = RoughZParameters {
             material: MaterialSource::PreviousActiveOperations,
             ..Default::default()
         };
-        assert!(f.resolve(OperationArea::Stock, p).is_err());
+        let resolved = f.resolve(OperationArea::Stock, p).unwrap();
+        assert!(resolved.level_inputs_with_material(None).is_err());
+        let stock = f.project.stock.as_ref().unwrap();
+        let state = CamMaterial::calculate(
+            cam_libre_visor::material_geometry::StockBox {
+                min_mm: stock.min,
+                size_mm: stock.size,
+            },
+            [2, 2],
+            &[],
+            cam_libre_visor::cam_material::MaterialLimits {
+                max_height_bytes: 32,
+                max_cell_visits: 1,
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(matches!(
+            resolved
+                .level_inputs_with_material(Some(&state))
+                .unwrap()
+                .material,
+            MaterialInput::UpperHeightCells { cells: [2, 2], .. }
+        ));
+        assert!(
+            f.resolve(OperationArea::Stock, Default::default())
+                .unwrap()
+                .level_inputs_with_material(Some(&state))
+                .is_err()
+        );
         // Crear una fresa esferica nueva para respetar el tipo de la biblioteca.
         let mut ball = Tool::blank(ToolKind::BallNose);
         ball.name = "Esferica de prueba".into();

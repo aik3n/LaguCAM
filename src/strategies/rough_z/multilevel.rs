@@ -1154,6 +1154,7 @@ pub(super) struct PlanarSection {
     obstacles: Vec<Rect>,
     exterior: Vec<Rect>,
     material: Rect,
+    residual: Option<ResidualSection>,
     workspace: Rect,
     offset: ProbeOffset,
     upper: UpperProjection,
@@ -1243,6 +1244,172 @@ fn planar_rect_ring(r: Rect) -> Vec<XY> {
     ]
 }
 
+/// Filas de celdas completas con material por encima del nivel. Se compactan
+/// las celdas contiguas en intervalos, sin interpolar ni reducir su envolvente.
+/// Solo restringen la presencia de material: modelo, montaje y offsets conservan
+/// sus comprobaciones originales. No se usa un estado del simulador.
+struct ResidualRow {
+    across: XY,
+    along: Vec<XY>,
+}
+
+struct ResidualSection {
+    along_axis: usize,
+    rows: Vec<ResidualRow>,
+}
+
+fn residual_visit(used: &mut usize, cap: usize) -> Result<(), String> {
+    if *used >= cap {
+        return Err("Plan 2D: presupuesto de intersecciones de material previo agotado".into());
+    }
+    *used += 1;
+    Ok(())
+}
+
+impl ResidualSection {
+    fn new(
+        inputs: LevelInputs<'_>,
+        area: Rect,
+        axis: super::passes::PassAxis,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Self>, String> {
+        let MaterialInput::UpperHeightCells { cells, upper_z } = inputs.material else {
+            return Ok(None);
+        };
+        // Validar las cotas y la particion igual que el dominio fisico del nivel.
+        super::Material::new(inputs.stock, inputs.material, cancel)?;
+        let along = usize::from(matches!(axis, super::passes::PassAxis::Y));
+        let across = 1 - along;
+        let step: XY =
+            std::array::from_fn(|i| (inputs.stock.max[i] - inputs.stock.min[i]) / cells[i] as f64);
+        let edge = |i: usize, k: usize| {
+            if k == cells[i] {
+                inputs.stock.max[i]
+            } else {
+                inputs.stock.min[i] + step[i] * k as f64
+            }
+        };
+        let mut rows = Vec::new();
+        for j in 0..cells[across] {
+            check_cancel(cancel)?;
+            let band = [
+                edge(across, j).max(area.min[across]),
+                edge(across, j + 1).min(area.max[across]),
+            ];
+            if band[1] <= band[0] {
+                continue;
+            }
+            let mut runs = Vec::new();
+            let mut start = None;
+            for i in 0..=cells[along] {
+                if i % 256 == 0 {
+                    check_cancel(cancel)?;
+                }
+                let present = i < cells[along] && {
+                    let index = if along == 0 {
+                        j * cells[0] + i
+                    } else {
+                        i * cells[0] + j
+                    };
+                    upper_z[index] > inputs.z_mm
+                };
+                if present {
+                    if start.is_none() {
+                        start = Some(i);
+                    }
+                } else if let Some(first) = start.take() {
+                    let interval = [
+                        edge(along, first).max(area.min[along]),
+                        edge(along, i).min(area.max[along]),
+                    ];
+                    if interval[1] > interval[0] {
+                        push(&mut runs, interval)?;
+                    }
+                }
+            }
+            if !runs.is_empty() {
+                push(
+                    &mut rows,
+                    ResidualRow {
+                        across: band,
+                        along: runs,
+                    },
+                )?;
+            }
+        }
+        Ok(Some(Self {
+            along_axis: along,
+            rows,
+        }))
+    }
+
+    fn touches(&self, a: XY, b: XY, radius: f64, cancel: &AtomicBool) -> Result<bool, String> {
+        let along = self.along_axis;
+        let across = 1 - along;
+        let lo = a[across].min(b[across]) - radius;
+        let hi = a[across].max(b[across]) + radius;
+        let xlo = a[along].min(b[along]) - radius;
+        let xhi = a[along].max(b[along]) + radius;
+        let first = self.rows.partition_point(|row| row.across[1] < lo);
+        for row in &self.rows[first..] {
+            check_cancel(cancel)?;
+            if row.across[0] > hi {
+                break;
+            }
+            let start = row.along.partition_point(|q| q[1] < xlo);
+            for &q in &row.along[start..] {
+                check_cancel(cancel)?;
+                if q[0] > xhi {
+                    break;
+                }
+                let mut rect = Rect {
+                    min: [0.0; 2],
+                    max: [0.0; 2],
+                };
+                rect.min[along] = q[0];
+                rect.max[along] = q[1];
+                rect.min[across] = row.across[0];
+                rect.max[across] = row.across[1];
+                if planar_rect_distance2(rect, a, b) <= radius * radius {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn intervals(
+        &self,
+        y: f64,
+        radius: f64,
+        out: &mut Vec<XY>,
+        used: &mut usize,
+        cap: usize,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        out.clear();
+        let first = self.rows.partition_point(|row| row.across[1] < y - radius);
+        for row in &self.rows[first..] {
+            check_cancel(cancel)?;
+            if row.across[0] > y + radius {
+                break;
+            }
+            residual_visit(used, cap)?;
+            let dy = (row.across[0] - y).max(y - row.across[1]).max(0.0);
+            if dy > radius {
+                continue;
+            }
+            let dx = ((radius - dy) * (radius + dy)).sqrt();
+            for &q in &row.along {
+                check_cancel(cancel)?;
+                residual_visit(used, cap)?;
+                push(out, [q[0] - dx, q[1] + dx])?;
+            }
+        }
+        probe_union_intervals(out)
+    }
+}
+
 impl PlanarSection {
     fn new(
         topology: &ProbeTopology,
@@ -1329,6 +1496,7 @@ impl PlanarSection {
             obstacles,
             exterior,
             material,
+            residual: ResidualSection::new(inputs, material, axis, cancel)?,
             workspace: Rect::area(inputs.workspace),
             offset,
             upper: UpperProjection::default(),
@@ -1417,15 +1585,17 @@ impl PlanarSection {
                 return Ok(CenterClass::OutsideOperationMaterial);
             }
         }
-        Ok(
-            if planar_near_box(self.material, a, b, r)
+        let present = if let Some(residual) = &self.residual {
+            residual.touches(a, b, r + PLANAR_EPS, cancel)?
+        } else {
+            planar_near_box(self.material, a, b, r)
                 && planar_rect_distance2(self.material, a, b) <= (r + PLANAR_EPS).powi(2)
-            {
-                CenterClass::PossibleCut
-            } else {
-                CenterClass::Transit
-            },
-        )
+        };
+        Ok(if present {
+            CenterClass::PossibleCut
+        } else {
+            CenterClass::Transit
+        })
     }
     // buildPassGraph / sections: intervalo del bruto dilatado, interseccion
     // con el espacio de trabajo, resta de offsets analiticos y adyacencias.
@@ -1482,6 +1652,7 @@ impl PlanarSection {
         graph.pitch_mm = Some(pitch);
         let mut crossings = Vec::new();
         let mut excluded = Vec::new();
+        let mut residual_intervals = Vec::new();
         let mut upper_queries = 0_usize;
         let upper_cap = limits.max_queries - count.saturating_mul(cost);
         for j in 0..count {
@@ -1544,6 +1715,40 @@ impl PlanarSection {
                         along_mm: [cursor, hi],
                         possible_cut: true,
                     });
+                }
+            }
+            if let Some(residual) = &self.residual {
+                // Intersecar los intervalos analiticos admitidos con la union
+                // de las celdas restantes dilatadas por el radio nominal.
+                residual.intervals(
+                    y,
+                    self.tool + PLANAR_EPS,
+                    &mut residual_intervals,
+                    &mut upper_queries,
+                    upper_cap,
+                    cancel,
+                )?;
+                for interval in std::mem::take(&mut row.intervals) {
+                    let [lo, hi] = interval.along_mm;
+                    let first = residual_intervals.partition_point(|q| q[1] <= lo);
+                    for &q in &residual_intervals[first..] {
+                        check_cancel(cancel)?;
+                        residual_visit(&mut upper_queries, upper_cap)?;
+                        if q[0] >= hi {
+                            break;
+                        }
+                        let a = lo.max(q[0]);
+                        let b = hi.min(q[1]);
+                        if b - a > PLANAR_EPS {
+                            push(
+                                &mut row.intervals,
+                                PassInterval {
+                                    along_mm: [a, b],
+                                    possible_cut: true,
+                                },
+                            )?;
+                        }
+                    }
                 }
             }
             graph.rows.push(row);
@@ -1657,6 +1862,80 @@ fn planar_offset_ring(
     }
     out.push(out[0]);
     Ok(out)
+}
+
+#[test]
+fn rough_z_planar_previous_material_clips_rows_and_preserves_model() {
+    let c = AtomicBool::new(false);
+    let q = |x: f64, y: f64| [x.to_bits(), y.to_bits()];
+    let (a, b, d, e) = (q(4.0, 4.0), q(8.0, 4.0), q(8.0, 8.0), q(4.0, 8.0));
+    let topology = probe_topology(&[a, b, b, d, d, e, e, a], &c).unwrap();
+    let stock = Bounds {
+        min: [0.0, 0.0, -2.0],
+        max: [12.0, 12.0, 0.0],
+    };
+    for axis in [super::passes::PassAxis::X, super::passes::PassAxis::Y] {
+        let along = usize::from(matches!(axis, super::passes::PassAxis::Y));
+        let mut heights = vec![-2.0; 144];
+        for y in 0..12 {
+            for x in 0..12 {
+                if [x, y][along] >= 9 {
+                    heights[y * 12 + x] = 0.0;
+                }
+            }
+        }
+        let input = LevelInputs {
+            stock,
+            operation: stock,
+            workspace: AreaXY {
+                x_min: -5.0,
+                x_max: 17.0,
+                y_min: -5.0,
+                y_max: 17.0,
+            },
+            obstacles: &[],
+            cutter: CutterGeometry::Flat {
+                diameter_model: 2.0,
+            },
+            allowance_mm: 0.0,
+            radial_reserve_mm: 0.0,
+            z_mm: -1.0,
+            material: MaterialInput::UpperHeightCells {
+                cells: [12, 12],
+                upper_z: &heights,
+            },
+        };
+        let section = PlanarSection::new(&topology, input, axis, 1.0, &c).unwrap();
+        for (point, expected) in [
+            ([1.0, 1.0], super::CenterClass::Transit),
+            ([10.0, 10.0], super::CenterClass::PossibleCut),
+            ([6.0, 6.0], super::CenterClass::ProtectedModel),
+        ] {
+            assert_eq!(
+                section.classify(point, point, 0.0, 0.0, &c).unwrap(),
+                expected
+            );
+        }
+        let level = Level::new(input, &c).unwrap();
+        let g = section
+            .graph(
+                super::passes::scan_bounds(&level).unwrap(),
+                PassParameters {
+                    axis,
+                    max_step_percent: 100.0,
+                    boundary_resolution_mm: 0.05,
+                },
+                PassLimits {
+                    max_rows: 100,
+                    max_queries: 10000,
+                    max_edges: 1000,
+                },
+                &c,
+            )
+            .unwrap();
+        assert_eq!(g.rows[3].intervals.len(), 1);
+        assert_eq!(g.rows[3].intervals[0].along_mm, [9.0, 13.0]);
+    }
 }
 
 #[test]
@@ -2008,16 +2287,56 @@ fn measure_slice_probe(
         time::Instant,
     };
     check_cancel(cancel)?;
-    if !matches!(inputs.material, MaterialInput::Original) {
-        return Err("Ensayo de seccionado: solo bruto original".into());
+    // El material de entrada permanece inmutable. La copia local solo refleja
+    // el techo nominal de cada paso del algoritmo 2D existente, no acredita
+    // que la propia operacion haya retirado toda la capa anterior.
+    let mut local_heights = Vec::new();
+    let mut entry_top = inputs.stock.max[2];
+    let residual_cells = match inputs.material {
+        MaterialInput::Original => None,
+        MaterialInput::UpperHeightCells { cells, upper_z } => {
+            if !planar_preview {
+                return Err("Medida aislada de seccionado: solo bruto original".into());
+            }
+            let material = super::Material::new(inputs.stock, inputs.material, cancel)?;
+            if upper_z.len() > limits.material.max_cells {
+                return Err("Plan 2D: presupuesto de celdas de material previo agotado".into());
+            }
+            entry_top = material.max_upper_z;
+            if upper_z.iter().all(|&h| h == inputs.stock.max[2]) {
+                // Prefijo vacio o material sin retirada acreditada: misma ruta original.
+                None
+            } else {
+                local_heights
+                    .try_reserve_exact(upper_z.len())
+                    .map_err(|_| "Memoria insuficiente para alturas Z")?;
+                for block in upper_z.chunks(4096) {
+                    check_cancel(cancel)?;
+                    local_heights.extend_from_slice(block);
+                }
+                Some(cells)
+            }
+        }
+    };
+    let top = entry_top.min(inputs.operation.max[2]);
+    if residual_cells.is_some() && top <= inputs.stock.min[2].max(inputs.operation.min[2]) {
+        return Err("Desbaste Z: no queda material por encima de la cota final".into());
     }
     let targets = levels(
-        inputs.stock.max[2].min(inputs.operation.max[2]),
+        top,
         inputs.stock.min[2].max(inputs.operation.min[2]),
         p.entries.max_axial_mm,
         limits.max_levels,
         cancel,
     )?;
+    if residual_cells.is_some()
+        && local_heights
+            .len()
+            .checked_mul(targets.len().saturating_mul(4).saturating_add(2))
+            .is_none_or(|visits| visits > limits.max_height_cell_visits)
+    {
+        return Err("Plan 2D: presupuesto de visitas de alturas de material previo agotado".into());
+    }
     if planar_preview {
         let safe = p.entries.approach_z_mm;
         if !safe.is_finite()
@@ -2027,9 +2346,9 @@ fn measure_slice_probe(
             return Err("Despeje global insuficiente sobre bruto u obstaculos".into());
         }
         if let Some(&first) = targets.first() {
-            if inputs.stock.max[2] - first > p.entries.max_axial_mm {
+            if entry_top - first > p.entries.max_axial_mm {
                 return Err(
-                    "La primera capa supera el paso Z desde la cara superior del bruto original"
+                    "La primera capa supera el paso Z desde la cota superior del material de entrada"
                         .into(),
                 );
             }
@@ -2133,8 +2452,9 @@ fn measure_slice_probe(
     let mut planar_passes = 0_usize;
     let mut planar_complements = 0_usize;
     let mut planar_deferred = 0_usize;
-    let mut previous = inputs.stock.max[2].min(inputs.operation.max[2]);
-    // Planificacion nominal por secciones y proyeccion superior. Sin stock acumulado.
+    let mut previous = top;
+    // Planificacion nominal por secciones y proyeccion superior. Sin acumular
+    // barridos propios entre niveles; si existe prefijo, conserva su relieve.
     let mut planar_context = PlanarExecution {
         scale: inputs
             .stock
@@ -2333,11 +2653,25 @@ fn measure_slice_probe(
             // El dominio se obtiene antes de planificar: seccion compensada y
             // proyeccion de la geometria superior. El paso Z es nominal;
             // no se certifica el espesor de material de cada movimiento.
+            let material = if let Some(cells) = residual_cells {
+                for block in local_heights.chunks_mut(4096) {
+                    check_cancel(cancel)?;
+                    for h in block {
+                        *h = h.min(previous);
+                    }
+                }
+                MaterialInput::UpperHeightCells {
+                    cells,
+                    upper_z: &local_heights,
+                }
+            } else {
+                MaterialInput::Original
+            };
             let local = LevelInputs {
                 stock,
                 operation,
                 z_mm: z,
-                material: MaterialInput::Original,
+                material,
                 ..inputs
             };
             let mut planar = PlanarSection::new(&topology, local, p.passes.axis, tool, cancel)?;
@@ -4293,6 +4627,58 @@ mod tests {
                         && m.to_mm[2] == planar_params.entries.approach_z_mm)
             );
         }
+        // La entrada por celdas usa la misma ruta de produccion y no cambia
+        // el resultado si representa exactamente el bruto original.
+        let affine = GeometryAffine {
+            columns: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            offset: [0.0; 3],
+        };
+        let (_, original) =
+            plan_sections(&tmp.0, affine, inputs(MaterialInput::Original), p, l, &c).unwrap();
+        let full = [0.0; 48];
+        let (_, same) = plan_sections(
+            &tmp.0,
+            affine,
+            inputs(MaterialInput::UpperHeightCells {
+                cells: [8, 6],
+                upper_z: &full,
+            }),
+            p,
+            l,
+            &c,
+        )
+        .unwrap();
+        assert_eq!(original, same);
+        let lowered = [-1.0; 48];
+        let (_, remaining) = plan_sections(
+            &tmp.0,
+            affine,
+            inputs(MaterialInput::UpperHeightCells {
+                cells: [8, 6],
+                upper_z: &lowered,
+            }),
+            p,
+            l,
+            &c,
+        )
+        .unwrap();
+        assert_eq!(remaining.layers.len(), 1);
+        assert_eq!(remaining.layers[0].z_mm, -2.0);
+        assert!(remaining.moves.iter().any(|m| m.kind == MoveKind::Cut));
+        assert!(
+            plan_sections(
+                &tmp.0,
+                affine,
+                inputs(MaterialInput::UpperHeightCells {
+                    cells: [8, 6],
+                    upper_z: &[-2.0; 48],
+                }),
+                p,
+                l,
+                &c
+            )
+            .is_err()
+        );
         // Regresion real STL: los niveles -3 y -4 coinciden exactamente
         // con las dos caras horizontales. Las capas vacias no abortan el plan.
         let mut exact_inputs = inputs(MaterialInput::Original);

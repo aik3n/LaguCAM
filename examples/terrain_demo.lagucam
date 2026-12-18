@@ -138,9 +138,9 @@
         }
       },
       {
-        "name": "Acabado",
+        "name": "Desbaste fino",
         "visible": false,
-        "kind": "parallel_test",
+        "kind": "rough_z_layered",
         "area": {
           "mode": "custom",
           "bounds": {
@@ -155,25 +155,6 @@
               0.0
             ]
           }
-        },
-        "status": "not_calculated",
-        "tool_id": "1ddf965a-0970-4eae-a3a8-e8c9938a7e85",
-        "toolpath_id": null,
-        "parallel_test": {
-          "diameter": 4.0,
-          "stepover": 4.0,
-          "longitudinal": 2.0,
-          "along_x": true,
-          "cutting_feed_mm_min": 1000.0,
-          "spindle_rpm": 5000.0,
-          "pass_pattern": "zigzag"
-        }
-      },
-      {
-        "name": "Desbaste fino",
-        "kind": "rough_z_layered",
-        "area": {
-          "mode": "stock"
         },
         "status": "not_calculated",
         "tool_id": "9d86001e-cb3f-44e8-8952-c62c74ffee54",
@@ -199,6 +180,38 @@
           },
           "cutting_feed_mm_min": 1000.0,
           "spindle_rpm": 5000.0
+        }
+      },
+      {
+        "name": "Acabado",
+        "visible": false,
+        "kind": "parallel_test",
+        "area": {
+          "mode": "custom",
+          "bounds": {
+            "min": [
+              0.0,
+              0.0,
+              -40.0
+            ],
+            "max": [
+              200.0,
+              200.0,
+              0.0
+            ]
+          }
+        },
+        "status": "not_calculated",
+        "tool_id": "1ddf965a-0970-4eae-a3a8-e8c9938a7e85",
+        "toolpath_id": null,
+        "parallel_test": {
+          "diameter": 4.0,
+          "stepover": 1.0,
+          "longitudinal": 1.0,
+          "along_x": true,
+          "cutting_feed_mm_min": 1000.0,
+          "spindle_rpm": 5000.0,
+          "pass_pattern": "zigzag"
         }
       }
     ]

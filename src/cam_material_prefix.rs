@@ -20,6 +20,67 @@ struct PassIdentity {
     tool: ToolSignature,
 }
 
+/// Huella ligera del material de entrada, sin alturas ni trayectorias retenidas.
+#[derive(Clone, Debug)]
+pub(crate) struct CamMaterialIdentity {
+    model_session: u64,
+    transform: ModelTransform,
+    model_min: [f64; 3],
+    model_max: [f64; 3],
+    stock: StockBox,
+    cells: [usize; 2],
+    geometry_step_mm: Option<f64>,
+    passes: Vec<PassIdentity>,
+}
+
+impl CamMaterialIdentity {
+    /// Valida contra las operaciones anteriores ya verificadas en orden.
+    /// No llama a la procedencia recursivamente ni retiene movimientos.
+    pub(crate) fn matches_prefix(
+        &self,
+        project: &Project,
+        target: usize,
+        results: &CamResults,
+        geometry_step_mm: Option<f64>,
+        prior_current: &[bool],
+    ) -> bool {
+        let Some(model) = project.model.as_ref() else {
+            return false;
+        };
+        if target >= project.operations.items.len()
+            || self.model_session != project.model_session
+            || self.transform != project.model_transform
+            || self.model_min != model.bounds.min
+            || self.model_max != model.bounds.max
+            || stock_box(project).ok() != Some(self.stock)
+            || self.geometry_step_mm != geometry_step_mm
+            || self.cells.contains(&0)
+        {
+            return false;
+        }
+        let mut captured = self.passes.iter();
+        for (index, _) in project.operations.items[..target]
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| op.active)
+        {
+            if !prior_current.get(index).copied().unwrap_or(false) {
+                return false;
+            }
+            let Some(pass) = captured.next() else {
+                return false;
+            };
+            let Some((id, _, stamp)) = results.material_input(index) else {
+                return false;
+            };
+            if id != pass.geometry_id || stamp.tool_signature() != &pass.tool {
+                return false;
+            }
+        }
+        captured.next().is_none()
+    }
+}
+
 struct CapturedPass {
     identity: PassIdentity,
     cutter: CutterSpec,
@@ -77,14 +138,13 @@ impl CamMaterialPrefix {
         passes
             .try_reserve_exact(predecessors.len())
             .map_err(|_| "Memoria insuficiente para prefijo CAM")?;
+        let current = results.current_flags(project, library, geometry_step_mm, target);
         for (index, op) in predecessors.iter().enumerate().filter(|(_, op)| op.active) {
             let error = |detail: &str| format!("Material CAM previo: {}: {detail}", op.name);
             let (geometry_id, outcome, stamp) = results
                 .material_input(index)
                 .ok_or_else(|| error("resultado CAM completo no disponible"))?;
-            if !stamp.is_current(project, index, library, geometry_step_mm)
-                || !stamp.source_samples_current()
-            {
+            if !current.get(index).copied().unwrap_or(false) || !stamp.source_samples_current() {
                 return Err(error("resultado CAM anterior no vigente"));
             }
             let resolved =
@@ -122,6 +182,24 @@ impl CamMaterialPrefix {
         })
     }
 
+    /// Solo copia las identidades y los datos fisicos, no los Arc de movimientos.
+    pub(crate) fn identity(&self) -> CamMaterialIdentity {
+        CamMaterialIdentity {
+            model_session: self.model_session,
+            transform: self.transform,
+            model_min: self.model_min,
+            model_max: self.model_max,
+            stock: self.stock,
+            cells: self.cells,
+            geometry_step_mm: self.geometry_step_mm,
+            passes: self
+                .passes
+                .iter()
+                .map(|pass| pass.identity.clone())
+                .collect(),
+        }
+    }
+
     /// Comprobacion sin barrido ni lectura del contenido STL. El consumidor
     /// debe conservar tambien su propia procedencia y comprobarla al publicar.
     pub(crate) fn is_current(
@@ -133,40 +211,12 @@ impl CamMaterialPrefix {
         geometry_step_mm: Option<f64>,
         cells: [usize; 2],
     ) -> bool {
-        let Some(model) = project.model.as_ref() else {
-            return false;
-        };
-        if target >= project.operations.items.len()
-            || self.model_session != project.model_session
-            || self.transform != project.model_transform
-            || self.model_min != model.bounds.min
-            || self.model_max != model.bounds.max
-            || stock_box(project).ok() != Some(self.stock)
-            || self.cells != cells
-            || self.geometry_step_mm != geometry_step_mm
-        {
+        if self.cells != cells {
             return false;
         }
-        let mut captured = self.passes.iter();
-        for (index, _) in project.operations.items[..target]
-            .iter()
-            .enumerate()
-            .filter(|(_, op)| op.active)
-        {
-            let Some(pass) = captured.next() else {
-                return false;
-            };
-            let Some((id, _, stamp)) = results.material_input(index) else {
-                return false;
-            };
-            if id != pass.identity.geometry_id
-                || stamp.tool_signature() != &pass.identity.tool
-                || !stamp.is_current(project, index, library, geometry_step_mm)
-            {
-                return false;
-            }
-        }
-        captured.next().is_none()
+        let current = results.current_flags(project, library, geometry_step_mm, target);
+        self.identity()
+            .matches_prefix(project, target, results, geometry_step_mm, &current)
     }
 
     /// Solo consume la instantanea inmutable. Un error o cancelacion no publica
@@ -263,13 +313,40 @@ mod tests {
                 results: CamResults::default(),
             }
         }
+        fn dependent(&mut self, i: usize) {
+            use crate::{
+                project::operations::{OperationArea, OperationKind},
+                strategies::rough_z_params::{MaterialSource, RoughZParameters},
+            };
+            self.project.operations.items[i].kind = OperationKind::RoughZ(RoughZParameters {
+                material: MaterialSource::PreviousActiveOperations,
+                ..Default::default()
+            });
+            self.project.operations.items[i].area = OperationArea::Stock;
+        }
+
         fn publish(&mut self, i: usize, z: f64, policy: NcExportPolicy) {
             let op = &self.project.operations.items[i];
             let signature = resolve_cutter(&self.library, op.tool_id.as_deref(), 1.0)
                 .unwrap()
                 .signature;
-            let stamp =
-                CamProvenance::capture(&self.project, i, &self.path, signature, None).unwrap();
+            let material = match &op.kind {
+                crate::project::operations::OperationKind::RoughZ(p)
+                    if p.material == crate::strategies::rough_z_params::MaterialSource::PreviousActiveOperations =>
+                {
+                    Some(self.capture(i).unwrap().identity())
+                }
+                _ => None,
+            };
+            let stamp = CamProvenance::capture_with_material(
+                &self.project,
+                i,
+                &self.path,
+                signature,
+                None,
+                material,
+            )
+            .unwrap();
             let movement = |kind, from, to| PlannedMove {
                 kind,
                 from,
@@ -406,6 +483,147 @@ mod tests {
         f.project.workspace.margins[0] += 1.0;
         assert!(!f.current(&p, 1));
         assert!(f.capture(1).is_err());
+    }
+
+    #[test]
+    fn dependent_provenance_requires_an_explicit_prefix() {
+        let mut f = Fixture::new();
+        let sig = resolve_cutter(
+            &f.library,
+            f.project.operations.items[0].tool_id.as_deref(),
+            1.0,
+        )
+        .unwrap()
+        .signature;
+        let empty = f.capture(0).unwrap().identity();
+        assert!(
+            CamProvenance::capture_with_material(
+                &f.project,
+                0,
+                &f.path,
+                sig.clone(),
+                None,
+                Some(empty),
+            )
+            .is_err()
+        );
+        f.dependent(0);
+        assert!(CamProvenance::capture(&f.project, 0, &f.path, sig.clone(), None).is_err());
+        let empty = f.capture(0).unwrap().identity();
+        let stamp =
+            CamProvenance::capture_with_material(&f.project, 0, &f.path, sig, None, Some(empty))
+                .unwrap();
+        assert!(!stamp.is_current(&f.project, 0, &f.library, None));
+        assert!(
+            f.results
+                .provenance_current(&f.project, 0, &stamp, &f.library, None)
+        );
+    }
+
+    #[test]
+    fn session_discards_transitive_dependents_in_one_sync() {
+        use crate::{
+            cam_session::CamSession,
+            project::operations::{OperationKind, OperationStatus},
+        };
+        let mut f = Fixture::new();
+        f.dependent(1);
+        f.dependent(2);
+        for i in 0..4 {
+            f.publish(i, 7.0 - i as f64, NcExportPolicy::SimulationOnly);
+            f.project.operations.items[i].status = OperationStatus::Ready;
+        }
+        let mut cam = CamSession::default();
+        *cam.results_mut() = std::mem::take(&mut f.results);
+        cam.sync_tools(&mut f.project, &f.library);
+        assert_eq!(cam.results().len(), 4);
+        // Ocultar un predecesor y cambiar solo RPM no altera su geometria.
+        f.project.operations.items[0].visible = false;
+        f.project.operations.items[0].conditions.spindle_rpm = Some(6500.0);
+        cam.sync_tools(&mut f.project, &f.library);
+        assert_eq!(cam.results().len(), 4);
+        // Un cambio geometrico del primero alcanza ambos consumidores;
+        // la operacion independiente posterior conserva su resultado.
+        if let OperationKind::ParallelTest(p) = &mut f.project.operations.items[0].kind {
+            p.stepover += 0.1;
+        }
+        cam.sync_tools(&mut f.project, &f.library);
+        assert_eq!(cam.results().len(), 1);
+        for i in 0..3 {
+            assert!(cam.results().get(&i).is_none());
+            assert_eq!(
+                f.project.operations.items[i].status,
+                OperationStatus::NotCalculated
+            );
+        }
+        assert!(cam.results().get(&3).is_some());
+        assert_eq!(f.project.operations.items[3].status, OperationStatus::Ready);
+    }
+
+    #[test]
+    fn prefix_replacement_and_activation_reject_pending_publication() {
+        let mut f = Fixture::new();
+        f.publish(0, 7.0, NcExportPolicy::Allowed);
+        f.dependent(1);
+        f.publish(1, 5.0, NcExportPolicy::SimulationOnly);
+        f.dependent(2);
+        let sig = resolve_cutter(
+            &f.library,
+            f.project.operations.items[2].tool_id.as_deref(),
+            1.0,
+        )
+        .unwrap()
+        .signature;
+        let stamp = CamProvenance::capture_with_material(
+            &f.project,
+            2,
+            &f.path,
+            sig,
+            None,
+            Some(f.capture(2).unwrap().identity()),
+        )
+        .unwrap();
+        assert!(
+            f.results
+                .provenance_current(&f.project, 2, &stamp, &f.library, None)
+        );
+        f.project.operations.items[0].active = false;
+        assert!(
+            !f.results
+                .provenance_current(&f.project, 2, &stamp, &f.library, None)
+        );
+        // Incluso el predecesor dependiente 1 ya no es utilizable.
+        assert!(f.capture(2).is_err());
+        f.project.operations.items[0].active = true;
+        assert!(
+            f.results
+                .provenance_current(&f.project, 2, &stamp, &f.library, None)
+        );
+        f.publish(0, 6.0, NcExportPolicy::Allowed);
+        assert!(
+            !f.results
+                .provenance_current(&f.project, 2, &stamp, &f.library, None)
+        );
+        assert!(f.capture(2).is_err());
+    }
+
+    #[test]
+    fn dependent_prefix_tracks_order_without_invalidating_independent_results() {
+        let mut f = Fixture::new();
+        f.publish(0, 7.0, NcExportPolicy::Allowed);
+        f.publish(1, 6.0, NcExportPolicy::Allowed);
+        f.dependent(2);
+        f.publish(2, 5.0, NcExportPolicy::SimulationOnly);
+        assert_eq!(
+            f.results.current_flags(&f.project, &f.library, None, 3),
+            vec![true; 3]
+        );
+        assert!(f.project.operations.move_item(0, 1));
+        f.results.operation_moved(0, 1);
+        assert_eq!(
+            f.results.current_flags(&f.project, &f.library, None, 3),
+            vec![true, true, false]
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use cam_libre_visor::cam_contract::CuttingConditions;
 use serde::{Deserialize, Serialize};
 
 // Incrementar si cambia la semantica de calculo o sus constantes internas.
-pub(crate) const CALCULATION_VERSION: u32 = 7;
+pub(crate) const CALCULATION_VERSION: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,7 +106,7 @@ fn feed(value: f64) -> bool {
 
 impl RoughZParameters {
     /// Validacion de configuracion independiente de la geometria y la maquina.
-    /// Permite configurar material previo, pero no calcularlo hasta fase 5.
+    /// La disponibilidad del material previo se comprueba en el adaptador de ejecucion.
     pub(crate) fn validate(self) -> Result<(), String> {
         if !positive(self.max_step_percent) || self.max_step_percent > 100.0 {
             return Err("Paso lateral Z: debe estar en (0, 100] %".into());
@@ -162,14 +162,10 @@ impl RoughZCalculationInputs {
         parameters: RoughZParameters,
         conditions: CuttingConditions,
     ) -> Result<Self, String> {
+        // La huella de parametros no acredita que exista un prefijo de material.
+        // El adaptador exige su identidad y su estado antes de ejecutar el nucleo.
         parameters.validate()?;
         conditions.validate_optional().map_err(|e| e.to_string())?;
-        if parameters.material != MaterialSource::OriginalStock {
-            return Err(
-                "Material CAM previo Z aun no disponible; no se sustituye por bruto original"
-                    .into(),
-            );
-        }
         let nominal_feed_mm_min = conditions
             .feed_mm_min
             .ok_or("Avance nominal Z sin configurar")?;
@@ -335,17 +331,19 @@ mod tests {
     }
 
     #[test]
-    fn rough_z_parameters_previous_material_and_missing_feed_fail_closed() {
+    fn rough_z_parameters_previous_material_and_missing_feed() {
         let d = RoughZParameters::default();
         let p = RoughZParameters {
             material: MaterialSource::PreviousActiveOperations,
             ..d
         };
         assert!(p.validate().is_ok());
-        assert!(
+        assert_eq!(
             RoughZCalculationInputs::capture(p, conditions())
-                .unwrap_err()
-                .contains("no se sustituye")
+                .unwrap()
+                .parameters
+                .material,
+            MaterialSource::PreviousActiveOperations
         );
         assert!(RoughZCalculationInputs::capture(d, CuttingConditions::default()).is_err());
         assert!(

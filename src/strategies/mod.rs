@@ -88,21 +88,17 @@ pub(crate) enum MaterialRequirement {
     /// Requiere el estado completo del prefijo activo anterior, en orden.
     /// Sin predecesores, corresponde al bruto inicial. Nunca usar NC simulado
     /// ni bruto provisional como sustituto de un prefijo pendiente.
-    #[allow(
-        dead_code,
-        reason = "Contrato reservado hasta la primera estrategia dependiente"
-    )]
     PreviousActiveOperations,
 }
 
 impl MaterialRequirement {
-    /// Mientras no exista el adaptador CAM de material, fallar de forma cerrada.
+    /// La captura sin identidad de material solo admite estrategias independientes.
     pub(crate) fn ensure_supported(self) -> Result<(), String> {
         match self {
             Self::Independent => Ok(()),
-            Self::PreviousActiveOperations => Err(
-                "La estrategia requiere material CAM previo; adaptador aun no implementado".into(),
-            ),
+            Self::PreviousActiveOperations => {
+                Err("La estrategia requiere una identidad de material CAM previo".into())
+            }
         }
     }
 }
