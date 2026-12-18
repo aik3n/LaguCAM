@@ -92,6 +92,7 @@
     "operations": [
       {
         "name": "Acabado",
+        "active": false,
         "visible": false,
         "kind": "parallel_test",
         "area": {
@@ -124,7 +125,6 @@
       },
       {
         "name": "op2",
-        "active": false,
         "visible": false,
         "kind": "rough_z_layered",
         "area": {

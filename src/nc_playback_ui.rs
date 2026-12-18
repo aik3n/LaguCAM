@@ -2878,6 +2878,55 @@ impl NcPlaybackUi {
         Self::initial_at(self.initial_xyz)
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn assert_material_removed(
+        text: &str,
+        initial: [f64; 3],
+        project: &Project,
+        tool: &Tool,
+    ) {
+        use cam_libre_visor::{
+            material_sim::{StockBox, segments_from_trace},
+            sparse_material::SparseConfig,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let trace = interpret_program(text, Self::initial_at(initial)).unwrap();
+        let stock = project.stock.as_ref().unwrap();
+        let bounds = &project.model.as_ref().unwrap().bounds;
+        let segments = segments_from_trace(&trace, |xyz| {
+            project
+                .origin
+                .work_to_model(stock, bounds, xyz)
+                .map_err(str::to_owned)
+        })
+        .unwrap();
+        let top = stock.max().unwrap()[2];
+        assert!(
+            segments
+                .iter()
+                .any(|s| { !s.rapid && s.spindle_on && s.to_model_mm[2] < top })
+        );
+        let mut field = SparseMaterial::new(SparseConfig {
+            stock: StockBox {
+                min_mm: stock.min,
+                size_mm: stock.size,
+            },
+            cutter: crate::material_ui::supported_spec(tool).unwrap(),
+            spacing_mm: 0.25,
+            checkpoint_every: 25,
+            max_checkpoints: 4,
+            height_budget_mib: 16,
+        })
+        .unwrap();
+        let [nx, ny] = field.cells();
+        field
+            .calculate_final(&segments, &AtomicBool::new(false), &AtomicUsize::new(0))
+            .unwrap();
+        assert_eq!(field.stats().cursor, segments.len() as f64);
+        assert!((0..ny).any(|y| (0..nx).any(|x| field.height_at(x, y).unwrap() < top)));
+    }
+
     fn initial_at(position_work_mm: [f64; 3]) -> NcInitialState {
         NcInitialState {
             position_work_mm,

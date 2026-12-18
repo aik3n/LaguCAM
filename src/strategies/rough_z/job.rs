@@ -790,11 +790,10 @@ mod tests {
         );
     }
 
-    // Una sola prueba nueva de extremo a extremo desde Project y el despacho
-    // real; no repetir la bateria de validacion geometrica del laboratorio.
+    // El mismo resultado publicado alimenta el post y la simulación individual.
     #[cfg(windows)]
     #[test]
-    fn rough_z_job_project_dispatch_and_cancellation() {
+    fn rough_z_job_project_dispatch_nc_simulation_and_cancellation() {
         use crate::{
             project::{
                 model::ModelReference,
@@ -923,6 +922,18 @@ mod tests {
             cam.calculation_message()
         );
         assert!(cam.results().simulation_result(index).is_some());
+        assert!(cam.results().nc_result(index).is_none());
+        let (text, initial, signature) = crate::nc_export_ui::NcExportUi::playback_for_operation(
+            index,
+            &project,
+            cam.results(),
+            &crate::post_ui::PostUi::test_default(),
+        )
+        .unwrap();
+        let tool = library.get(&signature.tool_id).unwrap();
+        crate::nc_playback_ui::NcPlaybackUi::assert_material_removed(
+            &text, initial, &project, tool,
+        );
         assert!(cam.results().nc_result(index).is_none());
         let mut panel = crate::cam_panel::CamPanel::default();
         panel.result_published(&mut cam, index, &project, false);

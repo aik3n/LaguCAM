@@ -1,6 +1,6 @@
 # LaguCAM — Área de trabajo y obstáculos
 
-**Estado vigente:** área XY y obstáculos editables, persistentes y visualizados; manipulador de traslación XYZ validado localmente por el usuario; snap, límite de edición Z e intercambio de dimensiones X/Y validados localmente por el usuario; redimensionamiento gráfico validado localmente por el usuario; etiqueta de nombre del seleccionado validada localmente por el usuario; vista conjunta de nombres y ajustes del árbol validados localmente por el usuario; activación independiente de obstáculos pendiente de validación local. Las restricciones CAM/NC son trabajos posteriores. No se acredita detección de colisiones ni seguridad de máquina.
+**Estado vigente:** el acabado paralelo y el desbaste Z utilizan el montaje del proyecto. El usuario ha validado el dominio de montaje en acabado paralelo. Queda pendiente la comprobación del NC definitivo frente al montaje.
 
 ## 1. Objetivo y responsabilidades
 
@@ -35,7 +35,7 @@ El nodo Área de trabajo existe en el árbol del proyecto después de Bruto y Or
 
 La persistencia conserva márgenes, offsets, tamaños, nombres, UUID, visibilidad y activación individual. Los proyectos anteriores sin estos campos conservan la configuración por defecto; si una caja no incluye `active`, se carga activa sin modificar `visible`.
 
-Cada caja incorpora una casilla `active` delante del ojo, como las operaciones. Nueva caja: activa y visible. Duplicar conserva ambos estados. El ojo controla exclusivamente representación, etiquetas y gizmos; la casilla registra la futura inclusión en restricciones CAM sin alterar render, edición ni geometría. Área de trabajo no es un interruptor general de las cajas y el plano mantiene su visibilidad independiente. La casilla aún no modifica ningún cálculo ni comprueba colisiones. No hay un modo de anclaje fijo a máquina; si aparece una necesidad real se evaluará aparte.
+Cada caja incorpora una casilla `active` delante del ojo, como las operaciones. Nueva caja: activa y visible. Duplicar conserva ambos estados. El ojo controla exclusivamente representación, etiquetas y gizmos; la casilla determina la inclusión en restricciones CAM sin alterar render, edición ni geometría. Área de trabajo no es un interruptor general de las cajas y el plano mantiene su visibilidad independiente. No hay un modo de anclaje fijo a máquina; si aparece una necesidad real se evaluará aparte.
 
 ## 4. Selección y edición en visor
 
@@ -47,27 +47,25 @@ Pulsar una flecha captura el gesto antes de que pueda iniciar órbita; la cámar
 
 Pendiente de validación local: independencia de la casilla y el ojo en las cuatro combinaciones, edición de cajas visibles inactivas, persistencia y carga de proyectos anteriores. No es una comprobación de colisiones.
 
-## 5. Restricciones CAM y NC (pendientes, no implementadas)
+## 5. Restricciones CAM y alcance de la verificación
 
-El rectángulo de trabajo y las AABB físicas resueltas se podrán suministrar por un contrato común de entrada, sin que cada estrategia acceda a la interfaz o al proyecto completo. Las estrategias y el planificador deberán usar la misma semántica y comprobar segmentos completos, incluidos aproximaciones, retiradas y enlaces rápidos. El área no es el material protegido P ni el dominio del campo de contacto STL. La sección de un obstáculo depende de su altura; no extrapolar la monotonía de contacto del STL a cajas de altura finita.
+El adaptador de montaje (src/project/cam_mounting.rs) resuelve el rectángulo XY y las cajas activas respecto al bruto. Rechaza una caja activa cuyo techo alcance o supere el despeje global. La visibilidad del plano y de las cajas solo afecta al visor. La procedencia compara el área resuelta y los límites físicos de las cajas activas. Un cambio en esas entradas invalida el resultado afectado.
 
-Antes de integrar, acordar si los límites XY afectan al eje/punta de la herramienta o a su envolvente, cómo se habilita el límite del área y cuál es la holgura. Para los obstáculos utilizar exclusivamente `active` al resolver restricciones, nunca `visible`: ocultar una mordaza activa no debe excluirla. No imponer una frontera Z por el plano visual.
+### Acabado paralelo
 
-Como candidato inicial, representar la parte nominal de herramienta mediante un cilindro de radio R y longitud axial L desde la punta hacia Z positiva. Con holgura no negativa s, una caja expandida conservadora para el punto de referencia es:
+El radio de la envolvente es la mitad del mayor diámetro entre corte y mango. El núcleo reduce el área de trabajo por ese radio y recorta el área de centros de la operación. Amplía cada caja en XY por el radio más 0,001 mm y eleva su techo 0,001 mm. Protege toda la columna inferior, incluso bajo una caja elevada. Comprueba los cruces entre muestras y los movimientos enlazados. La referencia de aproximación puede subir por el montaje. Si la aproximación alcanza el despeje global, el cálculo falla.
 
-```text
-X prohibida = [xmin - R - s, xmax + R + s]
-Y prohibida = [ymin - R - s, ymax + R + s]
-Z prohibida = [zmin - L - s, zmax + s]
-```
+### Desbaste por niveles Z
 
-La intersección segmento–AABB expandida sería una comprobación suficiente para evitar ese cilindro, más restrictiva en esquinas. No es una comprobación exacta del conjunto completo. Definir política de contacto (no considerar tangencia física como separación) y utilizar dimensiones nominales, no sobrematerial. Verificar el NC final tras transformaciones y redondeo; no sustituir la verificación por la admisibilidad de la trayectoria neutral. Detectar/rechazar una colisión y encontrar una ruta alternativa son problemas diferentes. Incorporar diagnóstico y después evasión de forma incremental, sin recortar trayectorias u omitir cortes sin explicación.
+El núcleo recibe los límites físicos y aplica sus propias comprobaciones por nivel, con el bruto original. Mantiene su planificación y su representación de material independientes del acabado paralelo. Los resultados se destinan exclusivamente a simulación.
 
-La procedencia futura incluirá restricciones efectivas, herramienta y holgura. Un cambio en las restricciones efectivas (geometría activa o estado de activación) deberá invalidar resultados afectados y trabajos activos incompatibles, también NC y material derivados; seleccionar, renombrar u ocultar no los invalidará. No reconstruir BVH/Z-grid del STL por mover una caja. Hasta esa integración, el montaje es descriptivo y editarlo no invalida CAM.
+### NC definitivo
+
+Queda pendiente comprobar los movimientos interpretados frente al montaje después de las transformaciones y el redondeo del postprocesador. El filtrado de la trayectoria CAM y la simulación de retirada de material no certifican ausencia de colisiones.
 
 ## 6. Rendimiento y validación
 
-La geometría de cada obstáculo ocupa seis `f64` (48 bytes, excluyendo metadatos, contenedor y render). 20 cajas tienen 240 triángulos. Los dos gizmos solo proyectan los tres ejes de cada una de las esquinas del obstáculo seleccionado; no consulta la malla ni otras cajas. Para futuras restricciones, N segmentos y K cajas implican hasta N × K pruebas de intervalos por eje; precalcular expansiones por herramienta, filtrar rangos y reutilizar las cajas relevantes por nivel Z sin omitir movimientos inclinados o verticales. No introducir GPU, rejillas ni BVH sin evidencia. Medir tiempos y memoria, con y sin cajas, por separado de la búsqueda de rutas alternativas.
+La geometría de cada obstáculo ocupa seis `f64` (48 bytes, excluyendo metadatos, contenedor y render). 20 cajas tienen 240 triángulos. Los dos gizmos solo proyectan los tres ejes de cada una de las esquinas del obstáculo seleccionado; no consulta la malla ni otras cajas. En el peor caso, N segmentos y K cajas implican hasta N × K pruebas de intervalos por eje; precalcular expansiones por herramienta, filtrar rangos y reutilizar las cajas relevantes por nivel Z sin omitir movimientos inclinados o verticales. No introducir GPU, rejillas ni BVH sin evidencia. Medir tiempos y memoria, con y sin cajas, por separado de la búsqueda de rutas alternativas.
 
 Validar la persistencia, el desplazamiento relativo, los límites inválidos, la independencia del origen y visibilidad, el manipulador y la navegación. En la fase CAM, probar cruces con extremos exteriores, tangencias, movimientos elevados/verticales, radio y longitud de herramienta, cajas superpuestas, cambios de montaje durante cálculo y redondeo NC. Los proyectos sin restricciones efectivas deben conservar su comportamiento de referencia.
 
