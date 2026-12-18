@@ -5,9 +5,8 @@
 //! No representa socavados, cavidades cerradas ni mecanizado de 5 ejes.
 //! Esta fase NO sustituye material_sim en la UI.
 use crate::cam_geometry::generic_contact::line_max;
-use crate::material_sim::{
-    CutSegment, CutterShape, CutterSpec, MAX_SIM_MOVES, MaterialProgram, MaterialSegments, StockBox,
-};
+use crate::material_geometry::{CutterShape, CutterSpec, StockBox};
+use crate::material_sim::{CutSegment, MAX_SIM_MOVES, MaterialProgram, MaterialSegments};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc,
