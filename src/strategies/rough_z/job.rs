@@ -6,7 +6,7 @@ use super::{
         contours::{ComplementLimits, ComplementParameters},
         entries::{EntryFallback, EntryLimits, EntryParameters},
         material::{MaterialLimits, MaterialParameters},
-        multilevel::{LayerLimits, LayerParameters, LayeredPlan, plan_sections},
+        multilevel::{LayerLimits, LayerParameters, LayeredPlan, plan_grid, plan_sections},
         passes::{PassAxis, PassLimits, PassParameters},
         planning::{PassSense, PlanningLimits},
         turns::{TurnLimits, TurnParameters},
@@ -445,7 +445,28 @@ pub(super) fn start(
     } else {
         (None, 0)
     };
-    let (_engine, limits) = limits(budget, model.triangles, physical.level_inputs(), params)?;
+    let (engine, limits) = limits(budget, model.triangles, physical.level_inputs(), params)?;
+    let grid_step = cam.geometry_step_mm();
+    let expected_grid_triangles = model.triangles as usize;
+    let expected_grid_size = model.size_bytes;
+    // Reserva compartida con la rasterizacion (lotes, lector y trabajadores).
+    // Una vez construido el indice, esta reserva cubre los intervalos temporales.
+    let grid_workspace = 24 * MIB;
+    let grid_budget = if grid_step.is_some() {
+        engine
+            .max_accounted_bytes
+            .checked_sub(grid_workspace)
+            .filter(|&b| b > 0)
+            .ok_or("Presupuesto insuficiente para geometria Z-grid")?
+    } else {
+        0
+    };
+    let grid_interval_cap = grid_workspace / 128;
+    // La ruta por secciones no construye el motor de contacto. Su reserva
+    // geometrica disponible se destina a bandas e indice de proyeccion superior.
+    // No constituye un limite global del proceso; la reserva de planificacion
+    // y la reserva adicional de material previo se mantienen.
+    let projection_budget_bytes = engine.max_accounted_bytes;
     let provenance = CamProvenance::capture_with_material(
         project,
         index,
@@ -454,9 +475,15 @@ pub(super) fn start(
         cam.geometry_step_mm(),
         prefix.as_ref().map(CamMaterialPrefix::identity),
     )?;
-    // La estrategia usa secciones del STL original y no necesita el indice anterior.
-    // Liberar la cache de otro trabajo antes de planificar.
-    drop(cam.take_geometry_cache());
+    // Conservar solo una geometria Z-grid compatible con la procedencia.
+    let geometry_cache = if grid_step.is_some() {
+        cam.prepare_geometry_cache(&provenance);
+        cam.take_geometry_cache()
+            .filter(|entry| crate::cam_geometry_cache::grid_cache_fits(&entry.source, grid_budget))
+    } else {
+        drop(cam.take_geometry_cache());
+        None
+    };
     let repaint = ctx.clone();
     let job = CamJob::start(
         "lagucam-rough-z",
@@ -465,8 +492,8 @@ pub(super) fn start(
         usize::MAX,
         0,
         provenance,
-        None,
-        move |provenance, _cache, cancel, _progress, phases| {
+        geometry_cache,
+        move |provenance, cache, cancel, _progress, phases| {
             let _report = ZReport::start();
             let result: Result<CamResult, String> = (|| {
                 if cancel.load(Ordering::Relaxed) {
@@ -496,16 +523,58 @@ pub(super) fn start(
                     None => None,
                 };
                 let input = physical.level_inputs_with_material(material.as_ref())?;
-                // Ruta unica de produccion: planificar secciones y ejecutar XYZ.
+                // Dominio geometrico seleccionado; planificador y ejecutor Z comunes.
                 let (svg, plan) = with_trace_sink(z_report_line, || {
-                    plan_sections(
-                        &physical.source_path,
-                        physical.affine,
-                        input,
-                        params,
-                        limits,
-                        cancel,
-                    )
+                    if let Some(step) = grid_step {
+                        use crate::cam_geometry_cache::{
+                            CachedSource, GeometryCache, prepare_zgrid, take_matching_source,
+                        };
+                        use std::sync::Arc;
+                        let started = std::time::Instant::now();
+                        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+                        let workers = std::env::var("LAGUCAM_CAM_THREADS").ok()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(available).clamp(1, 8);
+                        let cached = take_matching_source(cache, provenance);
+                        let (source, hit, _) = prepare_zgrid(
+                            &physical.source_path, step, grid_budget,
+                            Some(physical.affine), cancel, workers, cached,
+                        )?;
+                        source.check_source()?;
+                        if source.triangles() != expected_grid_triangles
+                            || source.source_len() != expected_grid_size
+                        {
+                            return Err("Identidad STL distinta al proyecto en Z-grid".into());
+                        }
+                        for line in source.preparation_diagnostics().lines() {
+                            z_report_line(line);
+                        }
+                        z_report_line(&format!(
+                            "[CAM Z TRACE] ZGRID_PREPARE cache_hit={hit} workers={workers} budget_bytes={grid_budget} grid_bytes={} elapsed_s={:.6}",
+                            source.grid().bytes(), started.elapsed().as_secs_f64(),
+                        ));
+                        let source = Arc::new(source);
+                        let plan = plan_grid(&source, input, params, limits, grid_interval_cap, cancel)?;
+                        source.check_source()?;
+                        let source = Arc::try_unwrap(source)
+                            .map_err(|_| "Referencia geometrica Z-grid retenida")?;
+                        *cache = Some(GeometryCache {
+                            provenance: provenance.clone(),
+                            source: CachedSource::Grid(source),
+                        });
+                        // El SVG de secciones originales solo pertenece al modo vectorial.
+                        Ok((String::new(), plan))
+                    } else {
+                        plan_sections(
+                            &physical.source_path,
+                            physical.affine,
+                            input,
+                            params,
+                            limits,
+                            projection_budget_bytes,
+                            cancel,
+                        )
+                    }
                 })
                 .map_err(|error| {
                     z_report_line(&format!("[CAM Z TRACE] SLICE_ERROR {error}"));
@@ -515,7 +584,9 @@ pub(super) fn start(
                     return Err("El STL cambio durante el calculo Z".into());
                 }
                 // SVG auxiliar optativo: nunca determina la trayectoria CAM.
-                if let Some(path) = std::env::var_os("LAGUCAM_Z_SLICE_SVG") {
+                if grid_step.is_some() && std::env::var_os("LAGUCAM_Z_SLICE_SVG").is_some() {
+                    z_report_line("SLICE_VIEW unavailable_in_zgrid_mode");
+                } else if let Some(path) = std::env::var_os("LAGUCAM_Z_SLICE_SVG") {
                     let path = std::path::PathBuf::from(path);
                     let saved = (|| -> Result<(), String> {
                         if cancel.load(Ordering::Relaxed) {
@@ -998,6 +1069,17 @@ mod tests {
         let mut panel = crate::cam_panel::CamPanel::default();
         panel.result_published(&mut cam, index, &project, false);
         assert!(cam.calculation_message().contains("Desbaste Z"));
+        cam.set_geometry(Some(0.5), &mut project, &library);
+        run(&mut cam, &mut project);
+        wait(&mut cam, &mut project);
+        assert_eq!(
+            project.operations.items[index].status,
+            OperationStatus::Ready,
+            "{}",
+            cam.calculation_message()
+        );
+        assert!(cam.results().simulation_result(index).is_some());
+        assert!(cam.results().nc_result(index).is_none());
         run(&mut cam, &mut project);
         cam.cancel_current_calculation();
         wait(&mut cam, &mut project);

@@ -1,5 +1,8 @@
 //! Shared cell-envelope geometry and point contacts (not NC verification).
 //! Coordinates are in the physical model frame; no UI or toolpath dependency.
+
+#[path = "zgrid_protection.rs"]
+pub mod protection;
 use super::{
     contact_solver::CutterGeometry,
     stl::GeometryAffine,

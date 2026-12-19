@@ -22,6 +22,11 @@ use std::{ops::Range, path::Path, sync::atomic::AtomicBool};
 type XY = [f64; 2];
 type XYZ = [f64; 3];
 
+use super::Material as PlanarMaterial;
+#[path = "multilevel_zgrid.rs"]
+mod grid_plan;
+pub(crate) use grid_plan::plan_grid;
+
 #[derive(Clone, Copy, Debug)]
 pub struct LayerParameters {
     pub passes: PassParameters,
@@ -724,7 +729,86 @@ fn rough_z_slice_probe_prepared_offsets_xy_and_obstacles() {
 // Laboratorio Proyeccion Superior 03: union de proyecciones de bandas Z.
 // Se conserva la geometria convexa (tambien puntos/aristas) para consultar
 // filas de distinta densidad y certificar segmentos entre filas.
-const MAX_UPPER_POLYGONS: usize = 262_144;
+// La memoria de las bandas y del indice se contabiliza por capacidad real de
+// los Vec. El presupuesto procede del trabajo CAM, no de un numero de caras.
+// Se incluye el posible pico de realojamiento (buffer viejo + nuevo).
+// No es una cuota de RSS: no incluye metadatos del asignador ni otros modulos.
+struct ProjectionMemory {
+    limit_bytes: usize,
+    used_bytes: usize,
+    peak_bytes: usize,
+}
+
+fn projection_capacity_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+impl ProjectionMemory {
+    fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit_bytes,
+            used_bytes: 0,
+            peak_bytes: 0,
+        }
+    }
+
+    fn exhausted(&self, required: usize) -> String {
+        format!(
+            "Presupuesto de memoria de proyeccion superior agotado: limite {} bytes, pico estimado necesario {} bytes",
+            self.limit_bytes, required
+        )
+    }
+
+    fn reserve<T>(&mut self, v: &mut Vec<T>, additional: usize) -> Result<(), String> {
+        let needed = v
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| self.exhausted(usize::MAX))?;
+        if needed <= v.capacity() {
+            return Ok(());
+        }
+        let item = std::mem::size_of::<T>();
+        debug_assert!(item > 0);
+        let old_bytes = projection_capacity_bytes(v);
+        let max_capacity = self.limit_bytes.saturating_sub(self.used_bytes) / item;
+        if needed > max_capacity {
+            return Err(self.exhausted(self.used_bytes.saturating_add(needed.saturating_mul(item))));
+        }
+        // Crecimiento amortizado, pero sin superar la cuota si basta con menos.
+        let target = v
+            .capacity()
+            .saturating_mul(2)
+            .max(4)
+            .max(needed)
+            .min(max_capacity);
+        v.try_reserve_exact(target - v.len())
+            .map_err(|_| "Memoria insuficiente para proyeccion superior")?;
+        let new_bytes = projection_capacity_bytes(v);
+        let peak = self.used_bytes.saturating_add(new_bytes);
+        if peak > self.limit_bytes {
+            return Err(self.exhausted(peak));
+        }
+        self.peak_bytes = self.peak_bytes.max(peak);
+        self.used_bytes = self
+            .used_bytes
+            .checked_sub(old_bytes)
+            .and_then(|b| b.checked_add(new_bytes))
+            .ok_or("Contabilidad de memoria de proyeccion superior incoherente")?;
+        Ok(())
+    }
+
+    fn release<T>(&mut self, v: &mut Vec<T>) -> Result<(), String> {
+        self.used_bytes = self
+            .used_bytes
+            .checked_sub(projection_capacity_bytes(v))
+            .ok_or("Contabilidad de memoria de proyeccion superior incoherente")?;
+        *v = Vec::new();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+const TEST_PROJECTION_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct UpperPolygon {
@@ -823,6 +907,7 @@ fn upper_add_triangle(
     cuts: &[f64],
     bands: &mut [Vec<UpperPolygon>],
     total: &mut usize,
+    memory: &mut ProjectionMemory,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let lo = tri[0][2].min(tri[1][2]).min(tri[2][2]);
@@ -836,11 +921,11 @@ fn upper_add_triangle(
         check_cancel(cancel)?;
         let higher = if i == 0 { f64::INFINITY } else { cuts[i - 1] };
         if let Some(poly) = upper_polygon(tri, cuts[i], higher)? {
-            if *total >= MAX_UPPER_POLYGONS {
-                return Err("Presupuesto de poligonos de proyeccion superior agotado".into());
-            }
-            push(&mut bands[i], poly)?;
-            *total += 1;
+            memory.reserve(&mut bands[i], 1)?;
+            bands[i].push(poly);
+            *total = total
+                .checked_add(1)
+                .ok_or("Numero de poligonos fuera de rango")?;
         }
     }
     Ok(())
@@ -904,18 +989,30 @@ impl UpperProjection {
     fn add_band(
         &mut self,
         band: &mut Vec<UpperPolygon>,
+        memory: &mut ProjectionMemory,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
         if band.is_empty() {
             return Ok(());
         }
-        self.polygons
-            .try_reserve(band.len())
-            .map_err(|_| "Memoria insuficiente para proyeccion superior")?;
-        self.polygons.append(band);
-        // Liberar almacenamiento de la banda ya incorporada.
-        *band = Vec::new();
-        self.nodes.clear();
+        check_cancel(cancel)?;
+        // El indice se reconstruye de todas formas. Liberar el anterior antes
+        // de ampliar los poligonos evita que ambos picos de memoria coincidan.
+        memory.release(&mut self.nodes)?;
+        if self.polygons.is_empty() {
+            // La primera banda no necesita copia ni un segundo buffer.
+            memory.release(&mut self.polygons)?;
+            self.polygons = std::mem::take(band);
+        } else {
+            memory.reserve(&mut self.polygons, band.len())?;
+            self.polygons.append(band);
+            memory.release(band)?;
+        }
+        // Arbol binario: cada hoja tiene >= 4 poligonos si la raiz se divide
+        // (umbral de division 8); la cota tambien cubre una raiz pequena.
+        // Reservar antes de construir evita realojamientos no contabilizados.
+        let node_bound = self.polygons.len().div_ceil(4).saturating_mul(2);
+        memory.reserve(&mut self.nodes, node_bound)?;
         upper_index(&mut self.polygons, 0, &mut self.nodes, cancel)?;
         Ok(())
     }
@@ -1049,19 +1146,74 @@ impl UpperProjection {
 }
 
 #[test]
+fn rough_z_upper_projection_exceeds_old_count_with_memory_budget() {
+    let c = AtomicBool::new(false);
+    let cuts = [0.0];
+    let tri = [[0.0, 0.0, 1.0], [4.0, 0.0, 1.0], [0.0, 4.0, 1.0]];
+    let mut bands = vec![Vec::new()];
+    let mut total = 0;
+    let mut memory = ProjectionMemory::new(TEST_PROJECTION_BYTES);
+    for _ in 0..262_145 {
+        upper_add_triangle(tri, &cuts, &mut bands, &mut total, &mut memory, &c).unwrap();
+    }
+    assert_eq!(total, 262_145);
+    let ptr = bands[0].as_ptr();
+    let mut upper = UpperProjection::default();
+    upper.add_band(&mut bands[0], &mut memory, &c).unwrap();
+    assert_eq!(upper.polygons.as_ptr(), ptr);
+    assert_eq!(upper.polygons.len(), total);
+    assert!(upper.blocked([1.0, 1.0], [1.0, 1.0], 0.5, &c).unwrap());
+    assert!(!upper.blocked([10.0, 10.0], [10.0, 10.0], 0.5, &c).unwrap());
+    assert_eq!(
+        memory.used_bytes,
+        projection_capacity_bytes(&upper.polygons) + projection_capacity_bytes(&upper.nodes)
+    );
+    assert!(memory.peak_bytes <= memory.limit_bytes);
+}
+
+#[test]
+fn rough_z_upper_projection_rejects_small_memory_budget_and_cancellation() {
+    let c = AtomicBool::new(false);
+    let cuts = [0.0];
+    let tri = [[0.0, 0.0, 1.0], [4.0, 0.0, 1.0], [0.0, 4.0, 1.0]];
+    let mut bands = vec![Vec::new()];
+    let mut total = 0;
+    let mut memory = ProjectionMemory::new(2 * std::mem::size_of::<UpperPolygon>());
+    for _ in 0..2 {
+        upper_add_triangle(tri, &cuts, &mut bands, &mut total, &mut memory, &c).unwrap();
+    }
+    let before = memory.used_bytes;
+    let error =
+        upper_add_triangle(tri, &cuts, &mut bands, &mut total, &mut memory, &c).unwrap_err();
+    assert!(error.contains("Presupuesto de memoria de proyeccion superior agotado"));
+    assert_eq!(total, 2);
+    assert_eq!(bands[0].len(), 2);
+    assert_eq!(memory.used_bytes, before);
+    let mut upper = UpperProjection::default();
+    assert!(
+        upper
+            .add_band(&mut bands[0], &mut memory, &AtomicBool::new(true))
+            .is_err()
+    );
+    assert_eq!(bands[0].len(), 2);
+    assert!(upper.add_band(&mut bands[0], &mut memory, &c).is_err());
+}
+
+#[test]
 fn rough_z_upper_projection_accumulates_between_planes() {
     let c = AtomicBool::new(false);
     let tri = [[0.0, 0.0, 24.0], [10.0, 0.0, 22.0], [10.0, 10.0, 22.0]];
     let cuts = [30.0, 20.0, 10.0];
     let mut bands = vec![Vec::new(); 3];
     let mut total = 0;
-    upper_add_triangle(tri, &cuts, &mut bands, &mut total, &c).unwrap();
+    let mut memory = ProjectionMemory::new(TEST_PROJECTION_BYTES);
+    upper_add_triangle(tri, &cuts, &mut bands, &mut total, &mut memory, &c).unwrap();
     assert_eq!(total, 1);
     let mut upper = UpperProjection::default();
-    upper.add_band(&mut bands[0], &c).unwrap();
+    upper.add_band(&mut bands[0], &mut memory, &c).unwrap();
     assert!(!upper.blocked([8.0, 2.0], [8.0, 2.0], 1.0, &c).unwrap());
     for band in &mut bands[1..] {
-        upper.add_band(band, &c).unwrap();
+        upper.add_band(band, &mut memory, &c).unwrap();
         assert!(upper.blocked([8.0, 2.0], [8.0, 2.0], 1.0, &c).unwrap());
         assert!(upper.blocked([-2.0, 2.0], [12.0, 2.0], 1.0, &c).unwrap());
         assert!(!upper.blocked([20.0, 2.0], [20.0, 2.0], 1.0, &c).unwrap());
@@ -1091,20 +1243,23 @@ fn rough_z_upper_projection_incremental_matches_direct_rows() {
     let cuts = [30.0, 20.0, 10.0, 0.0];
     let mut bands = vec![Vec::new(); cuts.len()];
     let mut total = 0;
+    let mut memory = ProjectionMemory::new(TEST_PROJECTION_BYTES);
     for tri in tris {
-        upper_add_triangle(tri, &cuts, &mut bands, &mut total, &c).unwrap();
+        upper_add_triangle(tri, &cuts, &mut bands, &mut total, &mut memory, &c).unwrap();
     }
     let mut accumulated = UpperProjection::default();
     for (i, band) in bands.iter_mut().enumerate() {
-        accumulated.add_band(band, &c).unwrap();
+        accumulated.add_band(band, &mut memory, &c).unwrap();
         let mut direct = UpperProjection::default();
+        let mut direct_memory = ProjectionMemory::new(TEST_PROJECTION_BYTES);
         let mut polys = Vec::new();
         for tri in tris {
             if let Some(p) = upper_polygon(tri, cuts[i], f64::INFINITY).unwrap() {
+                direct_memory.reserve(&mut polys, 1).unwrap();
                 polys.push(p);
             }
         }
-        direct.add_band(&mut polys, &c).unwrap();
+        direct.add_band(&mut polys, &mut direct_memory, &c).unwrap();
         for swap in [false, true] {
             for j in -8..=56 {
                 let y = f64::from(j) * 0.25;
@@ -1148,6 +1303,7 @@ fn rough_z_upper_projection_incremental_matches_direct_rows() {
 const PLANAR_EPS: f64 = 1e-6;
 
 pub(super) struct PlanarSection {
+    grid: Option<grid_plan::GridDomain>,
     rings: Vec<Vec<XY>>,
     edges: Vec<[XY; 2]>,
     model_box: Option<Rect>,
@@ -1490,6 +1646,7 @@ impl PlanarSection {
             cancel,
         )?;
         Ok(Self {
+            grid: None,
             rings,
             edges,
             model_box,
@@ -1505,6 +1662,10 @@ impl PlanarSection {
             allowance: inputs.allowance_mm,
         })
     }
+    pub(super) fn uses_grid(&self) -> bool {
+        self.grid.is_some()
+    }
+
     pub(super) fn model_blocked(
         &self,
         a: XY,
@@ -1513,6 +1674,9 @@ impl PlanarSection {
         cancel: &AtomicBool,
     ) -> Result<bool, String> {
         check_cancel(cancel)?;
+        if let Some(grid) = &self.grid {
+            return grid.blocked(a, b, r, cancel);
+        }
         if self.upper.blocked(a, b, r, cancel)? {
             return Ok(true);
         }
@@ -1653,6 +1817,7 @@ impl PlanarSection {
         let mut crossings = Vec::new();
         let mut excluded = Vec::new();
         let mut residual_intervals = Vec::new();
+        let mut grid_intervals = Vec::new();
         let mut upper_queries = 0_usize;
         let upper_cap = limits.max_queries - count.saturating_mul(cost);
         for j in 0..count {
@@ -1672,17 +1837,32 @@ impl PlanarSection {
                 let hi = (self.material.max[along] + dx).min(bounds.max[along]);
                 self.offset
                     .intervals(y, &mut crossings, &mut excluded, cancel)?;
-                self.upper.intervals(
-                    y,
-                    lo,
-                    hi,
-                    along == 1,
-                    self.offset.radius,
-                    &mut excluded,
-                    &mut upper_queries,
-                    upper_cap,
-                    cancel,
-                )?;
+                if let Some(grid) = &self.grid {
+                    grid.append_intervals(
+                        along,
+                        y,
+                        lo,
+                        hi,
+                        self.offset.radius,
+                        &mut excluded,
+                        &mut grid_intervals,
+                        &mut upper_queries,
+                        upper_cap,
+                        cancel,
+                    )?;
+                } else {
+                    self.upper.intervals(
+                        y,
+                        lo,
+                        hi,
+                        along == 1,
+                        self.offset.radius,
+                        &mut excluded,
+                        &mut upper_queries,
+                        upper_cap,
+                        cancel,
+                    )?;
+                }
                 for &q in &self.exterior {
                     let dy = (q.min[across] - y).max(y - q.max[across]).max(0.0);
                     if dy <= self.tool {
@@ -2015,8 +2195,11 @@ fn rough_z_planar_html_square_and_graph() {
         let point = xy(orient([10.5, 6.0, 0.0]));
         assert!(!s.model_blocked(point, point, 1.0, &c).unwrap());
         let tri = [[10.0, 5.0, 0.0], [12.0, 5.0, 0.0], [10.0, 7.0, 0.0]].map(orient);
-        let mut band = vec![upper_polygon(tri, -1.0, f64::INFINITY).unwrap().unwrap()];
-        s.upper.add_band(&mut band, &c).unwrap();
+        let mut memory = ProjectionMemory::new(TEST_PROJECTION_BYTES);
+        let mut band = Vec::new();
+        memory.reserve(&mut band, 1).unwrap();
+        band.push(upper_polygon(tri, -1.0, f64::INFINITY).unwrap().unwrap());
+        s.upper.add_band(&mut band, &mut memory, &c).unwrap();
         assert!(s.model_blocked(point, point, 1.0, &c).unwrap());
         assert_eq!(
             s.classify(point, point, 0.0, 0.0, &c).unwrap(),
@@ -2262,9 +2445,19 @@ pub(crate) fn plan_sections(
     inputs: LevelInputs<'_>,
     p: LayerParameters,
     limits: LayerLimits,
+    projection_budget_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<(String, LayeredPlan), String> {
-    let (svg, plan) = measure_slice_probe(path, affine, inputs, p, limits, true, cancel)?;
+    let (svg, plan) = measure_slice_probe(
+        path,
+        affine,
+        inputs,
+        p,
+        limits,
+        projection_budget_bytes,
+        true,
+        cancel,
+    )?;
     Ok((svg, plan.ok_or("Falta trayectoria multinivel 2D")?))
 }
 
@@ -2278,6 +2471,7 @@ fn measure_slice_probe(
     inputs: LevelInputs<'_>,
     p: LayerParameters,
     limits: LayerLimits,
+    projection_budget_bytes: usize,
     planar_preview: bool,
     cancel: &AtomicBool,
 ) -> Result<(String, Option<LayeredPlan>), String> {
@@ -2375,6 +2569,7 @@ fn measure_slice_probe(
     }
     let mut upper_bands = vec![Vec::<UpperPolygon>::new(); targets.len()];
     let mut upper_total = 0_usize;
+    let mut upper_memory = ProjectionMemory::new(projection_budget_bytes);
     let mut upper_clip_s = 0.0;
     let started = Instant::now();
     let mut options = OpenOptions::new();
@@ -2427,6 +2622,7 @@ fn measure_slice_probe(
                 &projection_cuts,
                 &mut upper_bands,
                 &mut upper_total,
+                &mut upper_memory,
                 cancel,
             )?;
             upper_clip_s += t.elapsed().as_secs_f64();
@@ -2444,8 +2640,11 @@ fn measure_slice_probe(
     let mut upper = UpperProjection::default();
     if planar_preview {
         trace_line(format_args!(
-            "UPPER_BEGIN bands={} polygons={upper_total} clip_s={upper_clip_s:.6}",
-            targets.len()
+            "UPPER_BEGIN bands={} polygons={upper_total} clip_s={upper_clip_s:.6} capacity_bytes={} peak_bytes={} budget_bytes={}",
+            targets.len(),
+            upper_memory.used_bytes,
+            upper_memory.peak_bytes,
+            upper_memory.limit_bytes
         ));
     }
     let mut planar_levels = 0_usize;
@@ -2513,18 +2712,22 @@ fn measure_slice_probe(
     let mut svg = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='1190' height='{height}' viewBox='0 0 1190 {height}' font-family='sans-serif'><rect width='100%' height='100%' fill='#e2e8f0'/><text x='20' y='32' font-size='22' font-weight='bold' fill='#172554'>LaguCAM · Offsets de secciones horizontales</text><text x='20' y='57' font-size='13' fill='#334155'>Gris: modelo · Azul claro: radio + sobrematerial · Amarillo: reserva lateral · Rojo: obstáculos de la sección + radio</text><text x='20' y='75' font-size='12' fill='#334155'>Radio={tool:.3} mm · offset final={finish:.3} · offset desbaste={rough:.3} · Vista de sección original (proyección superior aplicada al cálculo, no dibujada); sin certificación 3D</text>"
     );
-    for (i, (section, &z)) in sections.iter().zip(&targets).enumerate() {
+    // Consumir las secciones: sus extremos se liberan al terminar cada nivel.
+    for (i, (section, &z)) in sections.into_iter().zip(&targets).enumerate() {
         if planar_preview {
             let t = Instant::now();
             let added = upper_bands[i].len();
-            upper.add_band(&mut upper_bands[i], cancel)?;
+            upper.add_band(&mut upper_bands[i], &mut upper_memory, cancel)?;
             trace_line(format_args!(
-                "UPPER_LEVEL level={}/{} z={z} added={added} polygons={} nodes={} index_s={:.6}",
+                "UPPER_LEVEL level={}/{} z={z} added={added} polygons={} nodes={} index_s={:.6} capacity_bytes={} peak_bytes={} budget_bytes={}",
                 i + 1,
                 targets.len(),
                 upper.polygons.len(),
                 upper.nodes.len(),
-                t.elapsed().as_secs_f64()
+                t.elapsed().as_secs_f64(),
+                upper_memory.used_bytes,
+                upper_memory.peak_bytes,
+                upper_memory.limit_bytes
             ));
         }
         check_cancel(cancel)?;
@@ -2970,17 +3173,18 @@ fn rough_z_slice_probe_critical_projection_protects_faces_and_contacts() {
     let cuts = [1.0, 0.0];
     let mut bands = vec![Vec::new(); 2];
     let mut total = 0;
+    let mut memory = ProjectionMemory::new(TEST_PROJECTION_BYTES);
     for tri in [
         [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0]],
         [[8.0, 0.0, 0.0], [10.0, 0.0, 0.0], [8.0, 0.0, -1.0]],
         [[14.0, 0.0, 0.0], [14.0, 1.0, -1.0], [15.0, 0.0, -1.0]],
     ] {
-        upper_add_triangle(tri, &cuts, &mut bands, &mut total, &c).unwrap();
+        upper_add_triangle(tri, &cuts, &mut bands, &mut total, &mut memory, &c).unwrap();
     }
     let mut upper = UpperProjection::default();
-    upper.add_band(&mut bands[0], &c).unwrap();
+    upper.add_band(&mut bands[0], &mut memory, &c).unwrap();
     assert!(!upper.blocked([1.0, 1.0], [1.0, 1.0], 0.5, &c).unwrap());
-    upper.add_band(&mut bands[1], &c).unwrap();
+    upper.add_band(&mut bands[1], &mut memory, &c).unwrap();
     for p in [[1.0, 1.0], [9.0, 0.0], [14.0, 0.0]] {
         assert!(upper.blocked(p, p, 0.5, &c).unwrap(), "{p:?}");
     }
@@ -4571,6 +4775,7 @@ mod tests {
             probe_inputs,
             probe_params,
             l,
+            TEST_PROJECTION_BYTES,
             false,
             &c,
         )
@@ -4587,6 +4792,7 @@ mod tests {
                 inputs(MaterialInput::Original),
                 planar_params,
                 l,
+                TEST_PROJECTION_BYTES,
                 &c,
             )
             .unwrap();
@@ -4633,8 +4839,16 @@ mod tests {
             columns: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             offset: [0.0; 3],
         };
-        let (_, original) =
-            plan_sections(&tmp.0, affine, inputs(MaterialInput::Original), p, l, &c).unwrap();
+        let (_, original) = plan_sections(
+            &tmp.0,
+            affine,
+            inputs(MaterialInput::Original),
+            p,
+            l,
+            TEST_PROJECTION_BYTES,
+            &c,
+        )
+        .unwrap();
         let full = [0.0; 48];
         let (_, same) = plan_sections(
             &tmp.0,
@@ -4645,6 +4859,7 @@ mod tests {
             }),
             p,
             l,
+            TEST_PROJECTION_BYTES,
             &c,
         )
         .unwrap();
@@ -4659,6 +4874,7 @@ mod tests {
             }),
             p,
             l,
+            TEST_PROJECTION_BYTES,
             &c,
         )
         .unwrap();
@@ -4675,6 +4891,7 @@ mod tests {
                 }),
                 p,
                 l,
+                TEST_PROJECTION_BYTES,
                 &c
             )
             .is_err()
@@ -4693,6 +4910,7 @@ mod tests {
             exact_inputs,
             p,
             l,
+            TEST_PROJECTION_BYTES,
             &c,
         )
         .unwrap();

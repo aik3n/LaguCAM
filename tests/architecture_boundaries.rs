@@ -58,6 +58,7 @@ const CORES: &[(&str, &[&str])] = &[
             "entries.rs",
             "contours.rs",
             "multilevel.rs",
+            "multilevel_zgrid.rs",
         ],
     ),
 ];

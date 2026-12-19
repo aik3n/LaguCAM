@@ -892,6 +892,7 @@ impl LevelMaterial<'_, '_> {
         self.geometry
             .planar
             .as_ref()
+            .filter(|section| !section.uses_grid())
             .map(|section| section.contours(reserve, max_points, cancel))
             .transpose()
     }
