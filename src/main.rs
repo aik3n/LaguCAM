@@ -5,6 +5,7 @@ mod cam_combined_nc;
 mod cam_execution;
 mod cam_geometry_cache;
 mod cam_markers_3d;
+mod cam_metrics;
 // Se conecta al ejecutar las operaciones dependientes en la siguiente fase.
 #[allow(
     dead_code,
@@ -1334,7 +1335,7 @@ impl App {
         }
     }
 
-    fn resume_pending_cam_command(&mut self) {
+    fn resume_pending_cam_command(&mut self, published: Option<usize>) {
         let Some(command) = self.pending_cam_command else {
             return;
         };
@@ -1347,6 +1348,14 @@ impl App {
         };
         if self.project.operations.items.get(index).is_none() {
             self.message = "ERROR: La operacion desaparecio durante el calculo".into();
+            return;
+        }
+        if published != Some(index) || self.cam.results().simulation_result(index).is_none() {
+            let detail = self.cam.calculation_message().trim_start_matches("ERROR: ");
+            self.message = format!(
+                "ERROR: {} · {detail}",
+                self.project.operations.items[index].name
+            );
             return;
         }
         if let Err(error) = self.execute_ready_cam_command(command) {
@@ -2485,7 +2494,8 @@ impl eframe::App for App {
         let _frame_span = diagnostics::Span::slow("UI frame");
         self.poll(ui.ctx());
         self.cam.sync_tools(&mut self.project, &self.tool_library);
-        if let Some(index) = self.cam.poll(&mut self.project, &self.tool_library) {
+        let published = self.cam.poll(&mut self.project, &self.tool_library);
+        if let Some(index) = published {
             self.cam_panel.result_published(
                 &mut self.cam,
                 index,
@@ -2495,7 +2505,7 @@ impl eframe::App for App {
         } else if self.cam.calculation_running() {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
-        self.resume_pending_cam_command();
+        self.resume_pending_cam_command(published);
         self.continue_batch_calculation(ui.ctx());
         if self.nc_playback_ui.sync_batch_session(
             &self.project,

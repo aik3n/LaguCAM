@@ -318,6 +318,19 @@ impl<'a> Protection<'a> {
         if !capsule_touches_rect(a, b, r, self.bounds) {
             return Ok((false, stats));
         }
+        // Consultas puntuales sobre zonas macizas: probar la hoja central
+        // con el mismo predicado cerrado. Si falla, conservar la búsqueda completa.
+        if a == b && limits.max_visits > 1 {
+            let x = ((a[0] - self.bounds.lo[0]) / self.grid.step).floor() as usize;
+            let y = ((a[1] - self.bounds.lo[1]) / self.grid.step).floor() as usize;
+            if x < self.grid.nx
+                && y < self.grid.ny
+                && self.occupied(0, x, y)
+                && self.node(None, x, y, &query, &mut stats)?
+            {
+                return Ok((true, stats));
+            }
+        }
         let blocked = if let Some(top) = self.grid.levels.len().checked_sub(1) {
             let level = &self.grid.levels[top];
             let mut blocked = false;

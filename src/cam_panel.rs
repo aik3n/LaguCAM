@@ -53,6 +53,7 @@ use std::{
 const CAM_PREVIEW_MOVE_BUDGET: usize = 50_000;
 
 enum CamReportDetails {
+    Rough(String),
     Parallel(ParallelCalculationReport),
 }
 
@@ -60,11 +61,13 @@ impl CamReportDetails {
     fn full_text(&self) -> String {
         match self {
             Self::Parallel(report) => report.full_text(),
+            Self::Rough(text) => text.clone(),
         }
     }
 }
 
 struct NamedCamReport {
+    summary: String,
     operation: String,
     validation: String,
     report: CamReportDetails,
@@ -73,9 +76,10 @@ struct NamedCamReport {
 impl NamedCamReport {
     fn full_text(&self) -> String {
         format!(
-            "[CAM OPERATION] name={:?} validation={:?}\n{}",
+            "[CAM OPERATION] name={:?} validation={:?}\n{}\n{}",
             self.operation,
             self.validation,
+            self.summary,
             self.report.full_text()
         )
     }
@@ -90,6 +94,38 @@ pub struct CamPanel {
     report_copied: bool,
 }
 
+fn rough_summary(outcome: &crate::cam_results::CamResult, first_issue: &str) -> Option<String> {
+    if let StrategyResultDetails::Adaptive(d) = &outcome.details {
+        let message = format!(
+            "Desbaste adaptativo · {} niveles · {} frentes · {} limpiezas · {} entradas superiores · pico estimado {:.1}% · residuo accesible estimado acumulado {:.2} mm² · solo simulación.{}",
+            d.levels, d.fronts, d.cleanup, d.entries, d.peak, d.rest, first_issue
+        );
+        return Some(message);
+    }
+    if let StrategyResultDetails::RoughZ(details) = &outcome.details {
+        let message = format!(
+            "Desbaste Z · {} · residuo estimado acumulado {:.2} mm² · {} niveles, {} pasadas, {} complementos, {} movimientos; traslados locales {}, globales {}. Z final={:.3}, despeje Z={:.3}. Validacion: {}. Solo simulacion.{}",
+            match details.pending_access {
+                Some((count, z)) => format!("incompleto · {count} accesos pendientes desde Z={z:.3} mm · queda material"),
+                None if details.incomplete => "incompleto".into(),
+                None => "cota final alcanzada".into(),
+            },
+            details.unresolved_mm2,
+            details.levels,
+            details.main_passes,
+            details.complements,
+            outcome.linked.moves.len(),
+            details.raised_transfers,
+            details.global_transfers,
+            outcome.linked.reference_z,
+            outcome.linked.clearance_z,
+            validation_label(&outcome.validation),
+            first_issue,
+        );
+        return Some(message);
+    }
+    None
+}
 impl CamPanel {
     pub fn clear_source(&mut self) {
         self.last_reports.clear();
@@ -123,26 +159,19 @@ impl CamPanel {
             .first()
             .map(|issue| format!(" Detalle: {}", issue.detail))
             .unwrap_or_default();
-        if let StrategyResultDetails::RoughZ(details) = &outcome.details {
-            let message = format!(
-                "Desbaste Z: {} niveles, {} pasadas, {} complementos, {} movimientos; traslados locales {}, globales {}. Z final={:.3}, despeje Z={:.3}. Validacion: {}. Solo simulacion.{}",
-                details.levels,
-                details.main_passes,
-                details.complements,
-                outcome.linked.moves.len(),
-                details.raised_transfers,
-                details.global_transfers,
-                outcome.linked.reference_z,
-                outcome.linked.clearance_z,
-                validation_label(&outcome.validation),
-                first_issue,
-            );
+        if let Some(message) = rough_summary(outcome, &first_issue) {
             if self.report_group_pending {
                 self.last_reports.clear();
                 self.report_group_pending = false;
             }
+            self.last_reports.push(NamedCamReport {
+                operation: project.operations.items[index].name.clone(),
+                summary: cam.results().summary(index, cam.geometry_step_mm()),
+                validation: validation_label(&outcome.validation).to_string(),
+                report: CamReportDetails::Rough(message.clone()),
+            });
             self.operation_report = None;
-            self.report_open = show_report && !self.last_reports.is_empty();
+            self.report_open = show_report;
             self.report_copied = false;
             cam.set_message(message);
             return;
@@ -171,6 +200,7 @@ impl CamPanel {
                 .map_or_else(|| format!("Operación {}", index + 1), |op| op.name.clone());
             self.last_reports.push(NamedCamReport {
                 operation,
+                summary: cam.results().summary(index, cam.geometry_step_mm()),
                 validation: format!("{}{}", validation_label(&outcome.validation), first_issue),
                 report: CamReportDetails::Parallel(report),
             });
@@ -219,8 +249,8 @@ impl CamPanel {
                     .cloned()
                     .ok_or("No hay resumen para esta operacion")?,
             ),
-            StrategyResultDetails::RoughZ(_) => {
-                return Err("El informe detallado del desbaste Z aun no esta disponible".into());
+            StrategyResultDetails::Adaptive(_) | StrategyResultDetails::RoughZ(_) => {
+                CamReportDetails::Rough(rough_summary(outcome, "").unwrap_or_default())
             }
         };
         let first_issue = outcome
@@ -231,6 +261,7 @@ impl CamPanel {
             .unwrap_or_default();
         self.operation_report = Some(NamedCamReport {
             operation: operation.name.clone(),
+            summary: cam.results().summary(index, cam.geometry_step_mm()),
             validation: format!("{}{}", validation_label(&outcome.validation), first_issue),
             report,
         });
@@ -269,12 +300,17 @@ impl CamPanel {
                     .show(ui, |ui| {
                         for (i, entry) in entries.iter().enumerate() {
                             ui.push_id(i, |ui| {
+                                ui.strong(entry.operation.as_str());
+                                ui.label(entry.summary.as_str());
                                 let r = match &entry.report {
                                     CamReportDetails::Parallel(r) => r,
+                                    CamReportDetails::Rough(text) => {
+                                        ui.label(text);
+                                        ui.label(entry.validation.as_str());
+                                        return;
+                                    }
                                 };
                                 let t = &r.timings;
-                                ui.strong(entry.operation.as_str());
-                                ui.heading(format!("{:.2} s", t.total));
                                 let resolution = r.geometry_step_mm.map_or_else(
                                     || "Continua (STL)".to_owned(),
                                     |v| format!("{v} mm"),

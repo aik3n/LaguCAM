@@ -317,6 +317,7 @@ impl CamSession {
                 let status = validation_operation_status(&outcome.validation);
                 self.results
                     .publish(index, outcome, job.provenance().clone());
+                self.results.set_metrics(index, job.metrics.get().copied());
                 if let Some(op) = project.operations.items.get_mut(index) {
                     op.status = status;
                 }
@@ -325,6 +326,11 @@ impl CamSession {
             Err(error) => {
                 self.discard_result(project, index, OperationStatus::Error);
                 self.message = format!("ERROR: {error}");
+                crate::diagnostics::record(format!(
+                    "[CAM] operación {} · {}",
+                    index + 1,
+                    self.message
+                ));
                 None
             }
         }

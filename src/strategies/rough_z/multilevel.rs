@@ -3,7 +3,7 @@
 use super::contours::{
     ComplementAccess, ComplementLimits, ComplementParameters, ComplementedLevel, FeedBlock,
 };
-use super::entries::{EntryKind, EntryLimits, EntryParameters, EntryPath};
+use super::entries::{self, EntryKind, EntryLimits, EntryParameters, EntryPath};
 use super::material::{
     Capsule, MaterialAreas, MaterialLimits, MaterialParameters, ResidualBreakdown,
 };
@@ -16,13 +16,14 @@ use super::{
     LevelInputs, MaterialInput, Rect, check_cancel,
 };
 #[cfg(test)]
-use super::{ContactEngineLimits, Material, TracePhase, cell_envelope, valid_bounds};
+use super::{ContactEngineLimits, TracePhase, valid_bounds};
 use std::{ops::Range, path::Path, sync::atomic::AtomicBool};
 
 type XY = [f64; 2];
 type XYZ = [f64; 3];
 
 use super::Material as PlanarMaterial;
+use super::{Material, cell_envelope};
 #[path = "multilevel_zgrid.rs"]
 mod grid_plan;
 pub(crate) use grid_plan::plan_grid;
@@ -85,6 +86,11 @@ pub enum LayerStatus {
     ReachedFloor,
     /// Se alcanzo la ultima cota, pero quedan residuos sin resolver.
     Incomplete,
+    /// Solo vista parcial Z-grid con accesos pendientes identificados.
+    AccessResidual {
+        first_z: f64,
+        pending: usize,
+    },
     /// Se ha ejecutado solo el prefijo certificado, con retirada final.
     Blocked {
         z_mm: f64,
@@ -3208,7 +3214,6 @@ fn rough_z_slice_probe_intersection() {
 
 /// Rejilla uniforme sobre el bruto, como MaterialInput::UpperHeightCells.
 /// Una columna solo baja si TODA la celda esta dentro de una capsula real.
-#[cfg(test)]
 struct Heights {
     stock: Bounds,
     dims: [usize; 2],
@@ -3216,7 +3221,6 @@ struct Heights {
     step: XY,
     scale: f64,
 }
-#[cfg(test)]
 impl Heights {
     fn new(
         inputs: LevelInputs<'_>,
@@ -3438,9 +3442,11 @@ impl Heights {
         Ok(true)
     }
 }
-// Contexto del ejecutor: la produccion no mantiene material acumulado.
-// La rejilla solo se conserva en las regresiones historicas del solver continuo.
+// Z-grid mantiene alturas conservadoras para certificar traslados locales.
 trait StockState {
+    fn top(&self) -> f64 {
+        f64::INFINITY
+    }
     fn scale(&self) -> f64;
     fn clear(
         &self,
@@ -3492,8 +3498,10 @@ impl StockState for PlanarExecution {
         Err("Actualizacion de alturas fuera del modo historico".into())
     }
 }
-#[cfg(test)]
 impl StockState for Heights {
+    fn top(&self) -> f64 {
+        self.stock.max[2]
+    }
     fn scale(&self) -> f64 {
         self.scale
     }
@@ -3690,17 +3698,36 @@ impl Execution {
         }
         let old = self.position.unwrap();
         let source = xy(old);
-        let local = (z + step * p.void_height_percent / 100.0)
+        let mut local = (z + step * p.void_height_percent / 100.0)
             .max(old[2])
             .max(second[2]);
         let r = g.level.radius;
         // Sin prueba de material libre, las entradas independientes usan el despeje global.
-        let use_local = !planar_preview
-            && !matches!(e.kind, EntryKind::Ramp | EntryKind::Helix)
-            && local > z
-            && local < safe
-            && heights.clear(source, dest, r, local, budget, cancel)?
-            && geometry_clear(g, source, dest, local, resolution, budget, cancel)?;
+        let grid = g.planar.as_ref().and_then(|v| v.grid.as_ref());
+        let use_local = if let Some(grid) = grid {
+            // Solo enlaces sobre material vaciado. Sin prueba, mantener el despeje global.
+            local += resolution;
+            !matches!(e.kind, EntryKind::Ramp | EntryKind::Helix)
+                && p.void_height_percent > 0.0
+                && local < safe
+                && g.level.inputs.obstacles.is_empty()
+                && heights.clear(source, dest, r, local - resolution, budget, cancel)?
+                && grid.free_transfer(
+                    source,
+                    dest,
+                    r,
+                    g.level.inputs.allowance_mm,
+                    local,
+                    cancel,
+                )?
+        } else {
+            !planar_preview
+                && !matches!(e.kind, EntryKind::Ramp | EntryKind::Helix)
+                && local > z
+                && local < safe
+                && heights.clear(source, dest, r, local, budget, cancel)?
+                && geometry_clear(g, source, dest, local, resolution, budget, cancel)?
+        };
         let h = if use_local {
             self.raised += 1;
             local
@@ -3745,6 +3772,48 @@ impl Execution {
             return Err("Indice de entrada multinivel invalido".into());
         }
         self.transfer(e, g, heights, z, step, p, budget, cancel)?;
+        // Separar aproximación en aire de la penetración. La bajada final conserva
+        // su F de entrada. Nunca atravesar a F de vacío una columna sin verificar.
+        if let Some(grid) = g.planar.as_ref().and_then(|v| v.grid.as_ref())
+            && g.level.inputs.obstacles.is_empty()
+        {
+            let dest = xy(e.points[0]);
+            let current = self.position.unwrap()[2];
+            let end = e.points[1][2];
+            for height in [
+                end.max(z + step) + p.entries.boundary_resolution_mm,
+                heights.top() + p.entries.boundary_resolution_mm,
+            ] {
+                if height > end
+                    && height < current
+                    && heights.clear(
+                        dest,
+                        dest,
+                        g.level.radius,
+                        height - p.entries.boundary_resolution_mm,
+                        budget,
+                        cancel,
+                    )?
+                    && grid.free_transfer(
+                        dest,
+                        dest,
+                        g.level.radius,
+                        g.level.inputs.allowance_mm,
+                        height,
+                        cancel,
+                    )?
+                {
+                    self.move_to(
+                        xyz(dest, height),
+                        MoveKind::Entry,
+                        p.complements.feed.void_mm_min,
+                        false,
+                        cancel,
+                    )?;
+                    break;
+                }
+            }
+        }
         for i in 1..=e.level_start {
             self.move_to(
                 e.points[i],
@@ -3780,7 +3849,7 @@ impl Execution {
         if stop {
             self.stop();
         }
-        let mut samples = block.samples.iter();
+        let mut samples = block.samples.iter().peekable();
         for w in points.windows(2) {
             let a = w[0].0;
             let b = w[1].0;
@@ -3805,13 +3874,21 @@ impl Execution {
                 if from != cursor || to != q || from == to || c.distance(q)? > c.guard * 0.25 {
                     return Err("Muestra de avance discontinua o fuera de su recta".into());
                 }
-                self.move_to(
-                    xyz(to, z),
-                    MoveKind::Cut,
-                    sample.feed_mm_min,
-                    j == n && w[1].1,
-                    cancel,
-                )?;
+                // Una sola recta por tramo de avance constante. Nunca unir
+                // esquinas, paradas o bloques, ni omitir la validación de muestras.
+                if j == n
+                    || samples
+                        .peek()
+                        .is_none_or(|next| next.feed_mm_min != sample.feed_mm_min)
+                {
+                    self.move_to(
+                        xyz(to, z),
+                        MoveKind::Cut,
+                        sample.feed_mm_min,
+                        j == n && w[1].1,
+                        cancel,
+                    )?;
+                }
                 cursor = to;
             }
             // Certificado de la recta original completa; los puntos de avance
@@ -3898,7 +3975,7 @@ fn execute(
             r,
             z,
             p.material.load_sample_mm,
-            g.planar.is_none(),
+            g.planar.as_ref().is_none_or(|v| v.uses_grid()),
             heights,
             budget,
             cancel,
@@ -3930,7 +4007,7 @@ fn execute(
             r,
             z,
             p.material.load_sample_mm,
-            g.planar.is_none(),
+            g.planar.as_ref().is_none_or(|v| v.uses_grid()),
             heights,
             budget,
             cancel,

@@ -60,6 +60,7 @@ impl CamResult {
 /// La revision NC incorpora F/S sin copiar el resultado geometrico inmutable.
 #[derive(Clone)]
 struct StoredCamResult {
+    metrics: Option<crate::cam_metrics::Metrics>,
     id: u64,
     // Identidad de la trayectoria, no de la revision tecnologica NC.
     geometry_id: u64,
@@ -85,6 +86,7 @@ impl CamResults {
         self.entries.insert(
             index,
             Arc::new(StoredCamResult {
+                metrics: None,
                 id,
                 geometry_id: id,
                 outcome: Arc::new(outcome),
@@ -112,6 +114,23 @@ impl CamResults {
         self.entries.get(index).map(|entry| entry.outcome.as_ref())
     }
 
+    pub(crate) fn set_metrics(
+        &mut self,
+        index: usize,
+        metrics: Option<crate::cam_metrics::Metrics>,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&index) {
+            Arc::make_mut(entry).metrics = metrics;
+        }
+    }
+    pub(crate) fn summary(&self, index: usize, grid: Option<f64>) -> String {
+        let Some(entry) = self.entries.get(&index) else {
+            return String::new();
+        };
+        entry.metrics.map_or_else(String::new, |m| {
+            m.summary(entry.conditions.feed_mm_min, grid)
+        })
+    }
     pub(crate) fn conditions(&self, index: usize) -> Option<CuttingConditions> {
         self.entries.get(&index).map(|entry| entry.conditions)
     }

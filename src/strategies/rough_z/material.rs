@@ -719,6 +719,45 @@ impl<'a> LevelGeometry<'a> {
 }
 
 impl LevelMaterial<'_, '_> {
+    // Semillas sobre barridos confirmados. La selección no sustituye
+    // la comprobación de disco libre, cota axial y recorrido de acceso.
+    pub(super) fn nearby_sweeps(
+        &self,
+        end: [f64; 2],
+        limit: f64,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<[f64; 2]>, String> {
+        let mut seeds = Vec::new();
+        for (i, &(a, b)) in self.grid.sweeps.iter().enumerate() {
+            if i % 1024 == 0 {
+                check_cancel(cancel)?;
+            }
+            if (0..2).any(|j| end[j] < a[j].min(b[j]) - limit || end[j] > a[j].max(b[j]) + limit) {
+                continue;
+            }
+            let q = [
+                end[0].clamp(a[0].min(b[0]), a[0].max(b[0])),
+                end[1].clamp(a[1].min(b[1]), a[1].max(b[1])),
+            ];
+            for v in [q, a, b] {
+                if v != end
+                    && on_saved_segment(v, a, b)
+                    && (v[0] - end[0]).hypot(v[1] - end[1]) <= limit
+                {
+                    push(&mut seeds, v)?
+                }
+            }
+        }
+        let cost = |p: [f64; 2]| (p[0] - end[0]).powi(2) + (p[1] - end[1]).powi(2);
+        seeds.sort_unstable_by(|a, b| {
+            cost(*a)
+                .total_cmp(&cost(*b))
+                .then(a[0].total_cmp(&b[0]))
+                .then(a[1].total_cmp(&b[1]))
+        });
+        seeds.dedup();
+        Ok(seeds)
+    }
     pub fn areas(&self) -> MaterialAreas {
         MaterialAreas {
             estimate_mm2: self.grid.areas.estimate_mm2.max(0.0),

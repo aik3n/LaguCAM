@@ -17,6 +17,7 @@ use std::{
 };
 
 pub(crate) struct CamJob {
+    pub(crate) metrics: Arc<std::sync::OnceLock<crate::cam_metrics::Metrics>>,
     returned_cache: Arc<Mutex<Option<GeometryCache>>>,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicUsize>,
@@ -65,12 +66,15 @@ impl CamJob {
         let worker_phases = Arc::clone(&phases);
         let (sender, receiver) = mpsc::sync_channel(1);
         let returned_cache = Arc::new(Mutex::new(None));
+        let metrics = Arc::new(std::sync::OnceLock::new());
+        let measured = metrics.clone();
         let cache_out = Arc::clone(&returned_cache);
         let cache_provenance = provenance.clone();
         thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 let mut cache = cache;
+                let started = Instant::now();
                 let result = work(
                     &cache_provenance,
                     &mut cache,
@@ -78,6 +82,13 @@ impl CamJob {
                     &worker_progress,
                     &worker_phases,
                 );
+                let elapsed = started.elapsed().as_secs_f64();
+                if let Ok(ref outcome) = result
+                    && let Some(summary) =
+                        crate::cam_metrics::Metrics::measure(&outcome.linked, elapsed, &token)
+                {
+                    let _ = measured.set(summary);
+                }
                 if result.is_ok() && !token.load(Ordering::Relaxed) {
                     *cache_out.lock().expect("Cache CAM") = cache;
                 }
@@ -96,6 +107,7 @@ impl CamJob {
             })
             .map_err(|e| format!("No se pudo iniciar el hilo de calculo: {e}"))?;
         Ok(Self {
+            metrics,
             returned_cache,
             cancel,
             progress,

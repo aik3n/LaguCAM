@@ -205,6 +205,9 @@ impl Settings {
     }
 }
 pub(super) trait Domain {
+    fn nearby(&self, _end: XY, _limit: f64, _cancel: &AtomicBool) -> Result<Vec<XY>, String> {
+        Ok(Vec::new())
+    }
     /// Clasificacion a Z final y ausencia de material por encima de cut_top.
     fn classify(
         &mut self,
@@ -226,6 +229,9 @@ pub(super) trait Domain {
     ) -> Result<SweepReport, String>;
 }
 impl Domain for LevelMaterial<'_, '_> {
+    fn nearby(&self, end: XY, limit: f64, cancel: &AtomicBool) -> Result<Vec<XY>, String> {
+        self.nearby_sweeps(end, limit, cancel)
+    }
     fn classify(
         &mut self,
         a: XY,
@@ -596,6 +602,30 @@ fn choose_entry_impl(
             return Ok(Some(finish_entry(path, end, s)?));
         }
     }
+    if s.params.prefer_lateral
+        && matches!(
+            s.params.fallback,
+            EntryFallback::Ramp { .. } | EntryFallback::Helix { .. }
+        )
+    {
+        for start in domain
+            .nearby(end, s.params.max_lateral_mm, cancel)?
+            .into_iter()
+            .take(24)
+        {
+            candidate(s, budget, cancel)?;
+            if !empty_at(domain, start, s, budget, cancel)?
+                || !certify(domain, start, end, s, budget, cancel)?
+            {
+                continue;
+            }
+            let mut path = begin(EntryKind::Lateral, start, s, s.context.z)?;
+            stop(&mut path)?;
+            point(&mut path, xyz(end, s.context.z), s)?;
+            stop(&mut path)?;
+            return Ok(Some(finish_entry(path, end, s)?));
+        }
+    }
     // Buscar un disco previamente libre en varias direcciones, como entryPlan
     // del laboratorio. El ataque sigue siendo corte, nunca un rapido.
     if radial && s.params.prefer_lateral {
@@ -637,9 +667,12 @@ fn choose_entry_impl(
             length_mm,
             max_drop_per_pass_mm,
         } => {
-            for sign in [-1.0, 1.0] {
+            // Primero el eje de pasada, despues orientaciones cada diez grados.
+            for j in 0..36 {
                 candidate(s, budget, cancel)?;
-                let start = add(end, h, sign * length_mm);
+                let (sin, cos) = (TAU * ((j / 2) as f64 / 36.0)).sin_cos();
+                let dir = [h[0] * cos - h[1] * sin, h[0] * sin + h[1] * cos];
+                let start = add(end, dir, if j % 2 == 0 { -length_mm } else { length_mm });
                 if start == end || !certify(domain, start, end, s, budget, cancel)? {
                     continue;
                 }
@@ -968,6 +1001,16 @@ fn chain_choose_start(
             PassSense::Bidirectional => &[false, true][..],
         } {
             let p = n.full(axis, reverse);
+            // El coste incluye el trayecto hasta el inicio y de allí al extremo.
+            // La distancia directa es una cota inferior por desigualdad triangular.
+            if policy.distance_first
+                && let Some(prev) = previous
+                && let Some(b) = &best
+                && b.rank[0] == 0.
+                && distance(prev, p[0]) > b.rank[1] + 1e-7
+            {
+                continue;
+            }
             let Some(entry) = choose_entry(p, domain, s, budget, cancel)? else {
                 continue;
             };
@@ -1751,6 +1794,24 @@ mod tests {
             choose([[8.0, 3.0], [15.0, 3.0]], s, &mut o).unwrap().kind,
             EntryKind::Vertical
         );
+    }
+    #[test]
+    fn rough_z_entries_oblique_ramp_keeps_length_between_barriers() {
+        let mut o = Oracle::new();
+        o.high = true;
+        o.obstruct = true;
+        let s = settings(
+            EntryFallback::Ramp {
+                length_mm: 3.0,
+                max_drop_per_pass_mm: 2.0,
+            },
+            true,
+        );
+        let path = choose([[8., 3.], [9., 3.]], s, &mut o).unwrap();
+        assert_eq!(path.kind, EntryKind::Ramp);
+        assert!(path.points[0][1] != 3.0);
+        assert!((distance(xy(path.points[0]), [8., 3.]) - 3.).abs() < 1e-10);
+        assert!(path.points.iter().all(|q| q[0] > 6.5 && q[0] < 9.5));
     }
     #[test]
     fn rough_z_entries_ramp_reversals_and_helix_both_axes() {

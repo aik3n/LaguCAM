@@ -28,6 +28,20 @@ pub(super) fn convert_layered_plan(
     check_cancel(cancel)?;
     match plan.status {
         LayerStatus::ReachedFloor | LayerStatus::Incomplete => {}
+        LayerStatus::AccessResidual { first_z, pending } => {
+            let mut missing = plan
+                .layers
+                .iter()
+                .filter(|l| l.deferred != 0 || l.entry_not_found != 0)
+                .peekable();
+            if missing.peek().map(|l| l.z_mm) != Some(first_z)
+                || missing.try_fold(0usize, |sum, l| {
+                    sum.checked_add(l.deferred)?.checked_add(l.entry_not_found)
+                }) != Some(pending)
+            {
+                return Err("Registro de accesos pendientes incoherente".into());
+            }
+        }
         LayerStatus::Blocked { z_mm } => {
             if let Some(layer) = plan.layers.iter().find(|layer| layer.z_mm == z_mm) {
                 return Err(format!(
@@ -66,8 +80,8 @@ pub(super) fn convert_layered_plan(
             || layer.z_mm < floor_z
             || !layer.step_mm.is_finite()
             || layer.step_mm <= 0.0
-            || layer.deferred != 0
-            || layer.entry_not_found != 0
+            || ((layer.deferred != 0 || layer.entry_not_found != 0)
+                && !matches!(plan.status, LayerStatus::AccessResidual { .. }))
             || layer.moves.start != cursor
             || layer.moves.end < cursor
             || layer.moves.end > plan.moves.len()
@@ -272,6 +286,25 @@ mod tests {
         assert!(convert_layered_plan(&source, 0.0, 10.0, &AtomicBool::new(false)).is_err());
     }
 
+    #[test]
+    fn rough_z_access_residual_requires_consistent_records() {
+        let c = AtomicBool::new(false);
+        let mut source = fixture();
+        source.layers[0].deferred = 1;
+        source.layers[1].entry_not_found = 2;
+        source.status = LayerStatus::AccessResidual {
+            first_z: source.layers[0].z_mm,
+            pending: 3,
+        };
+        assert!(convert_layered_plan(&source, 1., 10., &c).is_ok());
+        source.layers[1].entry_not_found = 1;
+        assert!(convert_layered_plan(&source, 1., 10., &c).is_err());
+        source.status = LayerStatus::AccessResidual {
+            first_z: source.layers[1].z_mm,
+            pending: 2,
+        };
+        assert!(convert_layered_plan(&source, 1., 10., &c).is_err());
+    }
     #[test]
     fn rough_z_neutral_planar_preview_accepts_residual_not_blocked() {
         let c = AtomicBool::new(false);

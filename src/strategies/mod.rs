@@ -63,6 +63,9 @@ pub(crate) fn calculate_operation(
         OperationKind::RoughZ(_) => {
             return rough_z_job::start(cam, index, project, stl_path, tool_library, ctx);
         }
+        OperationKind::Adaptive(_) => {
+            return adaptive_job::start(cam, index, project, stl_path, tool_library, ctx);
+        }
     };
     let area = operation.area;
     operation
@@ -109,6 +112,7 @@ impl MaterialRequirement {
 pub(crate) enum StrategyCalculationInputs {
     Parallel(parallel::params::ParallelCalculationInputs),
     RoughZ(rough_z_params::RoughZCalculationInputs),
+    Adaptive(adaptive_params::AdaptiveCalculationInputs),
 }
 
 impl StrategyCalculationInputs {
@@ -122,6 +126,9 @@ impl StrategyCalculationInputs {
             OperationKind::RoughZ(p) => Ok(Some(Self::RoughZ(
                 rough_z_params::RoughZCalculationInputs::capture(*p, conditions)?,
             ))),
+            OperationKind::Adaptive(p) => Ok(Some(Self::Adaptive(
+                adaptive_params::AdaptiveCalculationInputs::capture(*p, conditions)?,
+            ))),
         }
     }
 
@@ -131,7 +138,7 @@ impl StrategyCalculationInputs {
     ) -> Result<Option<crate::project::cam_mounting::CamMounting>, String> {
         use crate::project::cam_mounting::{CamMounting, resolve_clearance, resolve_stock};
         match self {
-            Self::Parallel(_) | Self::RoughZ(_) => {
+            Self::Parallel(_) | Self::Adaptive(_) | Self::RoughZ(_) => {
                 let stock = resolve_stock(project)?;
                 let clearance_z = resolve_clearance(project, stock)?;
                 Ok(Some(CamMounting::capture(project, stock, clearance_z)?))
@@ -142,12 +149,14 @@ impl StrategyCalculationInputs {
     pub(crate) fn version(self) -> u32 {
         match self {
             Self::Parallel(_) => parallel::params::CALCULATION_VERSION,
+            Self::Adaptive(p) => p.version,
             Self::RoughZ(p) => p.version,
         }
     }
 
     pub(crate) fn material_requirement(self) -> MaterialRequirement {
         match self {
+            Self::Adaptive(_) => MaterialRequirement::Independent,
             Self::Parallel(_) => MaterialRequirement::Independent,
             Self::RoughZ(p) => match p.parameters.material {
                 rough_z_params::MaterialSource::OriginalStock => MaterialRequirement::Independent,
@@ -192,6 +201,7 @@ mod material_requirement_tests {
 #[derive(Debug)]
 pub(crate) enum StrategyResultDetails {
     Parallel(parallel::result::ParallelResultDetails),
+    Adaptive(adaptive_core::Stats),
     RoughZ(rough_z_job::RoughZResultDetails),
 }
 
@@ -200,6 +210,20 @@ impl StrategyResultDetails {
         match self {
             Self::Parallel(details) => Some(details),
             Self::RoughZ(_) => None,
+            Self::Adaptive(_) => None,
         }
     }
 }
+
+#[path = "adaptive/core.rs"]
+pub(crate) mod adaptive_core;
+#[path = "adaptive/domain.rs"]
+pub(crate) mod adaptive_domain;
+#[path = "adaptive/editor.rs"]
+pub(crate) mod adaptive_editor;
+#[path = "adaptive/job.rs"]
+pub(crate) mod adaptive_job;
+#[path = "adaptive/params.rs"]
+pub(crate) mod adaptive_params;
+#[path = "adaptive/physical.rs"]
+pub(crate) mod adaptive_physical;

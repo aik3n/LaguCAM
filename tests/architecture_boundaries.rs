@@ -43,6 +43,7 @@ fn forbid(path: &str, body: &str, forbidden: &[&str]) {
 
 // Registro explicito de nucleos: ampliar al integrar cada estrategia.
 const CORES: &[(&str, &[&str])] = &[
+    ("adaptive", &["core.rs", "params.rs"]),
     (
         "parallel",
         &["kernel.rs", "core_params.rs", "links.rs", "validation.rs"],

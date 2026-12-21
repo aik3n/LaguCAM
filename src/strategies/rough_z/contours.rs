@@ -1283,6 +1283,8 @@ fn recover(
                 cancel,
             )?;
             if outcome == Outcome::NoEntry && sense == PassSense::Bidirectional {
+                // El segundo sentido sustituye al primer intento.
+                counts.entry_not_found -= 1;
                 evaluate_path(
                     domain,
                     &[path[1], path[0]],
@@ -1455,6 +1457,8 @@ fn recover_grouped(
                 cancel,
             )?;
             if outcome == Outcome::NoEntry && sense == PassSense::Bidirectional {
+                // El segundo sentido sustituye al primer intento.
+                counts.entry_not_found -= 1;
                 path.reverse();
                 evaluate_path_mode(
                     domain,
@@ -1552,6 +1556,8 @@ fn contour_layer(
                     cancel,
                 )? == Outcome::NoEntry
                 {
+                    // El segundo sentido sustituye al primer intento.
+                    counts.entry_not_found -= 1;
                     chunk.reverse();
                     evaluate_path(
                         domain, &chunk, kind, None, policy, s, target, limits, budget, counts,
@@ -1909,6 +1915,8 @@ fn implicit_contour_layer(
                 cancel,
             )? == Outcome::NoEntry
             {
+                // El segundo sentido sustituye al primer intento.
+                counts.entry_not_found -= 1;
                 chunk.reverse();
                 evaluate_path(
                     domain, &chunk, kind, None, policy, s, target, limits, budget, counts, result,
@@ -2825,7 +2833,26 @@ impl LevelGeometry<'_> {
         // Seis intentos acotados, sin compartir material confirmado entre ellos.
         // El presupuesto de cada candidato es el existente; nunca se ignoran
         // errores de certificacion, cancelacion o agotamiento de recursos.
-        for (index, &(distance_first, density, compact)) in LAB_CANDIDATES.iter().enumerate() {
+        let grid = self.planar.as_ref().is_some_and(|p| p.uses_grid());
+        // Priorizar distancia en rejilla. Conservar alternativas si faltan accesos.
+        let order = if grid {
+            [1, 0, 2, 3, 4, 5]
+        } else {
+            [0, 1, 2, 3, 4, 5]
+        };
+        // Cambiar densidad y orden al reintentar un acceso superior en rejilla.
+        // Evitar repetir seis veces la misma cavidad con cambios de enlace.
+        let alternate = grid
+            && matches!(
+                entry_params.fallback,
+                super::entries::EntryFallback::Ramp { .. }
+                    | super::entries::EntryFallback::Helix { .. }
+            );
+        for index in if alternate { &[1, 5][..] } else { &order[..] }
+            .iter()
+            .copied()
+        {
+            let (distance_first, density, compact) = LAB_CANDIDATES[index];
             check_cancel(cancel)?;
             let trace = TracePhase::start(
                 "candidate_total",
@@ -2882,6 +2909,13 @@ impl LevelGeometry<'_> {
             trace.finish();
             if best.as_ref().is_none_or(|(_, old)| lab_better(&rank, old)) {
                 best = Some((candidate, rank));
+            }
+            if grid
+                && best.as_ref().is_some_and(|(p, _)| {
+                    p.main.deferred.is_empty() && p.counts.entry_not_found == 0
+                })
+            {
+                break;
             }
         }
         // El replay final no consume los grafos. Liberarlos antes de reservar

@@ -8,6 +8,7 @@ use crate::{
         operations::{OperationArea, OperationKind, default_cutting_conditions},
     },
     strategies::{
+        adaptive_editor,
         parallel::{editor as parallel_editor, params::ParallelTestParameters as Parameters},
         rough_z_editor,
     },
@@ -181,6 +182,7 @@ impl OperationEditorDraft {
         self.kind = match selected {
             1 => OperationKind::ParallelTest(Parameters::default()),
             2 => OperationKind::RoughZ(Default::default()),
+            3 => OperationKind::Adaptive(Default::default()),
             _ => OperationKind::Placeholder,
         };
         self.conditions = if matches!(&self.kind, OperationKind::Placeholder) {
@@ -199,6 +201,12 @@ impl OperationEditorDraft {
         self.conditions
             .validate_optional()
             .map_err(|e| e.to_string())?;
+        if let OperationKind::Adaptive(p) = &self.kind {
+            crate::strategies::adaptive_params::AdaptiveCalculationInputs::capture(
+                *p,
+                self.conditions,
+            )?;
+        }
         if let OperationKind::RoughZ(p) = &self.kind {
             let nominal = self
                 .conditions
@@ -365,7 +373,9 @@ impl OperationEditor {
         }
         let offset = match &self.editor_draft.as_ref()?.kind {
             OperationKind::ParallelTest(p) => p.approach_mm,
-            OperationKind::Placeholder | OperationKind::RoughZ(_) => return None,
+            OperationKind::Placeholder | OperationKind::Adaptive(_) | OperationKind::RoughZ(_) => {
+                return None;
+            }
         };
         Some((Target::Approach(index), offset))
     }
@@ -397,7 +407,9 @@ impl OperationEditor {
                 if let Some(draft) = &mut self.editor_draft {
                     match &mut draft.kind {
                         OperationKind::ParallelTest(p) => p.approach_mm = value,
-                        OperationKind::Placeholder | OperationKind::RoughZ(_) => {}
+                        OperationKind::Placeholder
+                        | OperationKind::Adaptive(_)
+                        | OperationKind::RoughZ(_) => {}
                     }
                 }
             }
@@ -554,7 +566,7 @@ impl OperationEditor {
                                     if let Some(tool) = tool_library.get(id) {
                                         ui.small(format!("{} · Diametro Ø{} (biblioteca)",
                                             tool.geometry.kind().label(), units.length(tool.geometry.diameter_mm(), 3)));
-                                        if matches!(&draft.kind, OperationKind::RoughZ(_)) {
+                                        if matches!(&draft.kind, OperationKind::Adaptive(_)){if !matches!(&tool.geometry,crate::tools::model::ToolGeometry::Flat{..}){ui.colored_label(ui.visuals().warn_fg_color,"Desbaste adaptativo requiere una fresa plana.");}} else if matches!(&draft.kind, OperationKind::RoughZ(_)) {
                                             if !matches!(&tool.geometry, crate::tools::model::ToolGeometry::Flat { .. } | crate::tools::model::ToolGeometry::BullNose { .. }) {
                                                 ui.colored_label(ui.visuals().warn_fg_color, "Desbaste Z: solo fresa plana o toroidal.");
                                             }
@@ -576,6 +588,7 @@ impl OperationEditor {
                                     OperationKind::Placeholder => 0,
                                     OperationKind::ParallelTest(_) => 1,
                                     OperationKind::RoughZ(_) => 2,
+                                    OperationKind::Adaptive(_) => 3,
                                 };
                                 let mut selected = previous;
                                 ui.add_enabled_ui(!running, |ui| {
@@ -586,12 +599,14 @@ impl OperationEditor {
                                             .selected_text(match previous {
                                                 1 => "Acabado paralelo - TEST",
                                                 2 => "Desbaste Z - experimental",
+                                                3 => "Desbaste adaptativo",
                                                 _ => "Sin seleccionar",
                                             })
                                             .show_ui(ui, |ui| {
                                                 ui.selectable_value(&mut selected, 0, "Sin seleccionar");
                                                 ui.selectable_value(&mut selected, 1, "Acabado paralelo - TEST");
                                                 ui.selectable_value(&mut selected, 2, "Desbaste Z - experimental");
+                                                ui.selectable_value(&mut selected, 3, "Desbaste adaptativo");
                                             });
                                         ui.label("");
                                         ui.end_row();
@@ -605,6 +620,9 @@ impl OperationEditor {
                                         ui, p, units, running, cam.geometry_step_mm(), project.clearance_mm,
                                     ),
                                     OperationKind::RoughZ(p) => rough_z_editor::show_strategy_fields(
+                                        ui, p, draft.conditions, units, running, project.clearance_mm,
+                                    ),
+                                    OperationKind::Adaptive(p) => adaptive_editor::show_strategy_fields(
                                         ui, p, draft.conditions, units, running, project.clearance_mm,
                                     ),
                                     OperationKind::Placeholder => {
@@ -665,6 +683,9 @@ impl OperationEditor {
                     ),
                     OperationKind::RoughZ(_) => {
                         ui.small("Desbaste Z experimental: exportacion NC deshabilitada.");
+                    }
+                    OperationKind::Adaptive(_) => {
+                        ui.small("Desbaste adaptativo experimental: exportacion NC deshabilitada.");
                     }
                     OperationKind::Placeholder => {
                         if validation.is_ok() {

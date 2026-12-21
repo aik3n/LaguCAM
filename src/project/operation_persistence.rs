@@ -4,7 +4,8 @@ use super::operations::{
     AreaXY, AreaZ, Operation, OperationArea, OperationKind, OperationStatus, nc_tool_number_valid,
 };
 use crate::strategies::{
-    parallel::params::SavedParallelParameters, rough_z_params::RoughZParameters,
+    adaptive_params::AdaptiveParameters, parallel::params::SavedParallelParameters,
+    rough_z_params::RoughZParameters,
 };
 use crate::tools::model::{ToolId, validate_tool_id};
 use cam_libre_visor::cam_contract::CuttingConditions;
@@ -61,6 +62,8 @@ pub struct SavedOperation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_test: Option<SavedParallelParameters>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<SavedAdaptiveParameters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rough_z_layered: Option<SavedRoughZParameters>,
 }
 
@@ -91,19 +94,54 @@ impl SavedRoughZParameters {
     }
 }
 
+/// Nuevo tipo de disco v3, distinto de las estrategias retiradas.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedAdaptiveParameters {
+    pub parameters: AdaptiveParameters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutting_feed_mm_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_rpm: Option<f64>,
+}
+
+impl SavedAdaptiveParameters {
+    fn from_parts(parameters: AdaptiveParameters, conditions: CuttingConditions) -> Self {
+        Self {
+            parameters,
+            cutting_feed_mm_min: conditions.feed_mm_min,
+            spindle_rpm: conditions.spindle_rpm,
+        }
+    }
+    fn conditions(self) -> CuttingConditions {
+        CuttingConditions {
+            feed_mm_min: self.cutting_feed_mm_min,
+            spindle_rpm: self.spindle_rpm,
+        }
+    }
+}
+
 impl SavedOperation {
     pub(super) fn capture(op: &Operation) -> Self {
-        let (kind, parallel_test, rough_z_layered) = match &op.kind {
-            OperationKind::Placeholder => ("placeholder", None, None),
+        let (kind, parallel_test, rough_z_layered, adaptive) = match &op.kind {
+            OperationKind::Placeholder => ("placeholder", None, None, None),
             OperationKind::ParallelTest(params) => (
                 "parallel_test",
                 Some(SavedParallelParameters::from_parts(*params, op.conditions)),
+                None,
                 None,
             ),
             OperationKind::RoughZ(params) => (
                 "rough_z_layered",
                 None,
                 Some(SavedRoughZParameters::from_parts(*params, op.conditions)),
+                None,
+            ),
+            OperationKind::Adaptive(params) => (
+                "adaptive",
+                None,
+                None,
+                Some(SavedAdaptiveParameters::from_parts(*params, op.conditions)),
             ),
         };
         let status = if matches!(&op.kind, OperationKind::Placeholder) {
@@ -131,11 +169,22 @@ impl SavedOperation {
             toolpath_id: op.toolpath_id,
             parallel_test,
             rough_z_layered,
+            adaptive,
         }
     }
 
     // No deducir la estrategia por la mera presencia de un bloque de parametros.
     fn decoded_kind(&self) -> Result<OperationKind, String> {
+        if let Some(a) = self.adaptive {
+            return if self.kind == "adaptive"
+                && self.parallel_test.is_none()
+                && self.rough_z_layered.is_none()
+            {
+                Ok(OperationKind::Adaptive(a.parameters))
+            } else {
+                Err("Bloques de estrategia incompatibles".into())
+            };
+        }
         match (self.kind.as_str(), self.parallel_test, self.rough_z_layered) {
             ("placeholder", None, None) => Ok(OperationKind::Placeholder),
             ("parallel_test", Some(params), None) => {
@@ -178,6 +227,9 @@ impl SavedOperation {
     }
 
     fn decoded_conditions(&self) -> CuttingConditions {
+        if let Some(a) = self.adaptive {
+            return a.conditions();
+        }
         if let Some(saved) = self.rough_z_layered {
             return saved.conditions();
         }
@@ -248,6 +300,43 @@ impl SavedOperation {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn adaptive_registration_roundtrip_preserves_config_and_resets_status() {
+        use crate::strategies::adaptive_params::AdaptiveEntry;
+        let mut ops = crate::project::operations::Operations::default();
+        let i = ops.add_new().unwrap();
+        let op = &mut ops.items[i];
+        op.kind = OperationKind::Adaptive(AdaptiveParameters {
+            entry: AdaptiveEntry::Helix {
+                radius_mm: 2.0,
+                max_drop_per_turn_mm: 0.5,
+            },
+            ..Default::default()
+        });
+        op.conditions = CuttingConditions {
+            feed_mm_min: Some(1700.0),
+            spindle_rpm: None,
+        };
+        op.active = false;
+        op.visible = false;
+        op.status = OperationStatus::Ready;
+        let saved = SavedOperation::capture(op);
+        let wire = serde_json::to_value(&saved).unwrap();
+        assert_eq!(wire["kind"], "adaptive");
+        assert!(wire.get("parallel_test").is_none());
+        assert_eq!(wire["status"], "not_calculated");
+        let decoded: SavedOperation = serde_json::from_value(wire).unwrap();
+        decoded
+            .validate(crate::project::DEFAULT_CLEARANCE_MM)
+            .unwrap();
+        let restored = decoded.restore().unwrap();
+        assert_eq!(restored.kind, op.kind);
+        assert_eq!(restored.conditions, op.conditions);
+        assert_eq!(restored.area, op.area);
+        assert!(!restored.active && !restored.visible);
+        assert_eq!(restored.status, OperationStatus::NotCalculated);
+    }
 
     #[test]
     fn rough_z_registration_roundtrip_preserves_config_and_resets_status() {

@@ -54,6 +54,9 @@ const MIN_ENGINE_BYTES: usize = 32 * MIB;
 
 #[derive(Debug)]
 pub(crate) struct RoughZResultDetails {
+    pub(crate) unresolved_mm2: f64,
+    pub(crate) incomplete: bool,
+    pub(crate) pending_access: Option<(usize, f64)>,
     pub(crate) levels: usize,
     pub(crate) main_passes: usize,
     pub(crate) complements: usize,
@@ -307,7 +310,21 @@ fn finish(
     let (linked, validation) = convert_layered_plan(&plan, floor_z, clearance_z, cancel)?;
     // Solo diagnosticos pequenos; no publicar la rejilla nominal de material ni
     // una segunda copia de la trayectoria. El simulador recibe NC interpretado.
+    use super::rough_z_geometry::multilevel::LayerStatus;
     let details = RoughZResultDetails {
+        pending_access: match plan.status {
+            LayerStatus::AccessResidual { first_z, pending } => Some((pending, first_z)),
+            _ => None,
+        },
+        unresolved_mm2: plan
+            .layers
+            .iter()
+            .map(|l| l.residual.unresolved_estimate_mm2)
+            .sum(),
+        incomplete: matches!(
+            plan.status,
+            LayerStatus::Incomplete | LayerStatus::AccessResidual { .. }
+        ),
         levels: plan.layers.len(),
         main_passes: plan.layers.iter().map(|l| l.main_passes).sum(),
         complements: plan.layers.iter().map(|l| l.complements).sum(),

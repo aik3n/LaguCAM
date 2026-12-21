@@ -17,6 +17,19 @@ pub(super) struct GridDomain {
 }
 
 impl GridDomain {
+    pub(super) fn free_transfer(
+        &self,
+        a: XY,
+        b: XY,
+        r: f64,
+        allowance: f64,
+        z: f64,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        let protection = Protection::new(self.source.grid(), z - allowance)?;
+        let (blocked, _) = protection.segment_blocked(a, b, r + allowance, self.limits, cancel)?;
+        Ok(!blocked)
+    }
     fn new(
         source: Arc<GridSource>,
         cutoff_z: f64,
@@ -222,15 +235,29 @@ pub(crate) fn plan_grid(
         chains: Vec::new(),
     };
     let mut previous = top;
-    let mut context = PlanarExecution {
-        scale: inputs
-            .stock
-            .min
-            .into_iter()
-            .chain(inputs.stock.max)
-            .map(f64::abs)
-            .fold(1.0, f64::max),
-    };
+    let mut context = Heights::new(
+        inputs,
+        p.material.cell_mm,
+        limits.material.max_cells,
+        cancel,
+    )?;
+    // Presupuesto por grafo. Cada fila visita las columnas de la banda
+    // protegida del disco. La resolución del material no es la del modelo.
+    let mut limits = limits;
+    let dims = source.grid().dimensions();
+    let band = (2.0 * rough / source.grid().step()).ceil() as usize;
+    let per_row = dims[0]
+        .max(dims[1])
+        .checked_mul(band.saturating_add(6))
+        .ok_or("Banda Z-grid fuera de rango")?;
+    let visits = per_row
+        .checked_mul(limits.passes.max_rows)
+        .ok_or("Presupuesto de filas Z-grid fuera de rango")?;
+    limits.passes.max_queries = limits
+        .passes
+        .max_queries
+        .checked_add(visits)
+        .ok_or("Presupuesto Z-grid fuera de rango")?;
     let mut budget = Budget {
         cells: 0,
         queries: 0,
@@ -245,6 +272,9 @@ pub(crate) fn plan_grid(
         cap: limits.max_moves,
     };
     let mut records = Vec::new();
+    use entries::{DeferredReason, EntryFallback};
+    let mut first_missing = None;
+    let mut pending = 0;
     let mut status = LayerStatus::ReachedFloor;
     for (i, &z) in targets.iter().enumerate() {
         check_cancel(cancel)?;
@@ -304,12 +334,25 @@ pub(crate) fn plan_grid(
             cancel,
         )?;
         let planning_s = level_started.elapsed().as_secs_f64();
-        if plan.main.deferred.len() != 0 || plan.counts.entry_not_found != 0 {
-            return Err(format!(
-                "Plan Z-grid bloqueado en Z={z}: pasadas pendientes={}, entradas fallidas={}",
-                plan.main.deferred.len(),
-                plan.counts.entry_not_found
-            ));
+        if !plan.main.deferred.is_empty() || plan.counts.entry_not_found != 0 {
+            if matches!(
+                p.entries.fallback,
+                EntryFallback::Ramp { .. } | EntryFallback::Helix { .. }
+            ) && plan
+                .main
+                .deferred
+                .iter()
+                .all(|d| d.reason == DeferredReason::EntryNotFound)
+            {
+                first_missing.get_or_insert(z);
+                pending += plan.main.deferred.len() + plan.counts.entry_not_found;
+            } else {
+                return Err(format!(
+                    "Plan Z-grid bloqueado en Z={z}: pasadas pendientes={}, entradas fallidas={}",
+                    plan.main.deferred.len(),
+                    plan.counts.entry_not_found
+                ));
+            }
         }
         if plan.residual.unresolved_estimate_mm2 > 0.0
             || (p.complements.contour && plan.residual.reserve_band_estimate_mm2 > 0.0)
@@ -377,6 +420,31 @@ pub(crate) fn plan_grid(
             last.moves.end = out.moves.len();
         }
     }
+    if let Some(first_z) = first_missing {
+        if out.moves.is_empty() {
+            return Err(format!(
+                "Sin acceso en Z={first_z:.3}. Revise las dimensiones de entrada"
+            ));
+        }
+        drop(context);
+        let mut sample = Heights::new(
+            inputs,
+            p.material.cell_mm,
+            limits.material.max_cells,
+            cancel,
+        )?;
+        check_residual(
+            &mut sample,
+            &records,
+            &out.moves,
+            tool,
+            p.entries.max_axial_mm,
+            first_z,
+            &mut budget,
+            cancel,
+        )?;
+        status = LayerStatus::AccessResidual { first_z, pending };
+    }
     check_cancel(cancel)?;
     source.check_source()?;
     trace_line(format_args!(
@@ -396,7 +464,58 @@ pub(crate) fn plan_grid(
         upper_z_mm: Vec::new(),
         raised_transfers: out.raised,
         global_transfers: out.global,
-        height_cell_visits: 0,
+        height_cell_visits: budget.cells,
         transfer_queries: budget.queries,
     })
+}
+
+// Reproducir el barrido nominal en centros de celda, sin borrar huecos
+// entre niveles. No sustituye a la comprobacion geometrica de traslados.
+fn check_residual(
+    stock: &mut Heights,
+    layers: &[LayerRecord],
+    moves: &[LayerMove],
+    r: f64,
+    max_depth: f64,
+    first_z: f64,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    for layer in layers {
+        for m in &moves[layer.moves.clone()] {
+            check_cancel(cancel)?;
+            if !matches!(m.kind, MoveKind::Cut | MoveKind::Entry) {
+                continue;
+            }
+            let z = m.to_mm[2];
+            let a = xy(m.from_mm);
+            let b = xy(m.to_mm);
+            let c = Capsule::new(a, b, r, stock.scale)?;
+            let (lo, hi) = stock.range(a, b, r);
+            for y in lo[1]..=hi[1] {
+                for x in lo[0]..=hi[0] {
+                    budget.cell(cancel)?;
+                    let k = y * stock.dims[0] + x;
+                    if stock.values[k] <= z {
+                        continue;
+                    }
+                    let (l, h) = stock.bounds(x, y);
+                    let q = [(l[0] + h[0]) * 0.5, (l[1] + h[1]) * 0.5];
+                    if c.distance(q)? > r {
+                        continue;
+                    }
+                    if layer.z_mm < first_z && stock.values[k] - z > max_depth + 1e-8 {
+                        return Err(format!(
+                            "Material pendiente tras Z={first_z:.3}: profundidad axial excesiva en Z={z:.3} en {q:?}"
+                        ));
+                    }
+                    // En descenso solo se atribuye la cota final al disco de llegada.
+                    if m.from_mm[2] == z || (q[0] - b[0]).hypot(q[1] - b[1]) <= r {
+                        stock.values[k] = z;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

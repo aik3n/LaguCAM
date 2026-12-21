@@ -1547,6 +1547,7 @@ impl NcPlaybackUi {
                         op.kind,
                         crate::project::operations::OperationKind::ParallelTest(_)
                             | crate::project::operations::OperationKind::RoughZ(_)
+                            | crate::project::operations::OperationKind::Adaptive(_)
                     )
                 }) =>
             {
