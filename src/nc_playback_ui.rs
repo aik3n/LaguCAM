@@ -125,6 +125,71 @@ fn material_cache_keys(
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_VISIBLE_SEGMENTS: usize = 12_000;
+// Presupuesto grafico: como maximo 16384 movimientos NC por frame de estela.
+const MAX_TRAIL_SEGMENTS: usize = crate::sparse_runtime::PLAYBACK_CUT_WINDOW_MOVES;
+
+struct TrailSegment {
+    from: [f64; 3],
+    to: [f64; 3],
+    index: usize,
+    kind: NcMotionKind,
+}
+
+// La retirada de material tiene prioridad sobre el tipo de movimiento.
+fn trail_color(
+    settings: crate::options::TrailSettings,
+    kind: NcMotionKind,
+    removed: Option<bool>,
+) -> [f32; 3] {
+    let rgb = |value: [u8; 3]| value.map(|v| f32::from(v) / 255.0);
+    match (kind, removed) {
+        (_, Some(true)) => rgb(settings.material_rgb),
+        (NcMotionKind::Rapid, Some(false)) => rgb(settings.rapid_rgb),
+        (NcMotionKind::LinearFeed, Some(false)) => rgb(settings.feed_rgb),
+        (_, None) => [0.6, 0.6, 0.6],
+    }
+}
+
+// La estela es una vista efimera del NC ya interpretado, no un historial del
+// render ni un nuevo estado de simulacion. Retroceder no deja trazos futuros.
+fn trail_segments(
+    moves: &DisplayPath,
+    cursor: f64,
+    horizon: f64,
+) -> Vec<TrailSegment> {
+    if !cursor.is_finite() || !horizon.is_finite() || horizon <= 0.0 {
+        return Vec::new();
+    }
+    let cursor = cursor.clamp(0.0, moves.len() as f64);
+    let end = cursor.ceil() as usize;
+    let first = end.saturating_sub(MAX_TRAIL_SEGMENTS);
+    let mut segments = Vec::new();
+    let mut age = 0.0_f64;
+    for i in (first..end).rev() {
+        let Some(item) = moves.get(i) else { break };
+        let motion = item.motion;
+        let delta: [f64; 3] = std::array::from_fn(|axis| {
+            motion.to_work_mm[axis] - motion.from_work_mm[axis]
+        });
+        let measure = delta[0].hypot(delta[1]).hypot(delta[2]);
+        if !measure.is_finite() || measure <= 0.0 {
+            continue;
+        }
+        let hi = (cursor - i as f64).clamp(0.0, 1.0);
+        let used = (hi * measure).min(horizon - age);
+        if used <= 0.0 { break; }
+        let lo = (hi - used / measure).max(0.0);
+        let at = |t: f64| -> [f64; 3] {
+            std::array::from_fn(|axis| motion.from_work_mm[axis] + delta[axis] * t)
+        };
+        segments.push(TrailSegment { from: at(lo), to: at(hi), index: i, kind: motion.kind });
+        age += used;
+        if age >= horizon { break; }
+    }
+    // Corte neto en el horizonte o en el limite de segmentos.
+    segments.reverse();
+    segments
+}
 /// Velocidad nominal de referencia para G0; NO describe la maquina real.
 const RAPID_ESTIMATE_MM_MIN: f64 = 6_000.0;
 
@@ -3441,6 +3506,7 @@ impl NcPlaybackUi {
         distance: f32,
         pan: glam::Vec3,
         projection: Projection,
+        trail_settings: crate::options::TrailSettings,
     ) {
         if !self.open
             || !self.projection_current(project)
@@ -3512,19 +3578,37 @@ impl NcPlaybackUi {
             .or(dense_scene)
             .or_else(|| crate::nc_scene_gl::Scene::from_stock(project))
         {
+            let visual_cursor = self.material.visual_cursor(self.playhead);
             let tip = position_at(
                 pb.moves
                     .first()
                     .map_or_else(|| pb.source.initial_work_mm(), |m| m.motion.from_work_mm),
                 &pb.moves,
-                self.material.visual_cursor(self.playhead),
+                visual_cursor,
             );
             if self.show_cutter
                 && let Some(tool) = self.displayed_tool()
             {
                 scene.append_tool(project, tool, tip);
             }
-            if self.visible {
+            let trail_active = self.compact_generated && self.compact_progressive
+                && trail_settings.enabled;
+            if trail_active && self.material.progressive_ready() {
+                for segment in trail_segments(&pb.moves, visual_cursor, trail_settings.distance_mm) {
+                    let a = project.origin.work_to_model(stock, &model.bounds, segment.from);
+                    let b = project.origin.work_to_model(stock, &model.bounds, segment.to);
+                    if let (Ok(a), Ok(b)) = (a, b) {
+                        let color = trail_color(
+                            trail_settings,
+                            segment.kind,
+                            self.material.playback_removed(segment.index),
+                        );
+                        scene.add_trail_line(project, a, b, color, [1.0; 2]);
+                    }
+                }
+            }
+            // No superponer la trayectoria completa a la ventana de estela.
+            if self.visible && !trail_active {
                 let stride = pb.moves.len().div_ceil(MAX_VISIBLE_SEGMENTS).max(1);
                 if let (Some(model), Some(stock)) = (&project.model, &project.stock) {
                     for item in pb.moves.iter().step_by(stride) {
@@ -4094,6 +4178,66 @@ mod tests {
             position_at(trace.initial.position_work_mm, &list, 2.0),
             [10.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn trail_clips_distance_and_confirmed_cursor() {
+        let moves = motion_list(&simple()).unwrap();
+        let trail = trail_segments(&moves, 1.5, 5.0);
+        assert_eq!(trail.len(), 2);
+        assert_eq!(trail[0].index, 0);
+        assert_eq!(trail[1].index, 1);
+        assert_eq!(trail[0].kind, NcMotionKind::Rapid);
+        assert_eq!(trail[1].kind, NcMotionKind::LinearFeed);
+        assert_eq!(trail[0].from, [7.5, 0.0, 5.0]);
+        assert_eq!(trail[1].to, [10.0, 0.0, 2.5]);
+        assert_eq!(trail[0].to, trail[1].from);
+        assert!(trail_segments(&moves, 0.0, 5.0).is_empty());
+        assert!(trail_segments(&moves, 1.5, 0.0).is_empty());
+        let rewound = trail_segments(&moves, 0.5, 5.0);
+        assert_eq!(rewound.last().unwrap().to, [5.0, 0.0, 5.0]);
+    }
+
+    #[test]
+    fn trail_color_material_has_priority_over_rapid() {
+        let settings = crate::options::TrailSettings::default();
+        assert_eq!(trail_color(settings, NcMotionKind::Rapid, Some(true)), [1.0, 0.0, 1.0]);
+        assert_eq!(trail_color(settings, NcMotionKind::Rapid, Some(false)), [1.0, 0.0, 0.0]);
+        assert_eq!(trail_color(settings, NcMotionKind::Rapid, None), [0.6, 0.6, 0.6]);
+        assert_eq!(trail_color(settings, NcMotionKind::LinearFeed, Some(true)), [1.0, 0.0, 1.0]);
+        assert_eq!(trail_color(settings, NcMotionKind::LinearFeed, Some(false)), [0.0, 1.0, 0.0]);
+        assert_eq!(trail_color(settings, NcMotionKind::LinearFeed, None), [0.6, 0.6, 0.6]);
+    }
+
+    #[test]
+    fn trail_color_uses_configured_rgb_and_preserves_priority() {
+        let settings = crate::options::TrailSettings {
+            material_rgb: [255, 255, 0],
+            rapid_rgb: [0, 0, 255],
+            feed_rgb: [0, 255, 255],
+            ..Default::default()
+        };
+        assert_eq!(trail_color(settings, NcMotionKind::Rapid, Some(true)), [1.0, 1.0, 0.0]);
+        assert_eq!(trail_color(settings, NcMotionKind::LinearFeed, Some(true)), [1.0, 1.0, 0.0]);
+        assert_eq!(trail_color(settings, NcMotionKind::Rapid, Some(false)), [0.0, 0.0, 1.0]);
+        assert_eq!(trail_color(settings, NcMotionKind::LinearFeed, Some(false)), [0.0, 1.0, 1.0]);
+        assert_eq!(trail_color(settings, NcMotionKind::Rapid, None), [0.6, 0.6, 0.6]);
+    }
+
+    #[test]
+    fn trail_budget_is_bounded_and_clips_at_truncation() {
+        let count = MAX_TRAIL_SEGMENTS + 10;
+        let moves = DisplayPath {
+            initial_work_mm: [0.0; 3],
+            points: SharedSlice::new((1..=count).map(|i| StoredDisplayMotion {
+                to_work_mm: [i as f64, 0.0, 0.0], feed_mm_min: 60.0, line: 1,
+            }).collect()),
+        };
+        let trail = trail_segments(&moves, count as f64, count as f64);
+        assert_eq!(trail.len(), MAX_TRAIL_SEGMENTS);
+        assert_eq!(trail[0].from, [10.0, 0.0, 0.0]);
+        assert_eq!(trail.last().unwrap().to, [count as f64, 0.0, 0.0]);
+        assert!(trail.windows(2).all(|pair| pair[0].to == pair[1].from));
     }
 
     #[test]

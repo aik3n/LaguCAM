@@ -185,6 +185,47 @@ impl GizmoSnap {
     }
 }
 
+/// Preferencias visuales de reproduccion NC, independientes de los proyectos.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct TrailSettings {
+    pub(crate) enabled: bool,
+    pub(crate) distance_mm: f64,
+    pub(crate) material_rgb: [u8; 3],
+    pub(crate) rapid_rgb: [u8; 3],
+    pub(crate) feed_rgb: [u8; 3],
+}
+
+impl Default for TrailSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            distance_mm: 100.0,
+            material_rgb: [255, 0, 255],
+            rapid_rgb: [255, 0, 0],
+            feed_rgb: [0, 255, 0],
+        }
+    }
+}
+
+impl TrailSettings {
+    fn normalize(&mut self) {
+        if !(1.0..=2000.0).contains(&self.distance_mm) {
+            self.distance_mm = Self::default().distance_mm;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OptionsTab {
+    #[default]
+    General,
+    Viewer,
+    Cam,
+    Simulation,
+    Nc,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
@@ -199,6 +240,7 @@ struct Settings {
     show_planner_links: bool,
     show_cam_report: bool,
     nc_output_dir: Option<PathBuf>,
+    trail: TrailSettings,
 }
 
 impl Default for Settings {
@@ -215,6 +257,7 @@ impl Default for Settings {
             show_planner_links: true,
             show_cam_report: false,
             nc_output_dir: None,
+            trail: TrailSettings::default(),
         }
     }
 }
@@ -223,6 +266,7 @@ pub struct Options {
     pub open: bool,
     path: Option<PathBuf>,
     settings: Settings,
+    tab: OptionsTab,
     error: Option<String>,
 }
 
@@ -251,6 +295,7 @@ impl Options {
                 Err(e) => error = Some(format!("No se pueden leer las preferencias: {e}")),
             }
         }
+        settings.trail.normalize();
         apply_theme(ctx, settings.theme);
         crate::work_units::publish(ctx, settings.work_units);
         crate::local_nc_files::publish_output(ctx, settings.nc_output_dir.clone());
@@ -258,6 +303,7 @@ impl Options {
             open: false,
             path,
             settings,
+            tab: OptionsTab::default(),
             error,
         }
     }
@@ -306,6 +352,50 @@ impl Options {
         self.settings.memory
     }
 
+    pub(crate) fn trail_settings(&self) -> TrailSettings {
+        self.settings.trail
+    }
+
+    fn show_simulation(&mut self, ui: &mut egui::Ui) {
+        let mut trail = self.settings.trail;
+        ui.heading("Estela de herramienta");
+        ui.checkbox(&mut trail.enabled, "Mostrar estela");
+        ui.add_enabled_ui(trail.enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Longitud del recorrido");
+                let units = self.settings.work_units;
+                units.drag_mm(ui, &mut trail.distance_mm, 1.0, Some((1.0, 2000.0)))
+                    .on_hover_text("Distancia recorrida en XYZ");
+                ui.label(units.symbol());
+            });
+        });
+        ui.separator();
+        ui.heading("Colores");
+        egui::Grid::new("simulation_trail_colors").show(ui, |ui| {
+            ui.label("Retirada de material");
+            ui.color_edit_button_srgb(&mut trail.material_rgb);
+            ui.end_row();
+            ui.label("Movimiento rápido G0");
+            ui.color_edit_button_srgb(&mut trail.rapid_rgb);
+            ui.end_row();
+            ui.label("Avance en vacío G1");
+            ui.color_edit_button_srgb(&mut trail.feed_rgb);
+            ui.end_row();
+        });
+        if ui.button("Restablecer colores").clicked() {
+            let defaults = TrailSettings::default();
+            trail.material_rgb = defaults.material_rgb;
+            trail.rapid_rgb = defaults.rapid_rgb;
+            trail.feed_rgb = defaults.feed_rgb;
+        }
+        trail.normalize();
+        if trail != self.settings.trail {
+            self.settings.trail = trail;
+            self.save();
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, geometry_editable: bool) {
         if !self.open {
             return;
@@ -313,11 +403,30 @@ impl Options {
         let mut open = self.open;
         egui::Window::new("Opciones de LaguCAM")
             .open(&mut open)
-            .default_width(420.0)
-            .min_width(340.0)
+            .default_size([480.0, 440.0])
+            .min_size([340.0, 240.0])
             .resizable(true)
             .collapsible(false)
             .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (tab, label) in [
+                        (OptionsTab::General, "General"),
+                        (OptionsTab::Viewer, "Visor 3D"),
+                        (OptionsTab::Cam, "CAM"),
+                        (OptionsTab::Simulation, "Simulación"),
+                        (OptionsTab::Nc, "NC"),
+                    ] {
+                        ui.selectable_value(&mut self.tab, tab, label);
+                    }
+                });
+                ui.separator();
+                // El area visible ocupa el espacio elegido por el usuario.
+                // Ninguna pestana impone sus dimensiones a la ventana.
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                match self.tab {
+                OptionsTab::General => {
                 ui.heading("Apariencia");
                 ui.separator();
                 ui.label("Tema de la interfaz");
@@ -348,11 +457,11 @@ impl Options {
                 }
                 ui.small("El visor 3D conserva su fondo azul.");
                 ui.separator();
-                ui.heading("Calculo CAM");
-                if ui.checkbox(&mut self.settings.show_cam_report, "Mostrar resumen al finalizar el calculo CAM").changed() {
-                    self.save();
+                ui.label("Configuración portable");
+                if let Some(path) = self.path.as_ref() { ui.monospace(path.display().to_string()); }
+                ui.small("Configuración local: fuera de target en desarrollo; junto al ejecutable en distribución.");
                 }
-                ui.separator();
+                OptionsTab::Viewer => {
                 ui.heading("Visor 3D");
                 if ui.checkbox(&mut self.settings.show_grid, "Mostrar rejilla XY")
                     .on_hover_text("Rejilla adaptativa en Z=0 del modelo, independiente del origen CNC.")
@@ -385,6 +494,12 @@ impl Options {
                         ctx.request_repaint();
                     }
                 }).response.on_hover_text("Ajusta la posición relativa al bruto o la dimensión durante el arrastre. La edición numérica es libre.");
+                }
+                OptionsTab::Cam => {
+                ui.heading("Calculo CAM");
+                if ui.checkbox(&mut self.settings.show_cam_report, "Mostrar resumen al finalizar el calculo CAM").changed() {
+                    self.save();
+                }
                 ui.separator();
                 ui.heading("Motor CAM");
                 let mut geometry = self.settings.geometry;
@@ -445,7 +560,9 @@ impl Options {
                         Err(error) => self.error = Some(error),
                     }
                 }
-                ui.separator();
+                }
+                OptionsTab::Simulation => self.show_simulation(ui),
+                OptionsTab::Nc => {
                 ui.heading("Archivos NC");
                 let mut custom = self.settings.nc_output_dir.is_some();
                 ui.radio_value(&mut custom, false, "Carpeta de LaguCAM (portable)");
@@ -473,13 +590,13 @@ impl Options {
                     Ok(path) => { ui.small(format!("Ubicacion: {}", crate::local_nc_files::directory_label(ctx, &path))).on_hover_text(crate::local_nc_files::absolute_label(&path)); }
                     Err(error) => { ui.colored_label(ui.visuals().error_fg_color, error); }
                 }
-                ui.separator();
-                ui.label("Configuración portable");
-                if let Some(path) = self.path.as_ref() { ui.monospace(path.display().to_string()); }
-                ui.small("Configuración local: fuera de target en desarrollo; junto al ejecutable en distribución.");
+                }
+                }
                 if let Some(error) = &self.error {
+                    ui.separator();
                     ui.colored_label(ui.visuals().error_fg_color, error.as_str());
                 }
+                }); // contenido de la pestaña y errores
             });
         self.open = open;
     }
@@ -560,6 +677,33 @@ fn apply_theme(ctx: &egui::Context, theme: Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trail_settings_legacy_and_roundtrip() {
+        let mut settings: Settings = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(settings.trail, TrailSettings::default());
+        settings.trail = TrailSettings {
+            enabled: false,
+            distance_mm: 254.0,
+            material_rgb: [10, 20, 30],
+            rapid_rgb: [40, 50, 60],
+            feed_rgb: [70, 80, 90],
+        };
+        let restored: Settings = serde_json::from_slice(
+            &serde_json::to_vec(&settings).unwrap(),
+        ).unwrap();
+        assert_eq!(restored.trail, settings.trail);
+        assert_eq!(restored.version, 1);
+        let partial: TrailSettings = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(!partial.enabled);
+        assert_eq!(partial.material_rgb, [255, 0, 255]);
+        for invalid in [0.0, 2001.0, f64::NAN, f64::INFINITY] {
+            settings.trail.distance_mm = invalid;
+            settings.trail.normalize();
+            assert_eq!(settings.trail.distance_mm, 100.0);
+            assert_eq!(settings.trail.material_rgb, [10, 20, 30]);
+        }
+    }
 
     #[test]
     fn memory_modes_and_settings_roundtrip() {
@@ -686,6 +830,7 @@ mod tests {
                 show_planner_links: true,
                 show_cam_report: false,
                 nc_output_dir: None,
+                trail: TrailSettings::default(),
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();
@@ -788,6 +933,7 @@ mod tests {
                 show_planner_links: true,
                 show_cam_report: false,
                 nc_output_dir: None,
+                trail: TrailSettings::default(),
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();

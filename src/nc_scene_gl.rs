@@ -14,6 +14,8 @@ use std::sync::Arc;
 const MAX_RENDER_NODES: usize = 256;
 const CIRCLE_STEPS: usize = 32;
 const STRIDE: usize = 6; // posicion normalizada XYZ + color RGB
+const TRAIL_STRIDE: usize = 7; // XYZ + RGBA; no cambia el formato de material
+const TRAIL_WIDTH_PX: f32 = 5.0; // ancho total en pixeles fisicos
 
 /// No contiene punteros GPU: se prepara fuera del callback OpenGL.
 #[derive(Default)]
@@ -21,6 +23,7 @@ pub struct Scene {
     solid: Vec<f32>,
     tool: Vec<f32>,
     lines: Vec<f32>,
+    trail: Vec<f32>,
     sparse_surface: Option<Arc<Surface>>,
     deviation: Option<Arc<DeviationOverlay>>,
 }
@@ -362,6 +365,16 @@ impl Scene {
         }
     }
 
+    pub fn add_trail_line(&mut self, project: &Project, from: [f64; 3], to: [f64; 3], color: [f32; 3], alpha: [f32; 2]) {
+        let Some(model) = &project.model else { return; };
+        let (Some(a), Some(b)) = (model.visual_point(from), model.visual_point(to)) else { return; };
+        for (v, opacity) in [a, b].into_iter().zip(alpha) {
+            self.trail.extend_from_slice(&v.to_array());
+            self.trail.extend_from_slice(&color);
+            self.trail.push(opacity);
+        }
+    }
+
     pub fn add_line(&mut self, project: &Project, from: [f64; 3], to: [f64; 3], color: [f32; 3]) {
         let Some(model) = &project.model else {
             return;
@@ -381,6 +394,7 @@ pub struct Renderer {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     u_mvp: glow::UniformLocation,
+    u_trail_half_ndc: glow::UniformLocation,
     sparse_gpu: Option<Result<GpuSurface, String>>,
 }
 
@@ -399,18 +413,80 @@ impl Renderer {
                 vs,
                 r#"#version 330 core
 layout(location=0) in vec3 position;
-layout(location=1) in vec3 color;
+layout(location=1) in vec4 color;
+layout(location=2) in vec3 trail_end;
+layout(location=3) in vec4 trail_end_color;
 uniform mat4 u_mvp;
-out vec3 v_color;
-void main(){ gl_Position=u_mvp*vec4(position,1.0); v_color=color; }
+// Cero para la escena opaca; ancho total / viewport para la estela instanciada.
+uniform vec2 u_trail_half_ndc;
+out vec4 v_color;
+
+// Recorte homogeneo antes de dividir por W (incluye cruces del plano cercano).
+bool clip_segment(inout vec4 a, inout vec4 b, inout float aa, inout float ab,
+                  float da, float db) {
+    if (da < 0.0 && db < 0.0) return false;
+    if (da < 0.0) {
+        float t = da / (da - db);
+        a = mix(a, b, t);
+        aa = mix(aa, ab, t);
+    } else if (db < 0.0) {
+        float t = da / (da - db);
+        b = mix(a, b, t);
+        ab = mix(aa, ab, t);
+    }
+    return true;
+}
+
+void main() {
+    if (u_trail_half_ndc.x <= 0.0) {
+        gl_Position = u_mvp * vec4(position, 1.0);
+        v_color = color;
+        return;
+    }
+    vec4 a = u_mvp * vec4(position, 1.0);
+    vec4 b = u_mvp * vec4(trail_end, 1.0);
+    // Elevar solo la estela en +Z fisico: medio ancho de linea convertido
+    // a unidades normalizadas a la profundidad de cada extremo. En perspectiva
+    // escala con W; en ortografica W=1. La trayectoria NC no se modifica.
+    float projection_x = length(vec3(u_mvp[0].x, u_mvp[1].x, u_mvp[2].x));
+    if (projection_x > 1e-8) {
+        float lift_per_w = u_trail_half_ndc.x / projection_x;
+        vec4 lift_z = u_mvp[2] * lift_per_w;
+        a += lift_z * max(a.w, 0.0);
+        b += lift_z * max(b.w, 0.0);
+    }
+    float aa = color.a;
+    float ab = trail_end_color.a;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_color = vec4(0.0);
+    if (!clip_segment(a, b, aa, ab, a.z + a.w, b.z + b.w)) return;
+    if (!clip_segment(a, b, aa, ab, a.w - a.z, b.w - b.z)) return;
+    if (a.w <= 1e-6 || b.w <= 1e-6) return;
+
+    // Expandir cada segmento a un quad en espacio de pantalla, sin glLineWidth.
+    vec2 delta = (b.xy / b.w - a.xy / a.w) / u_trail_half_ndc;
+    float len = length(delta);
+    vec2 tangent = len > 1e-5 ? delta / len : vec2(1.0, 0.0);
+    vec2 normal = vec2(-tangent.y, tangent.x);
+    bool at_end = gl_VertexID >= 2;
+    float side = (gl_VertexID % 2 == 0) ? -1.0 : 1.0;
+    vec4 p = at_end ? b : a;
+    // Extremos cuadrados: evitan huecos visibles entre movimientos consecutivos.
+    vec2 offset = normal * side + tangent * (at_end ? 1.0 : -1.0);
+    p.xy += offset * u_trail_half_ndc * p.w;
+    gl_Position = p;
+    // El color de cada tramo procede de la retirada de material confirmada.
+    // Ambos extremos tienen el mismo RGB; solo se interpola la opacidad.
+    v_color = vec4(color.rgb, at_end ? ab : aa);
+}
 "#,
             );
             gl.shader_source(
                 fs,
                 r#"#version 330 core
-in vec3 v_color;
+in vec4 v_color;
 out vec4 fragColor;
-void main(){ fragColor=vec4(v_color,1.0); }
+void main(){ fragColor=v_color; }
 "#,
             );
             gl.compile_shader(vs);
@@ -440,6 +516,10 @@ void main(){ fragColor=vec4(v_color,1.0); }
                 gl.delete_program(program);
                 return Err("Simulacion GL: uniform u_mvp ausente".into());
             };
+            let Some(u_trail_half_ndc) = gl.get_uniform_location(program, "u_trail_half_ndc") else {
+                gl.delete_program(program);
+                return Err("Simulacion GL: uniform u_trail_half_ndc ausente".into());
+            };
             let vao = gl
                 .create_vertex_array()
                 .inspect_err(|_| gl.delete_program(program))?;
@@ -460,6 +540,7 @@ void main(){ fragColor=vec4(v_color,1.0); }
                 vao,
                 vbo,
                 u_mvp,
+                u_trail_half_ndc,
                 sparse_gpu: None,
             })
         }
@@ -502,6 +583,7 @@ void main(){ fragColor=vec4(v_color,1.0); }
             gl.disable(glow::BLEND);
             gl.disable(glow::CULL_FACE);
             gl.use_program(Some(self.program));
+            gl.uniform_2_f32(Some(&self.u_trail_half_ndc), 0.0, 0.0);
             gl.uniform_matrix_4_f32_slice(Some(&self.u_mvp), false, &mvp.to_cols_array());
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
@@ -532,6 +614,51 @@ void main(){ fragColor=vec4(v_color,1.0); }
             self.draw(gl, &scene.lines, glow::LINES);
             gl.depth_mask(true);
             self.draw(gl, &scene.tool, glow::TRIANGLES);
+            if !scene.trail.is_empty() {
+                let mut viewport = [0_i32; 4];
+                gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+                if viewport[2] > 0 && viewport[3] > 0 {
+                    // Mismo buffer y datos que antes: un par XYZ/RGBA por instancia.
+                    // La GPU genera cuatro vertices por tramo, con profundidad real.
+                    gl.depth_mask(false);
+                    gl.enable(glow::BLEND);
+                    gl.blend_func_separate(
+                        glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA,
+                        glow::ONE, glow::ONE_MINUS_SRC_ALPHA,
+                    );
+                    gl.uniform_2_f32(
+                        Some(&self.u_trail_half_ndc),
+                        TRAIL_WIDTH_PX / viewport[2] as f32,
+                        TRAIL_WIDTH_PX / viewport[3] as f32,
+                    );
+                    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 56, 0);
+                    gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, 56, 12);
+                    gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, 56, 28);
+                    gl.vertex_attrib_pointer_f32(3, 4, glow::FLOAT, false, 56, 40);
+                    gl.enable_vertex_attrib_array(2);
+                    gl.enable_vertex_attrib_array(3);
+                    for location in 0..4 {
+                        gl.vertex_attrib_divisor(location, 1);
+                    }
+                    gl.buffer_data_u8_slice(
+                        glow::ARRAY_BUFFER, bytemuck::cast_slice(&scene.trail), glow::DYNAMIC_DRAW,
+                    );
+                    gl.draw_arrays_instanced(
+                        glow::TRIANGLE_STRIP, 0, 4,
+                        (scene.trail.len() / (2 * TRAIL_STRIDE)) as i32,
+                    );
+                    // Restablecer el VAO y el modo de escena opaca.
+                    for location in 0..4 {
+                        gl.vertex_attrib_divisor(location, 0);
+                    }
+                    gl.disable_vertex_attrib_array(2);
+                    gl.disable_vertex_attrib_array(3);
+                    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
+                    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
+                    gl.uniform_2_f32(Some(&self.u_trail_half_ndc), 0.0, 0.0);
+                    gl.depth_mask(true);
+                }
+            }
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.use_program(None);

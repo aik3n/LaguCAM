@@ -3,7 +3,8 @@ use crate::simulation_clock::{ClockState, CompactPlaybackClock};
 use cam_libre_visor::{
     material_sim::{CutSegment, MaterialProgram},
     sparse_material::{
-        MaterialRegion, SparseMaterial, ValidatedPlaybackProgram, ValidatedPlaybackSegments,
+        MaterialRegion, PlaybackCutWindow, SparseMaterial, ValidatedPlaybackProgram,
+        ValidatedPlaybackSegments,
     },
 };
 use std::{
@@ -20,6 +21,8 @@ use std::{
 // completed NC segment just to hit the budget; retain exact requested endpoints.
 const BATCH_BUDGET: Duration = Duration::from_millis(25);
 const MAX_BATCH_MOVES: usize = 256;
+// Maximo historial de movimientos confirmados publicado por frame.
+pub(crate) const PLAYBACK_CUT_WINDOW_MOVES: usize = 16_384;
 
 fn batch_target(previous: f64, target: f64, batch: usize) -> f64 {
     if target <= previous {
@@ -41,6 +44,7 @@ fn next_batch(batch: usize, elapsed: Duration) -> usize {
 pub struct MaterialFrame {
     pub cursor: f64,
     pub regions: Vec<MaterialRegion>,
+    pub cut_window: PlaybackCutWindow,
 }
 
 pub struct SparseRuntime {
@@ -55,6 +59,7 @@ pub struct SparseRuntime {
 struct MaterialMailbox {
     cursor: Option<f64>,
     regions: BTreeMap<(usize, usize), MaterialRegion>,
+    cut_window: PlaybackCutWindow,
     error: Option<String>,
     finished: bool,
 }
@@ -64,6 +69,7 @@ impl MaterialMailbox {
         for region in frame.regions {
             self.regions.insert((region.x, region.y), region);
         }
+        self.cut_window = frame.cut_window;
         self.cursor = Some(frame.cursor);
     }
 
@@ -89,6 +95,7 @@ impl MaterialMailbox {
             return Ok(Some(MaterialFrame {
                 cursor,
                 regions: std::mem::take(&mut self.regions).into_values().collect(),
+                cut_window: std::mem::take(&mut self.cut_window),
             }));
         }
         if self.finished {
@@ -229,10 +236,12 @@ impl SparseRuntime {
                                     seek_ms += (after_seek-tick).as_secs_f64()*1000.0;
                                     copy_ms += elapsed.saturating_sub(after_seek-tick).as_secs_f64()*1000.0;
                                 }
+                                let cut_window = field.playback_cut_window(PLAYBACK_CUT_WINDOW_MOVES);
                                 let send_start = Instant::now();
                                 output.lock().unwrap().publish(MaterialFrame {
                                     cursor: target,
                                     regions,
+                                    cut_window,
                                 });
                                 if diagnostics {
                                     wait_ms += send_start.elapsed().as_secs_f64()*1000.0;
@@ -348,11 +357,13 @@ mod tests {
     fn mailbox_merges_absolute_tiles_without_consumption() {
         let mut mailbox = MaterialMailbox::default();
         mailbox.publish(MaterialFrame {
+            cut_window: PlaybackCutWindow::default(),
             cursor: 1.0,
             regions: vec![region(0, 5.0), region(1, 4.0)],
         });
         for i in 2..1000 {
             mailbox.publish(MaterialFrame {
+                cut_window: PlaybackCutWindow::default(),
                 cursor: i as f64,
                 regions: vec![region(0, 3.0)],
             });
@@ -369,10 +380,12 @@ mod tests {
     fn mailbox_preserves_rewind_empty_frames_and_disconnect() {
         let mut mailbox = MaterialMailbox::default();
         mailbox.publish(MaterialFrame {
+            cut_window: PlaybackCutWindow::default(),
             cursor: 2.0,
             regions: vec![region(0, 3.0)],
         });
         mailbox.publish(MaterialFrame {
+            cut_window: PlaybackCutWindow::default(),
             cursor: 0.0,
             regions: vec![region(0, 10.0)],
         });
@@ -380,6 +393,7 @@ mod tests {
         assert_eq!(frame.cursor, 0.0);
         assert_eq!(frame.regions[0].values, vec![10.0]);
         mailbox.publish(MaterialFrame {
+            cut_window: PlaybackCutWindow::default(),
             cursor: 3.0,
             regions: vec![],
         });
@@ -456,6 +470,11 @@ mod tests {
         let frame = runtime.receive().unwrap().unwrap();
         assert_eq!(frame.cursor, 4.0);
         assert!(!frame.regions.is_empty());
+        // Sin consumir frames intermedios, la ventana sigue siendo completa.
+        for i in 0..4 {
+            assert_eq!(frame.cut_window.removed(i), Some(true));
+        }
+        assert_eq!(frame.cut_window.removed(4), None);
         assert!(runtime.receive().unwrap().is_none());
     }
 
@@ -463,16 +482,19 @@ mod tests {
     fn paused_seek_hides_intermediate_frames_and_keeps_latest_tiles() {
         let mut mailbox = MaterialMailbox::default();
         mailbox.publish(MaterialFrame {
+            cut_window: PlaybackCutWindow::default(),
             cursor: 1.0,
             regions: vec![region(0, 5.0), region(1, 4.0)],
         });
         assert!(mailbox.receive_at(Some(4.0)).unwrap().is_none());
         mailbox.publish(MaterialFrame {
+            cut_window: PlaybackCutWindow::default(),
             cursor: 2.0,
             regions: vec![region(0, 3.0)],
         });
         assert!(mailbox.receive_at(Some(3.0)).unwrap().is_none());
         mailbox.publish(MaterialFrame {
+            cut_window: PlaybackCutWindow::default(),
             cursor: 3.0,
             regions: vec![region(1, 2.0)],
         });
@@ -483,6 +505,7 @@ mod tests {
         assert_eq!(frame.regions[1].values, vec![2.0]);
         assert!(mailbox.receive_at(Some(3.0)).unwrap().is_none());
         mailbox.publish(MaterialFrame {
+            cut_window: PlaybackCutWindow::default(),
             cursor: 0.0,
             regions: vec![region(0, 10.0), region(1, 10.0)],
         });

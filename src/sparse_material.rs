@@ -720,6 +720,26 @@ struct Snapshot {
     tiles: TileMap,
 }
 
+/// Ventana de retirada geometrica de material para un cursor NC confirmado.
+/// Cada bit indica si alguna muestra bajo durante el movimiento (o su prefijo).
+/// Los indices son locales al programa/operacion que se esta reproduciendo.
+#[derive(Default)]
+pub struct PlaybackCutWindow {
+    first: usize,
+    end: usize,
+    words: Vec<u64>,
+}
+
+impl PlaybackCutWindow {
+    pub fn removed(&self, index: usize) -> Option<bool> {
+        if !(self.first..self.end).contains(&index) {
+            return None;
+        }
+        let word = self.words[index / 64 - self.first / 64];
+        Some(word & (1_u64 << (index % 64)) != 0)
+    }
+}
+
 pub struct SparseMaterial {
     config: SparseConfig,
     cells: [usize; 2],
@@ -732,6 +752,9 @@ pub struct SparseMaterial {
     cursor: f64,
     replayed_moves: usize,
     operation_mode: bool,
+    // Solo se reserva historial al reproducir NC, nunca al calcular un final.
+    playback_cut_bits: Vec<u64>,
+    playback_move_removed: bool,
 }
 
 /// Material estimated from neutral CAM paths and material simulated from final NC
@@ -1166,6 +1189,8 @@ impl SparseMaterial {
             cursor: 0.0,
             replayed_moves: 0,
             operation_mode: false,
+            playback_cut_bits: Vec::new(),
+            playback_move_removed: false,
         })
     }
 
@@ -2664,6 +2689,8 @@ impl SparseMaterial {
             cursor: 0.0,
             replayed_moves: 0,
             operation_mode: true,
+            playback_cut_bits: Vec::new(),
+            playback_move_removed: false,
         };
         for (index, segment) in segments.segment_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -2857,6 +2884,8 @@ impl SparseMaterial {
         self.playback_base = Some(self.tiles.clone());
         self.operation_mode = false;
         self.replayed_moves = 0;
+        self.playback_cut_bits.clear();
+        self.playback_move_removed = false;
         self.dirty_tiles.extend(self.tiles.keys().copied());
         self.trim_snapshots()?;
         Ok(self)
@@ -3480,6 +3509,7 @@ impl SparseMaterial {
         if z < entry[pixel] {
             Arc::make_mut(entry)[pixel] = z;
             self.dirty_tiles.insert(key);
+            self.playback_move_removed = true;
             true
         } else {
             false
@@ -3539,6 +3569,7 @@ impl SparseMaterial {
 
     fn apply_playback_move(
         &mut self,
+        index: usize,
         segment: &CutSegment,
         start: f64,
         end: f64,
@@ -3548,9 +3579,37 @@ impl SparseMaterial {
         if let Some(cutter) = cutter {
             self.config.cutter = cutter;
         }
+        self.playback_move_removed = false;
         let result = self.apply(segment, start, end);
         self.config.cutter = original;
-        result
+        result?;
+        let bit = 1_u64 << (index % 64);
+        let word = &mut self.playback_cut_bits[index / 64];
+        // Al repetir desde cero (rebobinado), sustituir el resultado anterior.
+        // Al continuar una fraccion, conservar cualquier retirada previa.
+        if start == 0.0 {
+            *word &= !bit;
+        }
+        if self.playback_move_removed {
+            *word |= bit;
+        }
+        Ok(())
+    }
+
+    /// Publicar una copia acotada del historial, sincronizada con el material.
+    /// Los checkpoints solo restauran alturas: los bits de los movimientos
+    /// completos anteriores al checkpoint siguen siendo validos para este NC.
+    pub fn playback_cut_window(&self, max_moves: usize) -> PlaybackCutWindow {
+        let end = self.cursor.ceil() as usize;
+        let first = end.saturating_sub(max_moves);
+        if first == end || end.div_ceil(64) > self.playback_cut_bits.len() {
+            return PlaybackCutWindow::default();
+        }
+        PlaybackCutWindow {
+            first,
+            end,
+            words: self.playback_cut_bits[first / 64..end.div_ceil(64)].to_vec(),
+        }
     }
 
     fn seek_impl(
@@ -3574,6 +3633,15 @@ impl SparseMaterial {
         }
         if target == self.cursor {
             return Ok(());
+        }
+        // Un bit por movimiento visitado. Reservar antes de tocar alturas;
+        // el limite MAX_SIM_MOVES ya ha sido comprobado.
+        let words = (target.ceil() as usize).div_ceil(64);
+        if words > self.playback_cut_bits.len() {
+            self.playback_cut_bits
+                .try_reserve(words - self.playback_cut_bits.len())
+                .map_err(|_| "Memoria insuficiente para historial de retirada NC")?;
+            self.playback_cut_bits.resize(words, 0);
         }
         // Un seek hacia atras invalida las regiones previamente modificadas.
         let rewinding = target < self.cursor;
@@ -3616,7 +3684,7 @@ impl SparseMaterial {
                 0.0
             };
             let cutter = program.and_then(|(p, offset)| p.cutter_at((index + offset) as f64));
-            self.apply_playback_move(&segments.segment_at(index), start, 1.0, cutter)?;
+            self.apply_playback_move(index, &segments.segment_at(index), start, 1.0, cutter)?;
             if (index + 1) % self.config.checkpoint_every == 0 {
                 self.remember(index + 1)?;
             }
@@ -3628,7 +3696,7 @@ impl SparseMaterial {
                 0.0
             };
             let cutter = program.and_then(|(p, offset)| p.cutter_at((completed + offset) as f64));
-            self.apply_playback_move(&segments.segment_at(completed), start, fraction, cutter)?;
+            self.apply_playback_move(completed, &segments.segment_at(completed), start, fraction, cutter)?;
         }
         self.cursor = target;
         if rewinding {
@@ -6462,6 +6530,60 @@ mod tests {
             assert_eq!(incremental.height_at(100, 50), Some(8.0));
         }
     }
+    #[test]
+    fn trail_cut_tracks_removal_empty_pass_partial_and_rewind() {
+        let cfg = config(CutterShape::Flat, 0.25);
+        let mut field = SparseMaterial::new(cfg).unwrap();
+        // G0 penetra el bruto, G1 recorre la primera pasada, G1 repite la
+        // pasada en vacio y G0 retira. El tipo NC no decide el color.
+        let points = [
+            [2.0, 5.0, 10.0], [2.0, 5.0, 4.0], [18.0, 5.0, 4.0],
+            [2.0, 5.0, 4.0], [2.0, 5.0, 10.0],
+        ];
+        let moves: Vec<_> = points.windows(2).enumerate().map(|(i, p)| CutSegment {
+            from_model_mm: p[0], to_model_mm: p[1],
+            spindle_on: i != 0, rapid: i == 0 || i == 3, nc_line: (i + 1) as u32,
+        }).collect();
+        assert_eq!(field.playback_cut_window(8).removed(0), None);
+        for (cursor, index, removed) in [
+            (0.25, 0, false), (0.5, 0, true), (0.9, 0, true),
+            (1.0, 0, true), (2.0, 1, true), (2.5, 2, false),
+            (4.0, 3, false), (2.25, 2, false), (0.25, 0, false),
+            (0.5, 0, true), (4.0, 2, false),
+        ] {
+            field.seek(&moves, cursor).unwrap();
+            let window = field.playback_cut_window(8);
+            assert_eq!(window.removed(index), Some(removed), "cursor {cursor}");
+            assert_eq!(window.removed(cursor.ceil() as usize), None);
+            let mut direct = SparseMaterial::new(cfg).unwrap();
+            direct.seek(&moves, cursor).unwrap();
+            assert_eq!(field.height_fingerprint(), direct.height_fingerprint());
+            for i in 0..cursor.ceil() as usize {
+                assert_eq!(window.removed(i), direct.playback_cut_window(8).removed(i));
+            }
+        }
+        let window = field.playback_cut_window(1);
+        assert_eq!(window.removed(2), None);
+        assert_eq!(window.removed(3), Some(false));
+        field.seek(&moves, 0.0).unwrap();
+        assert_eq!(field.playback_cut_window(8).removed(0), None);
+    }
+
+    #[test]
+    fn trail_cut_window_crosses_word_boundary_without_future_bits() {
+        let mut field = SparseMaterial::new(config(CutterShape::Flat, 0.25)).unwrap();
+        // Verificar el recorte de bits en limites no alineados a 64.
+        field.cursor = 130.5;
+        field.playback_cut_bits = vec![0, 1_u64 << 63, 1_u64 << 2];
+        let window = field.playback_cut_window(5);
+        assert_eq!(window.removed(125), None);
+        assert_eq!(window.removed(126), Some(false));
+        assert_eq!(window.removed(127), Some(true));
+        assert_eq!(window.removed(128), Some(false));
+        assert_eq!(window.removed(130), Some(true));
+        assert_eq!(window.removed(131), None);
+    }
+
     #[test]
     fn material_regions_are_incremental_and_restore_on_rewind() {
         let mut s = SparseMaterial::new(config(CutterShape::Flat, 0.1)).unwrap();

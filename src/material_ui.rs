@@ -18,8 +18,8 @@ use cam_libre_visor::{
     },
     nc_contract::NcTrace,
     sparse_material::{
-        MaterialCacheContext, MaterialOperationKey, MaterialPrefixCache, SparseConfig,
-        SparseMaterial,
+        MaterialCacheContext, MaterialOperationKey, MaterialPrefixCache, PlaybackCutWindow,
+        SparseConfig, SparseMaterial,
     },
 };
 use eframe::egui;
@@ -77,6 +77,7 @@ pub struct MaterialUi {
     sparse_cache: RefCell<Option<(f64, Arc<Surface>)>>,
     sparse_runtime: Option<SparseRuntime>,
     sparse_display_cursor: f64,
+    sparse_cut_window: PlaybackCutWindow,
     sparse_pending: RefCell<BTreeMap<(usize, usize), MaterialRegion>>,
     job: Option<MaterialJob>,
     snapshot: Option<Snapshot>,
@@ -100,6 +101,7 @@ impl Default for MaterialUi {
             sparse_cache: RefCell::new(None),
             sparse_runtime: None,
             sparse_display_cursor: 0.0,
+            sparse_cut_window: PlaybackCutWindow::default(),
             sparse_pending: RefCell::new(BTreeMap::new()),
             job: None,
             snapshot: None,
@@ -485,6 +487,7 @@ impl MaterialUi {
                 Ok(Some(frame)) => {
                     let changed_blocks = frame.regions.len();
                     self.sparse_display_cursor = frame.cursor;
+                    self.sparse_cut_window = frame.cut_window;
                     if let Some((_, surface)) = self.sparse_cache.borrow().as_ref() {
                         surface.queue_regions(frame.regions);
                     } else {
@@ -506,6 +509,14 @@ impl MaterialUi {
         }
         ctx.request_repaint_after(Duration::from_millis(24));
     }
+    /// Clasificacion geometrica del movimiento NC confirmado (local).
+    pub(crate) fn playback_removed(&self, index: usize) -> Option<bool> {
+        if self.sparse_runtime.is_none() {
+            return None;
+        }
+        self.sparse_cut_window.removed(index)
+    }
+
     /// Herramienta y altura deben mostrar el mismo estado NC confirmado.
     /// El reloj puede solicitar estados futuros, pero no adelantamos la fresa.
     pub fn visual_cursor(&self, requested: f64) -> f64 {
@@ -690,6 +701,7 @@ impl MaterialUi {
         self.sparse_segments.clear();
         self.sparse_runtime = None;
         self.sparse_display_cursor = 0.0;
+        self.sparse_cut_window = PlaybackCutWindow::default();
         self.sparse_pending.borrow_mut().clear();
         *self.sparse_cache.borrow_mut() = None;
         self.snapshot = None;
@@ -855,6 +867,8 @@ impl MaterialUi {
                         *self.sparse_cache.borrow_mut() = None;
                         self.sparse_field = Some(Arc::new(initial));
                         self.sparse_runtime = Some(runtime);
+                        self.sparse_display_cursor = 0.0;
+                        self.sparse_cut_window = PlaybackCutWindow::default();
                         self.message = "Reproduccion desde material acumulado preparada".into();
                     }
                     Err(error) => self.message = format!("ERROR iniciando material: {error}"),
@@ -869,6 +883,8 @@ impl MaterialUi {
                     Ok((initial, runtime)) => {
                         self.sparse_field = Some(Arc::new(initial));
                         self.sparse_runtime = Some(runtime);
+                        self.sparse_display_cursor = 0.0;
+                        self.sparse_cut_window = PlaybackCutWindow::default();
                         self.message = "Reproduccion multiherramienta preparada".into();
                     }
                     Err(error) => self.message = format!("ERROR iniciando material: {error}"),
@@ -894,6 +910,7 @@ impl MaterialUi {
                     self.queue_pending_regions(regions);
                     *self.sparse_cache.borrow_mut() = None;
                     self.sparse_runtime = None;
+                    self.sparse_cut_window = PlaybackCutWindow::default();
                     self.sparse_field = Some(Arc::new(field));
                     self.sparse_segments.clear();
                     self.message =
@@ -905,6 +922,8 @@ impl MaterialUi {
                             Ok(runtime) => {
                                 self.sparse_field = Some(Arc::new(initial));
                                 self.sparse_runtime = Some(runtime);
+                                self.sparse_display_cursor = 0.0;
+                                self.sparse_cut_window = PlaybackCutWindow::default();
                                 self.sparse_segments.clear();
                                 self.sparse_pending.borrow_mut().clear();
                                 *self.sparse_cache.borrow_mut() = None;

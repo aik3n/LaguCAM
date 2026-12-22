@@ -2211,6 +2211,7 @@ impl App {
             distance,
             pan,
             projection,
+            self.options.trail_settings(),
         );
         self.nc_export_ui.paint_issue_focus(
             ui,
