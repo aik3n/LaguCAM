@@ -27,6 +27,9 @@ pub mod turns;
 #[path = "entries.rs"]
 pub mod entries;
 
+#[path = "regions.rs"]
+mod regions;
+
 #[path = "contours.rs"]
 pub mod contours;
 

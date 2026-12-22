@@ -86,7 +86,7 @@ pub(crate) fn show_strategy_fields(
                 ui.radio_value(&mut p.direction, RoughZDirection::X, "Eje X");
                 ui.radio_value(&mut p.direction, RoughZDirection::Y, "Eje Y");
             });
-            help(ui, "rough_z_direction_help", "Dirección", "Ejes del modelo transformado, no del cero de trabajo. Define la dirección de las pasadas principales.");
+            help(ui, "rough_z_direction_help", "Dirección", "Ejes del modelo transformado, no del cero de trabajo. Define la dirección de las pasadas paralelas.");
             ui.end_row();
             operation_editor_label(ui, "Recorrido de pasadas:");
             egui::ComboBox::from_id_salt("rough_z_sense").width(240.0)
@@ -109,9 +109,9 @@ pub(crate) fn show_strategy_fields(
             ui.end_row();
             length_field(ui, units, "Sobrematerial XYZ:", &mut p.allowance_mm,
                 ("rough_z_allowance_help", "Material protegido para operaciones posteriores, aplicado radial y axialmente con el mismo valor."));
-            operation_editor_label(ui, "Contorno complementario:");
+            operation_editor_label(ui, "Permitir contornos:");
             ui.checkbox(&mut p.contour, "Activar");
-            help(ui, "rough_z_contour_help", "Contorno complementario", "Permite mecanizar la banda de reserva lateral. Si está desactivado, la reserva permanece sin retirar.");
+            help(ui, "rough_z_contour_help", "Permitir contornos", "Con Z-grid, el desbaste elige paralelas, contornos o ambos en cada región según el material y el recorrido estimado. Los contornos pueden retirar la reserva lateral. Si se desactivan, la reserva se conserva.");
             ui.end_row();
             length_field(ui, units, "Reserva lateral:", &mut p.radial_reserve_mm,
                 ("rough_z_reserve_help", "Banda adicional que conservan las pasadas principales. Solo el contorneado complementario puede retirarla, sin eliminar el sobrematerial XYZ."));

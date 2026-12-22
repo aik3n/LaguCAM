@@ -7,6 +7,8 @@ use cam_libre_visor::cam_geometry::zgrid::{
 };
 use std::{cell::Cell, sync::Arc, time::Instant};
 
+type SegmentSlot = Cell<Option<([f64; 5], bool)>>;
+const CACHE_SIZE: usize = 32768;
 pub(super) struct GridDomain {
     source: Arc<GridSource>,
     cutoff_z: f64,
@@ -14,6 +16,11 @@ pub(super) struct GridDomain {
     row_calls: Cell<usize>,
     segment_calls: Cell<usize>,
     visits: Cell<usize>,
+    high: Vec<XY>,
+    protected: Vec<bool>,
+    layout: Option<(XY, XY, [usize; 2])>,
+    cache: Vec<SegmentSlot>,
+    hits: Cell<usize>,
 }
 
 impl GridDomain {
@@ -30,7 +37,7 @@ impl GridDomain {
         let (blocked, _) = protection.segment_blocked(a, b, r + allowance, self.limits, cancel)?;
         Ok(!blocked)
     }
-    fn new(
+    pub(super) fn new(
         source: Arc<GridSource>,
         cutoff_z: f64,
         max_visits: usize,
@@ -40,7 +47,15 @@ impl GridDomain {
         if max_visits == 0 || max_intervals == 0 {
             return Err("Presupuesto de consultas Z-grid vacio".into());
         }
+        // Cache por cota solo para la geometria inmutable del modelo.
+        let mut cache = Vec::new();
+        cache
+            .try_reserve_exact(CACHE_SIZE)
+            .map_err(|_| "Sin memoria para consultas Z-grid")?;
+        cache.resize_with(CACHE_SIZE, || Cell::new(None));
         Ok(Self {
+            cache,
+            hits: Cell::new(0),
             source,
             cutoff_z,
             limits: QueryLimits {
@@ -50,7 +65,150 @@ impl GridDomain {
             row_calls: Cell::new(0),
             segment_calls: Cell::new(0),
             visits: Cell::new(0),
+            high: Vec::new(),
+            protected: Vec::new(),
+            layout: None,
         })
+    }
+
+    // Comprobar la cobertura de cada fila fisica Z-grid. Un raster de
+    // pasadas vacio no demuestra que tampoco haya contornos mecanizables.
+    pub(super) fn covered(&self, stock: Bounds, cancel: &AtomicBool) -> Result<bool, String> {
+        let grid = self.source.grid();
+        let origin = grid.origin();
+        let dims = grid.dimensions();
+        let step = grid.step();
+        // Si la guarda numerica pudiera unir dos filas distintas, no descartar.
+        let scale = self
+            .source
+            .upper_xy()
+            .into_iter()
+            .chain(origin)
+            .map(f64::abs)
+            .fold(1., f64::max);
+        if step <= 128. * f64::EPSILON * scale {
+            return Ok(false);
+        }
+        if (0..2)
+            .any(|i| stock.min[i] < origin[i] || stock.max[i] > origin[i] + step * dims[i] as f64)
+        {
+            return Ok(false);
+        }
+        let protection = Protection::new(grid, self.cutoff_z)?;
+        let mut row = Vec::new();
+        for j in 0..dims[1] {
+            check_cancel(cancel)?;
+            let lo = origin[1] + step * j as f64;
+            let hi = origin[1] + step * (j + 1) as f64;
+            if hi <= stock.min[1] || lo >= stock.max[1] {
+                continue;
+            }
+            let y = lo + (hi - lo) * 0.5;
+            if y <= lo || y >= hi {
+                return Ok(false);
+            }
+            protection.row_intervals(
+                0,
+                y,
+                stock.min[0],
+                stock.max[0],
+                0.,
+                &mut row,
+                self.limits,
+                cancel,
+            )?;
+            if row.as_slice() != [[stock.min[0], stock.max[0]]] {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    // Solo indexar centros altos fuera de la proteccion inmutable. El orden
+    // por Y permite acotar las consultas de enlaces y de contornos.
+    pub(super) fn index_high(
+        &mut self,
+        stock: &Heights,
+        top: f64,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let cut = stock.cut.as_ref().ok_or("Falta estado entre capas")?;
+        self.high.clear();
+        self.protected.clear();
+        self.layout = Some((xy(stock.stock.min), stock.step, stock.dims));
+        self.protected
+            .try_reserve_exact(cut.centers.len())
+            .map_err(|_| "Sin memoria para mascara de material")?;
+        let protect = Protection::new(self.source.grid(), self.cutoff_z)?;
+        let mut row = Vec::new();
+        for (j, values) in cut.centers.chunks_exact(stock.dims[0]).enumerate() {
+            check_cancel(cancel)?;
+            let y = stock.stock.min[1] + (j as f64 + 0.5) * stock.step[1];
+            protect.row_intervals(
+                0,
+                y,
+                stock.stock.min[0],
+                stock.stock.max[0],
+                0.,
+                &mut row,
+                self.limits,
+                cancel,
+            )?;
+            let mut k = 0;
+            for (i, &height) in values.iter().enumerate() {
+                if i % 4096 == 0 {
+                    check_cancel(cancel)?
+                }
+
+                let x = stock.stock.min[0] + (i as f64 + 0.5) * stock.step[0];
+                while k < row.len() && row[k][1] < x {
+                    k += 1
+                }
+                let inside = k < row.len() && x >= row[k][0];
+                self.protected.push(inside);
+                if !inside && height > top + 1e-8 {
+                    push(&mut self.high, [x, y])?
+                }
+            }
+        }
+        Ok(())
+    }
+    // Solo respuestas positivas. Si el centro de material difiere de la
+    // muestra mas que la guarda, conservar la consulta geometrica completa.
+    pub(super) fn protected_sample(&self, index: usize, nx: usize, p: XY, guard: f64) -> bool {
+        let Some((origin, step, dims)) = self.layout else {
+            return false;
+        };
+        if dims[0] != nx || !self.protected.get(index).copied().unwrap_or(false) {
+            return false;
+        }
+        let ij = [index % nx, index / nx];
+        (0..2).all(|i| (origin[i] + (ij[i] as f64 + 0.5) * step[i] - p[i]).abs() < guard * 0.25)
+    }
+    fn band(&self, lo: f64, hi: f64) -> &[XY] {
+        &self.high
+            [self.high.partition_point(|p| p[1] < lo)..self.high.partition_point(|p| p[1] <= hi)]
+    }
+    pub(super) fn high_stock(
+        &self,
+        a: XY,
+        b: XY,
+        r: f64,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        let radius = r + PLANAR_EPS;
+        for (i, &q) in self
+            .band(a[1].min(b[1]) - radius, a[1].max(b[1]) + radius)
+            .iter()
+            .enumerate()
+        {
+            if i % 1024 == 0 {
+                check_cancel(cancel)?
+            }
+            if planar_point_distance2(q, a, b) <= radius * radius {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn blocked(
@@ -60,9 +218,31 @@ impl GridDomain {
         radius: f64,
         cancel: &AtomicBool,
     ) -> Result<bool, String> {
+        check_cancel(cancel)?;
+        let key = [a[0], a[1], b[0], b[1], radius];
+        let slot = if a != b {
+            let hash = key.iter().fold(0u64, |h, v| {
+                (h ^ v.to_bits())
+                    .wrapping_mul(0x9E3779B97F4A7C15)
+                    .rotate_left(21)
+            });
+            let slot = &self.cache[hash as usize & (self.cache.len() - 1)];
+            if let Some((saved, value)) = slot.get()
+                && saved == key
+            {
+                self.hits.set(self.hits.get().saturating_add(1));
+                return Ok(value);
+            }
+            Some(slot)
+        } else {
+            None
+        };
         // Se comprueba el disco cerrado, no solo el centro de la herramienta.
         let protection = Protection::new(self.source.grid(), self.cutoff_z)?;
         let (blocked, stats) = protection.segment_blocked(a, b, radius, self.limits, cancel)?;
+        if let Some(slot) = slot {
+            slot.set(Some((key, blocked)));
+        }
         self.segment_calls
             .set(self.segment_calls.get().saturating_add(1));
         self.visits
@@ -118,6 +298,23 @@ impl GridDomain {
         out.try_reserve(scratch.len())
             .map_err(|_| "Memoria insuficiente para intervalos Z-grid")?;
         out.extend_from_slice(scratch);
+        let r = radius + pad;
+        let points = if axis == 0 {
+            self.band(across - r, across + r)
+        } else {
+            self.band(lo - r, hi + r)
+        };
+        for (i, &q) in points.iter().enumerate() {
+            if i % 1024 == 0 {
+                check_cancel(cancel)?;
+            }
+            let dy = (q[1 - axis] - across).abs();
+            if dy <= r {
+                residual_visit(queries, cap)?;
+                let dx = ((r - dy) * (r + dy)).sqrt();
+                push(out, [q[axis] - dx, q[axis] + dx])?;
+            }
+        }
         self.row_calls.set(self.row_calls.get().saturating_add(1));
         self.visits
             .set(self.visits.get().saturating_add(stats.visits));
@@ -164,8 +361,10 @@ pub(crate) fn plan_grid(
     {
         return Err("Parametros de offset 2D invalidos".into());
     }
-    // Mismo contrato de material de entrada que la ruta planar vectorial:
-    // copiar solo si hay prefijo no trivial; techo nominal, no certificacion axial.
+    // El prefijo indica donde hay material en el espesor de cada capa.
+    // Los cortes propios, siempre por encima de la capa siguiente, no
+    // vacian ese espesor. Su altura real se conserva aparte en context.cut
+    // para excluir los restos altos antes de elegir accesos y contornos.
     let mut local_heights = Vec::new();
     let mut entry_top = inputs.stock.max[2];
     let residual_cells = match inputs.material {
@@ -241,6 +440,19 @@ pub(crate) fn plan_grid(
         limits.material.max_cells,
         cancel,
     )?;
+    let mut centers = Vec::new();
+    centers
+        .try_reserve_exact(context.values.len())
+        .map_err(|_| "Sin memoria para el material entre capas")?;
+    for block in context.values.chunks(4096) {
+        check_cancel(cancel)?;
+        centers.extend_from_slice(block);
+    }
+    context.cut = Some(CutStock {
+        centers,
+        max_depth: p.entries.max_axial_mm,
+    });
+    let mut covered = false;
     // Presupuesto por grafo. Cada fila visita las columnas de la banda
     // protegida del disco. La resolución del material no es la del modelo.
     let mut limits = limits;
@@ -306,15 +518,58 @@ pub(crate) fn plan_grid(
         };
         // Se conserva el montaje y el material residual de PlanarSection;
         // el modelo se consulta exclusivamente a traves del dominio Z-grid.
+        let level = Level::new(local, cancel)?;
         let mut planar = PlanarSection::new(&empty, local, p.passes.axis, tool, cancel)?;
-        planar.grid = Some(GridDomain::new(
+        let mut grid = GridDomain::new(
             Arc::clone(source),
             z - inputs.allowance_mm,
             limits.passes.max_queries,
             max_intervals,
-        )?);
+        )?;
+        if !covered {
+            covered = grid.covered(inputs.stock, cancel)?;
+        }
+        if covered {
+            // Al descender, el conjunto protegido solo puede crecer.
+            let mut area = 0.;
+            for block in context.values.chunks(4096) {
+                check_cancel(cancel)?;
+                area += block.iter().filter(|&&h| h > z).count() as f64;
+            }
+            area *= context.step[0] * context.step[1];
+            trace_line(format_args!(
+                "ZGRID_SKIP level={} z={z} fully_protected",
+                i + 1
+            ));
+            push(
+                &mut records,
+                LayerRecord {
+                    z_mm: z,
+                    step_mm: previous - z,
+                    moves: out.moves.len()..out.moves.len(),
+                    main_passes: 0,
+                    complements: 0,
+                    deferred: 0,
+                    entry_not_found: 0,
+                    remaining: MaterialAreas {
+                        estimate_mm2: area,
+                        possible_mm2: area,
+                    },
+                    residual: ResidualBreakdown {
+                        protected_estimate_mm2: area,
+                        ..Default::default()
+                    },
+                },
+            )?;
+            previous = z;
+            continue;
+        }
+        // El techo efectivo es la cota anterior incluso en el ultimo paso corto.
+        grid.index_high(&context, previous, cancel)?;
+        trace_line(format_args!("ZGRID_STOCK z={z} high={}", grid.high.len()));
+        planar.grid = Some(grid);
         let mut geometry = LevelGeometry {
-            level: Level::new(local, cancel)?,
+            level,
             solver: None,
             planar: Some(planar),
         };
@@ -378,7 +633,7 @@ pub(crate) fn plan_grid(
             .and_then(|v| v.grid.as_ref())
             .ok_or("Falta dominio Z-grid")?;
         trace_line(format_args!(
-            "ZGRID_LEVEL level={}/{} z={z} passes={} complements={} moves={} residual_mm2={:.6} row_calls={} segment_calls={} grid_visits={} contour_cells={} planning_s={planning_s:.6} total_s={:.6}",
+            "ZGRID_LEVEL level={}/{} z={z} passes={} complements={} moves={} residual_mm2={:.6} row_calls={} segment_calls={} cache_hits={} grid_visits={} contour_cells={} planning_s={planning_s:.6} total_s={:.6}",
             i + 1,
             targets.len(),
             plan.main.passes.len(),
@@ -387,6 +642,7 @@ pub(crate) fn plan_grid(
             plan.residual.unresolved_estimate_mm2,
             domain.row_calls.get(),
             domain.segment_calls.get(),
+            domain.hits.get(),
             domain.visits.get(),
             plan.counts.grid_cells,
             level_started.elapsed().as_secs_f64(),
@@ -426,23 +682,6 @@ pub(crate) fn plan_grid(
                 "Sin acceso en Z={first_z:.3}. Revise las dimensiones de entrada"
             ));
         }
-        drop(context);
-        let mut sample = Heights::new(
-            inputs,
-            p.material.cell_mm,
-            limits.material.max_cells,
-            cancel,
-        )?;
-        check_residual(
-            &mut sample,
-            &records,
-            &out.moves,
-            tool,
-            p.entries.max_axial_mm,
-            first_z,
-            &mut budget,
-            cancel,
-        )?;
         status = LayerStatus::AccessResidual { first_z, pending };
     }
     check_cancel(cancel)?;
@@ -459,63 +698,12 @@ pub(crate) fn plan_grid(
         layers: records,
         status,
         #[cfg(test)]
-        height_cells: [0, 0],
+        height_cells: context.dims,
         #[cfg(test)]
-        upper_z_mm: Vec::new(),
+        upper_z_mm: context.values,
         raised_transfers: out.raised,
         global_transfers: out.global,
         height_cell_visits: budget.cells,
         transfer_queries: budget.queries,
     })
-}
-
-// Reproducir el barrido nominal en centros de celda, sin borrar huecos
-// entre niveles. No sustituye a la comprobacion geometrica de traslados.
-fn check_residual(
-    stock: &mut Heights,
-    layers: &[LayerRecord],
-    moves: &[LayerMove],
-    r: f64,
-    max_depth: f64,
-    first_z: f64,
-    budget: &mut Budget,
-    cancel: &AtomicBool,
-) -> Result<(), String> {
-    for layer in layers {
-        for m in &moves[layer.moves.clone()] {
-            check_cancel(cancel)?;
-            if !matches!(m.kind, MoveKind::Cut | MoveKind::Entry) {
-                continue;
-            }
-            let z = m.to_mm[2];
-            let a = xy(m.from_mm);
-            let b = xy(m.to_mm);
-            let c = Capsule::new(a, b, r, stock.scale)?;
-            let (lo, hi) = stock.range(a, b, r);
-            for y in lo[1]..=hi[1] {
-                for x in lo[0]..=hi[0] {
-                    budget.cell(cancel)?;
-                    let k = y * stock.dims[0] + x;
-                    if stock.values[k] <= z {
-                        continue;
-                    }
-                    let (l, h) = stock.bounds(x, y);
-                    let q = [(l[0] + h[0]) * 0.5, (l[1] + h[1]) * 0.5];
-                    if c.distance(q)? > r {
-                        continue;
-                    }
-                    if layer.z_mm < first_z && stock.values[k] - z > max_depth + 1e-8 {
-                        return Err(format!(
-                            "Material pendiente tras Z={first_z:.3}: profundidad axial excesiva en Z={z:.3} en {q:?}"
-                        ));
-                    }
-                    // En descenso solo se atribuye la cota final al disco de llegada.
-                    if m.from_mm[2] == z || (q[0] - b[0]).hypot(q[1] - b[1]) <= r {
-                        stock.values[k] = z;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }

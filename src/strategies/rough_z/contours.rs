@@ -1830,6 +1830,28 @@ fn implicit_contour_layer(
     result: &mut Vec<ComplementPath>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    let chunks = offset_chunks(
+        domain, bounds, reserve, params, limits, turn, radius, s, budget, counts, cancel,
+    )?;
+    run_chunks(
+        false, domain, chunks, reserve, limits, policy, s, target, budget, counts, result, cancel,
+    )
+}
+
+fn offset_chunks(
+    domain: &mut LevelMaterial<'_, '_>,
+    bounds: Rect,
+    reserve: f64,
+    params: ComplementParameters,
+    limits: ComplementLimits,
+    turn: TurnParameters,
+    radius: f64,
+    s: Settings,
+    budget: &mut Budget,
+    counts: &mut ComplementCounts,
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<XY>>, String> {
+    let mut result = Vec::new();
     let cap = limits.max_grid_cells - counts.grid_cells;
     let fine = params.contour_cell_mm * 0.5;
     let fine_cells = ((bounds.max[0] - bounds.min[0]) / fine).ceil().max(1.0)
@@ -1906,23 +1928,77 @@ fn implicit_contour_layer(
         if chunks.is_empty() {
             counts.not_certified += 1;
         }
-        for mut chunk in chunks {
-            let kind = ComplementKind::Contour {
-                radial_reserve_mm: reserve,
-            };
-            if evaluate_path(
+
+        for chunk in chunks {
+            push(&mut result, chunk)?;
+        }
+    }
+    Ok(result)
+}
+fn run_chunks(
+    order_regions: bool,
+    domain: &mut LevelMaterial<'_, '_>,
+    chunks: Vec<Vec<XY>>,
+    reserve: f64,
+    limits: ComplementLimits,
+    policy: Option<ContinuationPolicy>,
+    s: Settings,
+    target: f64,
+    budget: &mut Budget,
+    counts: &mut ComplementCounts,
+    result: &mut Vec<ComplementPath>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut pending = chunks;
+    pending.reverse();
+    // Un ciclo admite cualquier vertice inicial. Elegir la siguiente region
+    // desde el ultimo barrido real antes de certificar el enlace o la entrada.
+    while !pending.is_empty() {
+        check_cancel(cancel)?;
+        let mut next = pending.len() - 1;
+        let mut vertex = 0;
+        if order_regions
+            && pending.len() <= 128
+            && let Some([_, from]) = domain.last_motion()
+        {
+            let mut best = f64::INFINITY;
+            for (i, p) in pending.iter().enumerate() {
+                let n = if p.len() > 3 && p.first() == p.last() {
+                    p.len() - 1
+                } else {
+                    1
+                };
+                for (j, &q) in p.iter().take(n).enumerate() {
+                    if j % 1024 == 0 {
+                        check_cancel(cancel)?
+                    }
+                    let cost = length(from, q);
+                    if cost < best {
+                        best = cost;
+                        next = i;
+                        vertex = j;
+                    }
+                }
+            }
+        }
+        let mut chunk = pending.swap_remove(next);
+        if vertex != 0 {
+            chunk = rotate_cycle(&chunk, vertex, false)?;
+        }
+        let kind = ComplementKind::Contour {
+            radial_reserve_mm: reserve,
+        };
+        if evaluate_path(
+            domain, &chunk, kind, None, policy, s, target, limits, budget, counts, result, cancel,
+        )? == Outcome::NoEntry
+        {
+            // El segundo sentido sustituye al primer intento.
+            counts.entry_not_found -= 1;
+            chunk.reverse();
+            evaluate_path(
                 domain, &chunk, kind, None, policy, s, target, limits, budget, counts, result,
                 cancel,
-            )? == Outcome::NoEntry
-            {
-                // El segundo sentido sustituye al primer intento.
-                counts.entry_not_found -= 1;
-                chunk.reverse();
-                evaluate_path(
-                    domain, &chunk, kind, None, policy, s, target, limits, budget, counts, result,
-                    cancel,
-                )?;
-            }
+            )?;
         }
     }
     Ok(())
@@ -2667,6 +2743,7 @@ fn lab_replay_slice(
 // recorren consecutivamente: descartar la anterior antes de construir otra.
 #[derive(Default)]
 struct CandidateGraphs {
+    support: bool,
     main: Option<(f64, PassGraph)>,
     recovery: Option<(f64, PassGraph)>,
 }
@@ -2830,7 +2907,7 @@ impl LevelGeometry<'_> {
         validate(params, limits, pass_params.max_step_percent)?;
         let mut best: Option<(ComplementedLevel, [f64; 4])> = None;
         let mut graphs = CandidateGraphs::default();
-        // Seis intentos acotados, sin compartir material confirmado entre ellos.
+        // Intentos acotados, sin compartir material confirmado entre ellos.
         // El presupuesto de cada candidato es el existente; nunca se ignoran
         // errores de certificacion, cancelacion o agotamiento de recursos.
         let grid = self.planar.as_ref().is_some_and(|p| p.uses_grid());
@@ -2848,10 +2925,21 @@ impl LevelGeometry<'_> {
                 super::entries::EntryFallback::Ramp { .. }
                     | super::entries::EntryFallback::Helix { .. }
             );
-        for index in if alternate { &[1, 5][..] } else { &order[..] }
-            .iter()
-            .copied()
-        {
+        // Si un recorte impide acceder, recuperar las pasadas de apoyo
+        // antes de aumentar la densidad. Cada opcion parte de material fresco.
+        let attempts = if grid && params.contour {
+            if alternate {
+                &[1, 1, 5][..]
+            } else {
+                &[1, 1, 0, 2, 3, 4, 5][..]
+            }
+        } else if alternate {
+            &[1, 5][..]
+        } else {
+            &order[..]
+        };
+        for (retry, &index) in attempts.iter().enumerate() {
+            graphs.support = retry > 0;
             let (distance_first, density, compact) = LAB_CANDIDATES[index];
             check_cancel(cancel)?;
             let trace = TracePhase::start(
@@ -2859,6 +2947,10 @@ impl LevelGeometry<'_> {
                 Some(self.level.inputs.z_mm),
                 Some(index + 1),
             );
+            trace_line(format_args!(
+                "REGION_MODE z={} support={}",
+                self.level.inputs.z_mm, graphs.support
+            ));
             let candidate = self.plan_lab_candidate(
                 pass_params,
                 pass_limits,
@@ -2881,7 +2973,10 @@ impl LevelGeometry<'_> {
                 &mut graphs,
                 cancel,
             )?;
-            let rank = lab_rank(&candidate, entry_params.max_axial_mm, cancel)?;
+            let mut rank = lab_rank(&candidate, entry_params.max_axial_mm, cancel)?;
+            if grid && params.contour {
+                rank[0] = (candidate.main.deferred.len() + candidate.counts.entry_not_found) as f64;
+            }
             trace_line(format_args!(
                 "CANDIDATE z={} candidate={} density={} distance_first={} compact={} passes={} complements={} deferred={} entry_not_found={} residual_mm2={} reserve_mm2={}",
                 self.level.inputs.z_mm,
@@ -3103,9 +3198,38 @@ impl LevelGeometry<'_> {
                 .checked_add(row.uncertified.len())
                 .ok_or("Contador de residual fuera de rango")?;
         }
+        let regional = !graphs.support
+            && params.contour
+            && self.planar.as_ref().is_some_and(|p| p.uses_grid());
         let trace = TracePhase::start("initial_material_grid", Some(z), Some(index + 1));
         let mut domain = self.level_material(material_params, material_limits, cancel)?;
         trace.finish();
+        let mut counts = ComplementCounts::default();
+        let mut prior = Budget::default();
+        let mut prepared = None;
+        let selected;
+        let graph = if regional && let Some(area) = bounds {
+            let mut chunks = domain.with_radial_reserve(0., |m| {
+                offset_chunks(
+                    m,
+                    area,
+                    0.,
+                    params,
+                    limits,
+                    turn_params,
+                    radius,
+                    s,
+                    &mut prior,
+                    &mut counts,
+                    cancel,
+                )
+            })?;
+            selected = super::regions::select(graph, &mut chunks, &domain, pass_limits, z, cancel)?;
+            prepared = Some(chunks);
+            &selected
+        } else {
+            graph
+        };
         let trace = TracePhase::start("main_chains_entries_links", Some(z), Some(index + 1));
         let main = plan_chains(
             graph,
@@ -3132,7 +3256,19 @@ impl LevelGeometry<'_> {
             queries: main.geometry_queries,
             candidates: main.entry_candidates,
         };
-        let mut counts = ComplementCounts::default();
+        budget.queries = budget
+            .queries
+            .checked_add(prior.queries)
+            .ok_or("Consultas regionales fuera de rango")?;
+        budget.candidates = budget
+            .candidates
+            .checked_add(prior.candidates)
+            .ok_or("Candidatos regionales fuera de rango")?;
+        if budget.queries > entry_limits.max_geometry_queries
+            || budget.candidates > entry_limits.max_candidates
+        {
+            return Err("Presupuesto de acceso regional agotado".into());
+        }
         let mut complementary = Vec::new();
         let attack_area_limit = 2.0 * radius * material_params.cell_mm;
         let marginal_area = material_params.cell_mm * material_params.cell_mm;
@@ -3149,7 +3285,24 @@ impl LevelGeometry<'_> {
         });
         let trace = TracePhase::start("contours", Some(z), Some(index + 1));
         // Contornear primero; reservar el barrido secundario para residual real.
-        if let Some(bounds) = bounds {
+        if let Some(chunks) = prepared {
+            domain.with_radial_reserve(0., |m| {
+                run_chunks(
+                    true,
+                    m,
+                    chunks,
+                    0.,
+                    limits,
+                    policy,
+                    s,
+                    target,
+                    &mut budget,
+                    &mut counts,
+                    &mut complementary,
+                    cancel,
+                )
+            })?;
+        } else if let Some(bounds) = bounds {
             for offset in offsets {
                 check_cancel(cancel)?;
                 domain.with_radial_reserve(offset, |m| {

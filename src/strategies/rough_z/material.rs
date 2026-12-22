@@ -719,6 +719,43 @@ impl<'a> LevelGeometry<'a> {
 }
 
 impl LevelMaterial<'_, '_> {
+    pub(super) fn sample_count(&self) -> usize {
+        self.grid.cells.len()
+    }
+    // Misma discretizacion y radio que sweep, sin editar celdas ni enlaces.
+    pub(super) fn footprint(
+        &self,
+        a: [f64; 2],
+        b: [f64; 2],
+        visits: &mut usize,
+        cancel: &AtomicBool,
+        mut visit: impl FnMut(usize),
+    ) -> Result<(), String> {
+        let grid = &self.grid;
+        let c = Capsule::new(a, b, grid.radius, grid.scale())?;
+        let [xs, ys] = grid.ranges(&c);
+        let stride = grid.edges[0].len() - 1;
+        for y in ys {
+            for x in xs.clone() {
+                grid.visit(visits, cancel)?;
+                let k = y * stride + x;
+                if grid.cells[k] & ESTIMATE == 0 {
+                    continue;
+                }
+                let index = [x, y];
+                let p = std::array::from_fn(|i| {
+                    let v = index[i];
+                    let e = &grid.edges[i];
+                    e[v] + (e[v + 1] - e[v]) * 0.5
+                });
+                if c.distance(p)? <= grid.radius {
+                    visit(k)
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Semillas sobre barridos confirmados. La selección no sustituye
     // la comprobación de disco libre, cota axial y recorrido de acceso.
     pub(super) fn nearby_sweeps(
@@ -990,6 +1027,10 @@ impl LevelMaterial<'_, '_> {
                 continue;
             }
             let guard = margin(p[0].abs().max(p[1].abs()));
+            let known_protected = geometry
+                .planar
+                .as_ref()
+                .is_some_and(|s| s.protected_sample(index, nx, p, guard));
             let mut protected = |reserve: f64| -> Result<bool, String> {
                 let r = (guard + reserve).next_up();
                 let diameter = 2.0 * r;
@@ -1021,7 +1062,7 @@ impl LevelMaterial<'_, '_> {
                 }
                 Ok(h.is_some_and(|v| v > input.z_mm))
             };
-            if protected(0.0)? {
+            if known_protected || protected(0.0)? {
                 out.protected_estimate_mm2 += cell.area;
             } else if input.radial_reserve_mm > 0.0 && protected(input.radial_reserve_mm)? {
                 out.reserve_band_estimate_mm2 += cell.area;

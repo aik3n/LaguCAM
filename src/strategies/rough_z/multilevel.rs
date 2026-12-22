@@ -1668,6 +1668,11 @@ impl PlanarSection {
             allowance: inputs.allowance_mm,
         })
     }
+    pub(super) fn protected_sample(&self, index: usize, nx: usize, p: XY, guard: f64) -> bool {
+        self.grid
+            .as_ref()
+            .is_some_and(|g| g.protected_sample(index, nx, p, guard))
+    }
     pub(super) fn uses_grid(&self) -> bool {
         self.grid.is_some()
     }
@@ -1748,6 +1753,11 @@ impl PlanarSection {
         }
         if self.model_blocked(a, b, r + self.allowance + reserve, cancel)? {
             return Ok(CenterClass::ProtectedModel);
+        }
+        if let Some(grid) = &self.grid
+            && grid.high_stock(a, b, r, cancel)?
+        {
+            return Ok(CenterClass::OutsideOperationMaterial);
         }
         for &q in &self.exterior {
             check_cancel(cancel)?;
@@ -3214,7 +3224,14 @@ fn rough_z_slice_probe_intersection() {
 
 /// Rejilla uniforme sobre el bruto, como MaterialInput::UpperHeightCells.
 /// Una columna solo baja si TODA la celda esta dentro de una capsula real.
+// Altura nominal de los centros para el limite axial. Los traslados
+// siguen usando exclusivamente las cotas conservadoras de celda completa.
+struct CutStock {
+    centers: Vec<f64>,
+    max_depth: f64,
+}
 struct Heights {
+    cut: Option<CutStock>,
     stock: Bounds,
     dims: [usize; 2],
     values: Vec<f64>,
@@ -3266,6 +3283,7 @@ impl Heights {
             .max(step[0])
             .max(step[1]);
         let mut result = Self {
+            cut: None,
             stock,
             dims,
             values: Vec::new(),
@@ -3347,6 +3365,7 @@ impl Heights {
             .map_err(|_| "Memoria insuficiente para alturas de trabajo")?;
         values.extend_from_slice(&self.values);
         Ok(Self {
+            cut: None,
             stock: self.stock,
             dims: self.dims,
             values,
@@ -3406,7 +3425,19 @@ impl Heights {
                     continue;
                 }
                 let (p, half) = self.envelope(x, y)?;
-                if c.distance(p)? + half + 2.0 * c.guard <= r {
+                let dist = c.distance(p)?;
+                if let Some(cut) = &mut self.cut
+                    && dist <= r
+                    && cut.centers[k] > z
+                {
+                    if cut.centers[k] - z > cut.max_depth + 1e-8 {
+                        return Err(format!(
+                            "Desbaste Z: material alto en {p:?}, cota {z:.3} supera la profundidad axial"
+                        ));
+                    }
+                    cut.centers[k] = z;
+                }
+                if dist + half + 2.0 * c.guard <= r {
                     self.values[k] = z;
                 }
             }
@@ -3823,8 +3854,8 @@ impl Execution {
                 cancel,
             )?;
         }
-        // Solo la referencia historica mantiene alturas entre niveles.
-        if g.planar.is_none() {
+        // Al terminar el descenso solo se confirma el disco en la cota final.
+        if g.planar.as_ref().is_none_or(|v| v.uses_grid()) {
             let q = xy(e.points[e.level_start]);
             heights.mark(q, q, g.level.radius, z, budget, cancel)?;
         }
@@ -4477,6 +4508,71 @@ mod tests {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(&self.0);
             }
+        }
+        #[test]
+        fn rough_z_grid_keeps_uncut_stock_and_skips_only_protected_layers() {
+            use cam_libre_visor::cam_geometry::zgrid::GridSource;
+            use std::sync::Arc;
+            let file = stl(&[[[0., 0., -4.], [8., 6., -1.5]]]);
+            let c = AtomicBool::new(false);
+            let source =
+                Arc::new(GridSource::open(&file.0, 0.125, 32 * 1024 * 1024, None, &c).unwrap());
+            let input = inputs(MaterialInput::Original);
+            let mut domain = grid_plan::GridDomain::new(source.clone(), -1., 100000, 1000).unwrap();
+            assert!(!domain.covered(input.stock, &c).unwrap());
+            let deep = grid_plan::GridDomain::new(source.clone(), -2., 100000, 1000).unwrap();
+            assert!(deep.covered(input.stock, &c).unwrap());
+            let mut wider = input.stock;
+            wider.max[0] += 1.;
+            assert!(!deep.covered(wider, &c).unwrap());
+            let mut h = Heights::new(input, 0.25, 20000, &c).unwrap();
+            h.cut = Some(CutStock {
+                centers: h.values.clone(),
+                max_depth: 1.,
+            });
+            let mut budget = Budget {
+                cells: 0,
+                queries: 0,
+                limits: limits(),
+            };
+            h.mark([1., 2.], [7., 2.], 1., -1., &mut budget, &c)
+                .unwrap();
+            domain.index_high(&h, -1., &c).unwrap();
+            assert!(!domain.high_stock([2., 2.], [6., 2.], 0.8, &c).unwrap());
+            assert!(domain.high_stock([2., 2.], [6., 4.], 0.8, &c).unwrap());
+            assert!(
+                h.mark([4., 4.], [5., 4.], 1., -2., &mut budget, &c)
+                    .is_err()
+            );
+            for axis in 0..2 {
+                let mut out = Vec::new();
+                domain
+                    .append_intervals(
+                        axis,
+                        4.,
+                        0.,
+                        6.,
+                        0.8,
+                        &mut out,
+                        &mut Vec::new(),
+                        &mut 0,
+                        100000,
+                        &c,
+                    )
+                    .unwrap();
+                assert!(out.iter().any(|q| q[0] <= 4. && q[1] >= 4.));
+            }
+            let mut p = parameters();
+            p.complements.contour = true;
+            let result = plan_grid(&source, input, p, limits(), 1000, &c).unwrap();
+            assert_eq!(result.layers.len(), 2);
+            assert!(result.layers[0].main_passes > 0);
+            assert_eq!(result.layers[1].main_passes, 0);
+            assert_eq!(result.layers[1].complements, 0);
+            assert!(result.layers[1].residual.protected_estimate_mm2 > 47.99);
+            assert!(result.moves.iter().all(|m| m.to_mm[2] >= -1.));
+            assert!(result.upper_z_mm.iter().any(|&v| v == -1.));
+            assert!(domain.covered(input.stock, &AtomicBool::new(true)).is_err());
         }
         fn stl(boxes: &[Box3]) -> Temp {
             let tmp = Temp(std::env::temp_dir().join(format!(
