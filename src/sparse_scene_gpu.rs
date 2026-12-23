@@ -130,6 +130,7 @@ pub struct GpuSurface {
     heights: glow::Texture,
     mask: glow::Texture,
     u_mvp: glow::UniformLocation,
+    u_relief_light: glow::UniformLocation,
     u_heights: glow::UniformLocation,
     u_mask: glow::UniformLocation,
     u_grid: glow::UniformLocation,
@@ -245,6 +246,7 @@ in float v_cut;
 in float v_wall;
 in vec2 v_sample;
 uniform vec4 u_input_color;
+uniform vec3 u_relief_light;
 uniform sampler2D u_deviation;
 uniform bool u_show_deviation;
 uniform ivec2 u_grid;
@@ -257,12 +259,22 @@ void main(){
     vec3 cross_normal = cross(dFdx(v_pos), dFdy(v_pos));
     float len = length(cross_normal);
     vec3 normal = len > 1.e-12 ? cross_normal / len : vec3(0.0,0.0,1.0);
-    float light = abs(dot(normal, normalize(vec3(0.25,-0.40,0.88))));
-    if (isnan(light)) light = 0.7;
     vec3 wood = vec3(0.72,0.51,0.30);
     vec3 cut = vec3(0.20,0.65,0.83);
     vec3 color = v_wall > 0.5 ? vec3(0.32,0.39,0.43)
         : mix(wood, cut, clamp(v_cut, 0.0, 1.0));
+    // La cara superior del heightfield tiene normal hacia +Z.
+    // La luz oblicua sigue a la camara, con ambiente para las pendientes oscuras.
+    // No cambiar la iluminacion del mapa de desviaciones, paredes ni bruto de entrada.
+    if (u_input_color.a < 0.0 && !u_show_deviation && v_wall < 0.5) {
+        if (normal.z < 0.0) normal = -normal;
+        float diffuse = max(dot(normal, u_relief_light), 0.0);
+        if (isnan(diffuse)) diffuse = 0.5;
+        fragColor = vec4(color * (0.32 + 0.68 * diffuse), 1.0);
+        return;
+    }
+    float light = abs(dot(normal, normalize(vec3(0.25,-0.40,0.88))));
+    if (isnan(light)) light = 0.7;
     // La clasificacion se muestrea por fragmento incluso en tiles planos.
     // No interpolar codigos entre muestras ni colorear paredes/entrada.
     if (u_show_deviation && v_wall < 0.5 && u_input_color.a < 0.0) {
@@ -315,6 +327,7 @@ void main(){
                     .ok_or_else(|| format!("Falta uniforme GPU: {name}"))
             };
             let u_mvp = uniform("u_mvp")?;
+            let u_relief_light = uniform("u_relief_light")?;
             let u_heights = uniform("u_heights")?;
             let u_mask = uniform("u_mask")?;
             let u_grid = uniform("u_grid")?;
@@ -386,6 +399,7 @@ void main(){
                 heights,
                 mask,
                 u_mvp,
+                u_relief_light,
                 u_heights,
                 u_mask,
                 u_grid,
@@ -645,6 +659,18 @@ void main(){
             gl.uniform_1_i32(Some(&self.u_deviation), 2);
             gl.uniform_1_i32(Some(&self.u_show_deviation), i32::from(show_deviation));
             gl.uniform_matrix_4_f32_slice(Some(&self.u_mvp), false, &mvp.to_cols_array());
+            // Las dos primeras filas de proyeccion * vista son los ejes de
+            // camara derecho y superior, escalados positivamente. Normalizarlos
+            // elimina zoom/aspecto tanto en perspectiva como en ortografica.
+            let right = glam::Vec3::new(mvp.x_axis.x, mvp.y_axis.x, mvp.z_axis.x)
+                .normalize_or_zero();
+            let up = glam::Vec3::new(mvp.x_axis.y, mvp.y_axis.y, mvp.z_axis.y)
+                .normalize_or_zero();
+            let relief_light = (right * -0.65 + up * 0.45 + right.cross(up) * 0.55)
+                .normalize_or_zero();
+            gl.uniform_3_f32(
+                Some(&self.u_relief_light), relief_light.x, relief_light.y, relief_light.z,
+            );
             gl.uniform_1_i32(Some(&self.u_heights), 0);
             gl.uniform_1_i32(Some(&self.u_mask), 1);
             gl.uniform_2_i32(

@@ -205,6 +205,12 @@ impl Settings {
     }
 }
 pub(super) trait Domain {
+    #[cfg(test)]
+    fn lateral_slot(&mut self, _a: XY, _b: XY, _cancel: &AtomicBool) -> Result<bool, String> {
+        Ok(false)
+    }
+    #[cfg(not(test))]
+    fn lateral_slot(&mut self, a: XY, b: XY, cancel: &AtomicBool) -> Result<bool, String>;
     fn nearby(&self, _end: XY, _limit: f64, _cancel: &AtomicBool) -> Result<Vec<XY>, String> {
         Ok(Vec::new())
     }
@@ -229,6 +235,15 @@ pub(super) trait Domain {
     ) -> Result<SweepReport, String>;
 }
 impl Domain for LevelMaterial<'_, '_> {
+    fn lateral_slot(&mut self, a: XY, b: XY, cancel: &AtomicBool) -> Result<bool, String> {
+        let d = 2. * self.nominal_radius_mm();
+        // Para ataques largos, buscar otra direccion antes de cruzar material intacto.
+        if distance(a, b) < 1.5 * d {
+            return Ok(false);
+        }
+        let report = self.preview_path(&[a, b], PathStart::AssumeEntry, cancel)?;
+        Ok(slot_at(&report.samples, d).is_some())
+    }
     fn nearby(&self, end: XY, limit: f64, cancel: &AtomicBool) -> Result<Vec<XY>, String> {
         self.nearby_sweeps(end, limit, cancel)
     }
@@ -596,6 +611,9 @@ fn choose_entry_impl(
             if !certify(domain, start, end, s, budget, cancel)? {
                 continue;
             }
+            if domain.lateral_slot(start, end, cancel)? {
+                continue;
+            }
             let mut path = begin(EntryKind::Lateral, start, s, s.context.z)?;
             stop(&mut path)?;
             point(&mut path, xyz(end, s.context.z), s)?;
@@ -617,6 +635,9 @@ fn choose_entry_impl(
             if !empty_at(domain, start, s, budget, cancel)?
                 || !certify(domain, start, end, s, budget, cancel)?
             {
+                continue;
+            }
+            if domain.lateral_slot(start, end, cancel)? {
                 continue;
             }
             let mut path = begin(EntryKind::Lateral, start, s, s.context.z)?;
@@ -644,6 +665,9 @@ fn choose_entry_impl(
                     || !empty_at(domain, start, s, budget, cancel)?
                     || !certify(domain, start, end, s, budget, cancel)?
                 {
+                    continue;
+                }
+                if domain.lateral_slot(start, end, cancel)? {
                     continue;
                 }
                 let mut path = begin(EntryKind::Lateral, start, s, s.context.z)?;
@@ -928,7 +952,33 @@ fn chain_rank(a: &[f64], b: &[f64]) -> bool {
         })
         .unwrap_or(false)
 }
+
+// Ancho equivalente sobre una ventana de un diametro. Integrar area evita
+// confundir ruido de discretizacion o picos cortos con ranurado sostenido.
+pub(super) fn slot_at(samples: &[super::material::LoadSample], diameter: f64) -> Option<XY> {
+    let (mut head, mut span, mut area, mut offset) = (0, 0., 0., 0.);
+    for s in samples {
+        span += s.length_mm;
+        area += s.removed_estimate_mm2;
+        while span > diameter + 1e-9 {
+            let a = &samples[head];
+            let trim = (span - diameter).min(a.length_mm - offset);
+            span -= trim;
+            area -= trim * a.load_ratio * diameter;
+            offset += trim;
+            if offset >= a.length_mm - 1e-10 {
+                head += 1;
+                offset = 0.;
+            }
+        }
+        if span >= diameter - 1e-9 && area >= 0.95 * diameter * diameter {
+            return Some(s.points_mm[1]);
+        }
+    }
+    None
+}
 struct ChainPreview {
+    slot: bool,
     over: f64,
     excess: f64,
     high: f64,
@@ -950,6 +1000,7 @@ fn chain_preview(
     *used += 1;
     let report = domain.preview_path(points, start, cancel)?;
     let mut m = ChainPreview {
+        slot: slot_at(&report.samples, 2. * domain.nominal_radius_mm()).is_some(),
         over: 0.0,
         excess: 0.0,
         high: 0.0,
@@ -991,11 +1042,34 @@ fn chain_choose_start(
     cancel: &AtomicBool,
 ) -> Result<Option<ChainStart>, String> {
     let mut best: Option<ChainStart> = None;
+    // Ordenar por cota inferior para no barrer repetidamente filas lejanas.
+    let mut order = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
         check_cancel(cancel)?;
-        if !n.pending {
-            continue;
+        if n.pending {
+            let [a, b] = n.full(axis, false);
+            push(
+                &mut order,
+                (
+                    i,
+                    previous.map_or(0., |q| distance(q, a).min(distance(q, b))),
+                ),
+            )?;
         }
+    }
+    if previous.is_some() && policy.distance_first {
+        order.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    }
+    for (i, lower) in order {
+        check_cancel(cancel)?;
+        if policy.distance_first
+            && best
+                .as_ref()
+                .is_some_and(|b| b.rank[0] == 0. && lower > b.rank[1] + 1e-7)
+        {
+            break;
+        }
+        let n = &nodes[i];
         for &reverse in match sense {
             PassSense::Unidirectional => &[false][..],
             PassSense::Bidirectional => &[false, true][..],
@@ -1037,7 +1111,7 @@ fn chain_choose_start(
                 + previous.map_or(0.0, |q| distance(q, xy(entry.points[0])));
             // Como chooseStart del laboratorio: evitar penetraciones, penalizar
             // sobrecarga, preferir continuidad topologica y coste de acceso.
-            let rank = if previous.is_some() && policy.distance_first {
+            let mut rank = if previous.is_some() && policy.distance_first {
                 // Variante distance del HTML. Las cadenas siguen requiriendo
                 // entrada certificada: no inventar traslados al nivel final.
                 [
@@ -1067,6 +1141,13 @@ fn chain_choose_start(
                     -m.removed,
                 ]
             };
+            // Prioridad: frente abierto, entrada superior, y solo entonces
+            // candidatos con ranura. En este ultimo grupo 1 mm de carga alta
+            // pesa como 200 mm de traslado. El replay tiene la ultima palabra.
+            if m.slot {
+                rank[0] += 2.;
+                rank[1] = m.high + 0.005 * cost;
+            }
             if best.as_ref().is_none_or(|b| chain_rank(&rank, &b.rank)) {
                 best = Some(ChainStart {
                     node: i,
@@ -1476,6 +1557,7 @@ pub(super) fn plan_chains(
         else {
             break;
         };
+        let seed_risk = seed.rank[0] >= 2.;
         let mut node = seed.node;
         let mut reverse = seed.reverse;
         let mut arrival = ChainArrival::Entry(seed.entry);
@@ -1485,7 +1567,7 @@ pub(super) fn plan_chains(
             let mut prefix = arrival.prefix()?;
             let start = *prefix.last().ok_or("Llegada sin puntos")?;
             let full = nodes[node].full(graph.axis, reverse);
-            let selected = if sense == PassSense::Bidirectional {
+            let mut selected = if sense == PassSense::Bidirectional {
                 let choices = chain_candidates(
                     &nodes,
                     node,
@@ -1526,7 +1608,45 @@ pub(super) fn plan_chains(
             } else {
                 None
             };
-            let end = selected.as_ref().map_or(full[1], |c| c.end);
+
+            // Un giro puede desembocar en una fila que se prolonga mas alla
+            // del lateral abierto. Conservar pendiente la cola de esa fila.
+
+            let mut end = selected.as_ref().map_or(full[1], |c| c.end);
+            let mut split = false;
+            let along = if graph.axis == super::passes::PassAxis::X {
+                0
+            } else {
+                1
+            };
+            let d = 2. * domain.nominal_radius_mm();
+            let test = match &arrival {
+                ChainArrival::Entry(_) => seed_risk,
+                ChainArrival::Link(l) => {
+                    let prev = out.passes.last().ok_or("Enlace sin pasada precedente")?;
+                    let ext = (end[along] - prev.points[0][along]) * if reverse { -1. } else { 1. };
+                    ext > 0. || distance(l.points[0], start) > d * 0.5
+                }
+            };
+            if test {
+                if turn_previews >= turn_limits.max_previews {
+                    return Err("Presupuesto de anticipaciones de giro agotado".into());
+                }
+                turn_previews += 1;
+                let mut check = prefix.clone();
+                push(&mut check, end)?;
+                let prediction = domain.preview_path(&check, arrival.start(), cancel)?;
+                if let Some(hit) = slot_at(&prediction.samples, d) {
+                    // Retroceder desde el final de la ventana y exigir avance util.
+                    let span =
+                        (hit[along] - start[along]) * if reverse { -1. } else { 1. } - 0.55 * d;
+                    if span > 0.6 * d && span < distance(start, end) - 1e-4 {
+                        end = add(start, heading([start, end])?, span);
+                        selected = None;
+                        split = true;
+                    }
+                }
+            }
             if distance(start, end) <= 2e-6 {
                 return Err("Pasada de cadena degenerada".into());
             }
@@ -1549,7 +1669,11 @@ pub(super) fn plan_chains(
                     metrics: metrics(&report, target, cancel)?,
                 },
             )?;
-            nodes[node].pending = false;
+            if split {
+                nodes[node].along[reverse as usize] = end[along];
+            } else {
+                nodes[node].pending = false;
+            }
             previous = Some(end);
             let Some(next) = selected else {
                 break;
@@ -1585,6 +1709,22 @@ mod tests {
     use super::super::turns::LinkedPass;
     use super::*;
     use std::sync::atomic::Ordering;
+    #[test]
+    fn rough_z_slot_window_tracks_length_and_ignores_short_peaks() {
+        let mut samples = Vec::new();
+        for i in 0..24 {
+            let x = i as f64 / 2.;
+            let load = if i < 12 { 0.25 } else { 1. };
+            samples.push(LoadSample {
+                points_mm: [[x, 0.], [x + 0.5, 0.]],
+                length_mm: 0.5,
+                removed_estimate_mm2: 3. * load,
+                load_ratio: load,
+            });
+        }
+        assert_eq!(slot_at(&samples[..23], 6.), None);
+        assert_eq!(slot_at(&samples, 6.), Some([12., 0.]));
+    }
     fn settings(fallback: EntryFallback, lateral: bool) -> Settings {
         Settings::new(
             Context {

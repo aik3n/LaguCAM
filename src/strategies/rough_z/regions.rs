@@ -229,6 +229,138 @@ pub(super) fn select(
     })
 }
 
+// El eje preferido proporciona la cobertura de referencia. Cada muestra que
+// no resuelve el contorno se asigna a una pasada transversal. Agrupar filas
+// que necesiten la misma transversal para contabilizar su coste una sola vez.
+pub(super) fn cross_axes(
+    primary: &mut PassGraph,
+    other: &mut PassGraph,
+    paths: &[Vec<XY>],
+    domain: &LevelMaterial<'_, '_>,
+    limits: PassLimits,
+    cancel: &AtomicBool,
+) -> Result<usize, String> {
+    let d = 2. * domain.nominal_radius_mm();
+    let mut owner = filled(domain.sample_count(), NONE)?;
+    let mut visits = 0;
+    let boundary = NONE - 1;
+    for path in paths {
+        for w in path.windows(2) {
+            domain.footprint(w[0], w[1], &mut visits, cancel, |k| owner[k] = boundary)?;
+        }
+    }
+    let mut price = Vec::new();
+    price
+        .try_reserve_exact(other.rows.iter().map(|r| r.intervals.len()).sum())
+        .map_err(|_| "Sin memoria para precios XY")?;
+    for row in &other.rows {
+        check_cancel(cancel)?;
+        for iv in &row.intervals {
+            let id = price.len();
+            let [a, b] = iv.along_mm;
+            price.push(b - a + 2. * d);
+            if !iv.possible_cut {
+                continue;
+            }
+            domain.footprint(
+                other.axis.point(a, row.across_mm),
+                other.axis.point(b, row.across_mm),
+                &mut visits,
+                cancel,
+                |k| {
+                    let prev = owner[k];
+                    if prev == NONE || (prev != boundary && price[id] < price[prev]) {
+                        owner[k] = id;
+                    }
+                },
+            )?;
+        }
+    }
+    let n = primary
+        .rows
+        .iter()
+        .map(|r| r.intervals.len())
+        .sum::<usize>();
+    let size = n
+        .checked_add(price.len())
+        .ok_or("Numero de cruces fuera de rango")?;
+    let mut parent = filled(size, 0)?;
+    for (i, p) in parent.iter_mut().enumerate() {
+        *p = i;
+    }
+    let mut savings = filled(n, 0.)?;
+    let mut i = 0;
+    let mut seen = filled(price.len(), NONE)?;
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(price.len())
+        .map_err(|_| "Sin memoria para cruces XY")?;
+    for row in &primary.rows {
+        check_cancel(cancel)?;
+        for iv in &row.intervals {
+            let [a, b] = iv.along_mm;
+            let mut missing = false;
+            ids.clear();
+            domain.footprint(
+                primary.axis.point(a, row.across_mm),
+                primary.axis.point(b, row.across_mm),
+                &mut visits,
+                cancel,
+                |k| match owner[k] {
+                    NONE => missing = true,
+                    v if v != boundary && seen[v] != i => {
+                        seen[v] = i;
+                        ids.push(v)
+                    }
+                    _ => {}
+                },
+            )?;
+            if !missing && !ids.is_empty() {
+                savings[i] = b - a + 2. * d;
+                for &v in &ids {
+                    let x = root(&mut parent, i);
+                    let y = root(&mut parent, n + v);
+                    if x != y {
+                        parent[x.max(y)] = x.min(y);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    let mut cost = filled(n, (0., 0.))?;
+    for (i, p) in savings.iter().enumerate() {
+        cost[root(&mut parent, i)].0 += p;
+    }
+    for (i, p) in price.iter().enumerate() {
+        let j = root(&mut parent, n + i);
+        if j < n {
+            cost[j].1 += p;
+        }
+    }
+    // Exigir el 15 % de margen sobre longitud mas dos diametros por acceso.
+    if !cost.iter().any(|&(a, b)| b < 0.85 * a) {
+        return Ok(0);
+    }
+    let mut count = 0;
+    let mut id = 0;
+    for (g, cross) in [(primary, false), (other, true)] {
+        for row in &mut g.rows {
+            check_cancel(cancel)?;
+            row.intervals.retain(|_| {
+                let j = root(&mut parent, id);
+                id += 1;
+                let switch = j < n && cost[j].1 < 0.85 * cost[j].0;
+                if switch && cross {
+                    count += 1;
+                }
+                switch == cross
+            });
+        }
+        g.edges = build_edges(&g.rows, limits, cancel)?;
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -314,6 +446,60 @@ mod tests {
                 max_queries: 10000,
                 max_edges: 100,
             };
+
+            // Un racimo estrecho se puede cubrir con una sola transversal.
+            // La fila aislada debe conservarse, en ambos sentidos de ejes.
+            let mut rows: Vec<_> = (0..8)
+                .map(|i| PassRow {
+                    across_mm: 3. + i as f64 * 0.5,
+                    intervals: vec![PassInterval {
+                        along_mm: [4.99, 5.01],
+                        possible_cut: true,
+                    }],
+                    uncertified: vec![],
+                })
+                .collect();
+            rows.push(PassRow {
+                across_mm: 16.,
+                intervals: vec![PassInterval {
+                    along_mm: [12., 17.],
+                    possible_cut: true,
+                }],
+                uncertified: vec![],
+            });
+            let mut base = PassGraph {
+                axis,
+                pitch_mm: Some(0.5),
+                rows,
+                edges: vec![],
+                queries: 0,
+            };
+            let mut other = PassGraph {
+                axis: if axis == PassAxis::X {
+                    PassAxis::Y
+                } else {
+                    PassAxis::X
+                },
+                pitch_mm: Some(0.5),
+                rows: vec![PassRow {
+                    across_mm: 5.,
+                    intervals: vec![PassInterval {
+                        along_mm: [2., 8.],
+                        possible_cut: true,
+                    }],
+                    uncertified: vec![],
+                }],
+                edges: vec![],
+                queries: 0,
+            };
+            assert_eq!(
+                cross_axes(&mut base, &mut other, &[], &material, limits, &cancel).unwrap(),
+                1
+            );
+            assert!(base.rows[..8].iter().all(|r| r.intervals.is_empty()));
+            assert_eq!(base.rows[8].intervals.len(), 1);
+            assert_eq!(other.rows[0].intervals.len(), 1);
+            assert_eq!(material.areas(), before);
             let path = |y, a, b| vec![axis.point(a, y), axis.point(b, y)];
             let mut contours = vec![
                 path(2., 3., 7.),

@@ -140,7 +140,7 @@ impl LevelGeometry<'_> {
     ) -> Result<PassGraph, String> {
         let bounds = scan_bounds(&self.level)?;
         if let Some(section) = &self.planar {
-            return section.graph(bounds, params, limits, cancel);
+            return section.oriented_graph(self.level.inputs, bounds, params, limits, cancel);
         }
         build_graph(bounds, self.level.radius, params, limits, cancel, |a, b| {
             self.classify_segment_envelope(a, b, cancel)

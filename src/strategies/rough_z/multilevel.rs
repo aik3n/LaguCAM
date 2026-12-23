@@ -1779,12 +1779,44 @@ impl PlanarSection {
     }
     // buildPassGraph / sections: intervalo del bruto dilatado, interseccion
     // con el espacio de trabajo, resta de offsets analiticos y adyacencias.
+    pub(super) fn oriented_graph(
+        &self,
+        inputs: LevelInputs<'_>,
+        bounds: Option<Rect>,
+        params: PassParameters,
+        limits: PassLimits,
+        cancel: &AtomicBool,
+    ) -> Result<super::passes::PassGraph, String> {
+        if self.axis != params.axis
+            && let Some(grid) = &self.grid
+        {
+            let empty = ProbeTopology {
+                points: Vec::new(),
+                adjacency: Vec::new(),
+                edges: Vec::new(),
+                chains: Vec::new(),
+            };
+            let section = Self::new(&empty, inputs, params.axis, self.tool, cancel)?;
+            return section.graph_with_grid(bounds, params, limits, cancel, Some(grid));
+        }
+        self.graph(bounds, params, limits, cancel)
+    }
     pub(super) fn graph(
         &self,
         bounds: Option<Rect>,
         params: PassParameters,
         limits: PassLimits,
         cancel: &AtomicBool,
+    ) -> Result<super::passes::PassGraph, String> {
+        self.graph_with_grid(bounds, params, limits, cancel, self.grid.as_ref())
+    }
+    fn graph_with_grid(
+        &self,
+        bounds: Option<Rect>,
+        params: PassParameters,
+        limits: PassLimits,
+        cancel: &AtomicBool,
+        grid: Option<&grid_plan::GridDomain>,
     ) -> Result<super::passes::PassGraph, String> {
         use super::passes::{PassGraph, PassInterval, PassRow, build_edges};
         let mut graph = PassGraph {
@@ -1853,7 +1885,7 @@ impl PlanarSection {
                 let hi = (self.material.max[along] + dx).min(bounds.max[along]);
                 self.offset
                     .intervals(y, &mut crossings, &mut excluded, cancel)?;
-                if let Some(grid) = &self.grid {
+                if let Some(grid) = grid {
                     grid.append_intervals(
                         along,
                         y,
@@ -3736,21 +3768,37 @@ impl Execution {
         // Sin prueba de material libre, las entradas independientes usan el despeje global.
         let grid = g.planar.as_ref().and_then(|v| v.grid.as_ref());
         let use_local = if let Some(grid) = grid {
-            // Solo enlaces sobre material vaciado. Sin prueba, mantener el despeje global.
-            local += resolution;
-            !matches!(e.kind, EntryKind::Ramp | EntryKind::Helix)
-                && p.void_height_percent > 0.0
-                && local < safe
-                && g.level.inputs.obstacles.is_empty()
-                && heights.clear(source, dest, r, local - resolution, budget, cancel)?
-                && grid.free_transfer(
-                    source,
-                    dest,
-                    r,
-                    g.level.inputs.allowance_mm,
-                    local,
-                    cancel,
-                )?
+            // Buscar una cota intermedia certificada antes del despeje global.
+            let mut found = false;
+            if p.void_height_percent > 0. && g.level.inputs.obstacles.is_empty() {
+                let base = local + resolution;
+                for h in [
+                    base,
+                    base + step,
+                    base + 3. * step,
+                    base + 7. * step,
+                    base + 15. * step,
+                ] {
+                    if h >= safe {
+                        break;
+                    }
+                    if heights.clear(source, dest, r, h - resolution, budget, cancel)?
+                        && grid.free_transfer(
+                            source,
+                            dest,
+                            r,
+                            g.level.inputs.allowance_mm,
+                            h,
+                            cancel,
+                        )?
+                    {
+                        found = true;
+                        local = h;
+                        break;
+                    }
+                }
+            }
+            found
         } else {
             !planar_preview
                 && !matches!(e.kind, EntryKind::Ramp | EntryKind::Helix)

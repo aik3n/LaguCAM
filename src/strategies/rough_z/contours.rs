@@ -2743,6 +2743,8 @@ fn lab_replay_slice(
 // recorren consecutivamente: descartar la anterior antes de construir otra.
 #[derive(Default)]
 struct CandidateGraphs {
+    primary_only: bool,
+    transverse: usize,
     support: bool,
     main: Option<(f64, PassGraph)>,
     recovery: Option<(f64, PassGraph)>,
@@ -2767,6 +2769,151 @@ fn cached_pass_graph<'a>(
     Ok((graph, reused))
 }
 
+// Mover solo cadenas completas independientes. Mantener el primer y ultimo
+// acceso para no romper enlaces con otros grupos. No invertir el corte.
+#[derive(Clone, Copy)]
+struct RouteChain {
+    first: usize,
+    end: usize,
+    start: XY,
+    finish: XY,
+    lo: XY,
+    hi: XY,
+}
+impl RouteChain {
+    fn include(&mut self, p: XY) {
+        for k in 0..2 {
+            self.lo[k] = self.lo[k].min(p[k]);
+            self.hi[k] = self.hi[k].max(p[k]);
+        }
+        self.finish = p;
+    }
+    fn separate(&self, b: &Self, margin: f64) -> bool {
+        (0..2).any(|k| self.hi[k] + margin < b.lo[k] || b.hi[k] + margin < self.lo[k])
+    }
+}
+fn shorten_transfers<T>(
+    paths: &mut [T],
+    margin: f64,
+    cancel: &AtomicBool,
+    describe: impl Fn(&T) -> (Option<&EntryPath>, &[XY], &[XY]),
+) -> Result<(), String> {
+    let mut chains: Vec<RouteChain> = Vec::new();
+    for (i, p) in paths.iter().enumerate() {
+        check_cancel(cancel)?;
+        let (entry, link, points) = describe(p);
+        if let Some(e) = entry {
+            let a = e.points.first().ok_or("Entrada sin origen")?;
+            let start = [a[0], a[1]];
+            let mut chain = RouteChain {
+                first: i,
+                end: i,
+                start,
+                finish: start,
+                lo: start,
+                hi: start,
+            };
+            for q in &e.points {
+                chain.include([q[0], q[1]]);
+            }
+            push(&mut chains, chain)?;
+        }
+        if let Some(chain) = chains.last_mut() {
+            chain.end = i + 1;
+            for &q in link.iter().chain(points) {
+                chain.include(q);
+            }
+        }
+    }
+    let travel = |a: RouteChain, b: RouteChain| length(a.finish, b.start);
+    for _ in 0..3 {
+        let mut changed = false;
+        for i in 1..chains.len().saturating_sub(2) {
+            check_cancel(cancel)?;
+            let (mut gain, mut best) = (1e-6, i);
+            let (a, b) = (chains[i - 1], chains[i]);
+            for j in i + 1..(i + 32).min(chains.len() - 1) {
+                let c = chains[j];
+                if !c.separate(&b, margin) || !(i + 1..j).all(|k| c.separate(&chains[k], margin)) {
+                    continue;
+                }
+                let (u, v) = (chains[j - 1], chains[j + 1]);
+                let saving = travel(a, b) + travel(u, c) + travel(c, v)
+                    - travel(a, c)
+                    - travel(c, b)
+                    - travel(u, v);
+                if saving > gain {
+                    gain = saving;
+                    best = j;
+                }
+            }
+            if best > i {
+                let first = chains[i].first;
+                let last = chains[best].end;
+                let n = last - chains[best].first;
+                paths[first..last].rotate_right(n);
+                chains[i..=best].rotate_right(1);
+                chains[i].first = first;
+                chains[i].end = first + n;
+                for c in &mut chains[i + 1..=best] {
+                    c.first += n;
+                    c.end += n;
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(())
+}
+
+// El limite abarca enlaces y cambios de bloque. Solo una nueva entrada
+// independiente interrumpe la ventana. Saturar el ruido superior al 100 %.
+fn sustained_slot(
+    blocks: &[FeedBlock],
+    diameter: f64,
+    cancel: &AtomicBool,
+) -> Result<Option<XY>, String> {
+    let mut window = std::collections::VecDeque::<(f64, f64)>::new();
+    let (mut width, mut area) = (0., 0.);
+    let limit = 2. * diameter;
+    for block in blocks {
+        if block.entry_feed_mm_min.is_some() {
+            window.clear();
+            width = 0.;
+            area = 0.;
+        }
+        for sample in &block.samples {
+            check_cancel(cancel)?;
+            let dl = length(sample.points_mm[0], sample.points_mm[1]);
+            let ratio = sample.load_ratio.min(1.);
+            window
+                .try_reserve(1)
+                .map_err(|_| "Sin memoria para verificar ranurado")?;
+            window.push_back((dl, ratio));
+            width += dl;
+            area += dl * ratio;
+            while width > limit + 1e-9 {
+                let Some((len, load)) = window.front_mut() else {
+                    return Err("Ventana de carga incoherente".into());
+                };
+                let trim = (*len).min(width - limit);
+                area -= trim * *load;
+                width -= trim;
+                *len -= trim;
+                if *len <= 1e-10 {
+                    window.pop_front();
+                }
+            }
+            if width >= limit - 1e-9 && area >= 0.95 * limit {
+                return Ok(Some(sample.points_mm[1]));
+            }
+        }
+    }
+    Ok(None)
+}
 const LAB_CANDIDATES: [(bool, f64, bool); 6] = [
     (false, 1.0, false),
     (true, 1.0, false),
@@ -2938,8 +3085,15 @@ impl LevelGeometry<'_> {
         } else {
             &order[..]
         };
-        for (retry, &index) in attempts.iter().enumerate() {
-            graphs.support = retry > 0;
+
+        let mut selected_cross = 0;
+        for (retry, &index) in attempts[..1].iter().chain(attempts.iter()).enumerate() {
+            if retry == 1 && graphs.transverse == 0 {
+                continue;
+            }
+            graphs.primary_only = retry > 0;
+            graphs.support = retry > 1;
+            graphs.transverse = 0;
             let (distance_first, density, compact) = LAB_CANDIDATES[index];
             check_cancel(cancel)?;
             let trace = TracePhase::start(
@@ -3002,10 +3156,35 @@ impl LevelGeometry<'_> {
                 candidate.rounding_replay_queries
             ));
             trace.finish();
-            if best.as_ref().is_none_or(|(_, old)| lab_better(&rank, old)) {
-                best = Some((candidate, rank));
+            // Comparar la alternativa mixta con la de referencia antes de aceptar.
+            // En empate de accesos solo conservar XY si reduce coste y no deja mas material.
+            if best.as_ref().is_none_or(|(_, old)| {
+                if retry == 1 {
+                    rank[0] < old[0]
+                        || (rank[0] == old[0] && (rank[1] + 1e-7 < old[1] || rank[3] <= old[3]))
+                } else {
+                    lab_better(&rank, old)
+                }
+            }) {
+                // Validar incluso los enlaces y los contornos antes de aceptar.
+                if let Some(confirmed) = self.confirm_candidate(
+                    candidate,
+                    pass_params,
+                    material_params,
+                    material_limits,
+                    turn_limits,
+                    entry_params,
+                    entry_limits,
+                    params,
+                    limits,
+                    cancel,
+                )? {
+                    selected_cross = graphs.transverse;
+                    best = Some((confirmed, rank));
+                }
             }
             if grid
+                && graphs.transverse == 0
                 && best.as_ref().is_some_and(|(p, _)| {
                     p.main.deferred.is_empty() && p.counts.entry_not_found == 0
                 })
@@ -3013,16 +3192,35 @@ impl LevelGeometry<'_> {
                 break;
             }
         }
-        // El replay final no consume los grafos. Liberarlos antes de reservar
-        // el dominio fresco y las muestras de avance de la ruta elegida.
-        drop(graphs);
-        check_cancel(cancel)?;
-        let (mut plan, _) = best.ok_or_else(|| "No hay candidato Z".to_string())?;
+
+        let (plan, _) = best.ok_or_else(|| {
+            format!(
+                "No hay una trayectoria sin ranurado sostenido en Z={:.3} mm",
+                self.level.inputs.z_mm
+            )
+        })?;
         trace_line(format_args!(
-            "SELECTED z={} candidate={}",
+            "SELECTED z={} candidate={} transverse={selected_cross}",
             self.level.inputs.z_mm,
             plan.selected_lab_candidate + 1
         ));
+
+        Ok(plan)
+    }
+    fn confirm_candidate(
+        &mut self,
+        mut plan: ComplementedLevel,
+        pass_params: PassParameters,
+        material_params: MaterialParameters,
+        material_limits: MaterialLimits,
+        turn_limits: TurnLimits,
+        entry_params: EntryParameters,
+        entry_limits: EntryLimits,
+        params: ComplementParameters,
+        limits: ComplementLimits,
+        cancel: &AtomicBool,
+    ) -> Result<Option<ComplementedLevel>, String> {
+        let grid = self.planar.as_ref().is_some_and(|p| p.uses_grid());
         let trace = TracePhase::start(
             "selected_feed_replay",
             Some(self.level.inputs.z_mm),
@@ -3041,6 +3239,25 @@ impl LevelGeometry<'_> {
             },
             entry_limits,
         )?;
+        if grid {
+            let margin = 2. * radius + 2. * material_params.cell_mm;
+            shorten_transfers(&mut plan.main.passes, margin, cancel, |p| {
+                (
+                    p.entry.as_ref(),
+                    p.link_from_previous
+                        .as_ref()
+                        .map_or(&[][..], |l| l.points.as_slice()),
+                    &p.points,
+                )
+            })?;
+            shorten_transfers(&mut plan.complementary, margin, cancel, |p| {
+                match &p.access {
+                    ComplementAccess::Entry(e) => (Some(e), &[], &p.points),
+                    ComplementAccess::Link { link, .. } => (None, &link.points, &p.points),
+                    ComplementAccess::StoppedLink { points, .. } => (None, points, &p.points),
+                }
+            })?;
+        }
         let expected = plan.remaining;
         let expected_residual = plan.residual;
         let rounding_previews = plan.rounding_replay_previews;
@@ -3079,10 +3296,14 @@ impl LevelGeometry<'_> {
         }
         plan.rounding_replay_previews = rounding_previews;
         capture.schedule.replay_queries = budget.queries;
+        if let Some(pt) = sustained_slot(&capture.schedule.blocks, 2. * radius, cancel)? {
+            trace_line(format_args!("SLOT_REJECT z={z} pt={pt:?}"));
+            return Ok(None);
+        }
         plan.feed = capture.schedule;
         check_cancel(cancel)?;
         trace.finish();
-        Ok(plan)
+        Ok(Some(plan))
     }
 
     fn plan_lab_candidate(
@@ -3201,13 +3422,33 @@ impl LevelGeometry<'_> {
         let regional = !graphs.support
             && params.contour
             && self.planar.as_ref().is_some_and(|p| p.uses_grid());
+
+        let mut cross = if !graphs.primary_only && regional && bounds.is_some() {
+            use super::passes::PassAxis;
+            let axis = match pass_params.axis {
+                PassAxis::X => PassAxis::Y,
+                PassAxis::Y => PassAxis::X,
+            };
+            Some(self.build_axial_pass_graph(
+                PassParameters {
+                    axis,
+                    max_step_percent: main_step,
+                    ..pass_params
+                },
+                pass_limits,
+                s.cut_top_mm(),
+                cancel,
+            )?)
+        } else {
+            None
+        };
         let trace = TracePhase::start("initial_material_grid", Some(z), Some(index + 1));
         let mut domain = self.level_material(material_params, material_limits, cancel)?;
         trace.finish();
         let mut counts = ComplementCounts::default();
         let mut prior = Budget::default();
         let mut prepared = None;
-        let selected;
+        let mut selected;
         let graph = if regional && let Some(area) = bounds {
             let mut chunks = domain.with_radial_reserve(0., |m| {
                 offset_chunks(
@@ -3225,13 +3466,36 @@ impl LevelGeometry<'_> {
                 )
             })?;
             selected = super::regions::select(graph, &mut chunks, &domain, pass_limits, z, cancel)?;
+            if let Some(other) = cross.as_mut() {
+                let count = super::regions::cross_axes(
+                    &mut selected,
+                    other,
+                    &chunks,
+                    &domain,
+                    pass_limits,
+                    cancel,
+                )?;
+                trace_line(format_args!(
+                    "AXES z={z} preferred={:?} retained={} transverse={count}",
+                    selected.axis,
+                    selected
+                        .rows
+                        .iter()
+                        .map(|r| r.intervals.len())
+                        .sum::<usize>()
+                ));
+                graphs.transverse = count;
+                if count == 0 {
+                    cross = None;
+                }
+            }
             prepared = Some(chunks);
             &selected
         } else {
             graph
         };
         let trace = TracePhase::start("main_chains_entries_links", Some(z), Some(index + 1));
-        let main = plan_chains(
+        let mut main = plan_chains(
             graph,
             sense,
             &mut domain,
@@ -3243,6 +3507,34 @@ impl LevelGeometry<'_> {
             policy,
             cancel,
         )?;
+        if let Some(other) = &cross {
+            let extra = plan_chains(
+                other,
+                sense,
+                &mut domain,
+                s,
+                target,
+                planning_limits,
+                turn_params,
+                turn_limits,
+                policy,
+                cancel,
+            )?;
+
+            main.passes.extend(extra.passes);
+            main.deferred.extend(extra.deferred);
+            main.remaining_at_level = extra.remaining_at_level;
+            main.uncertified_intervals += extra.uncertified_intervals;
+            main.initial_transit_intervals += extra.initial_transit_intervals;
+            main.geometry_queries = main
+                .geometry_queries
+                .checked_add(extra.geometry_queries)
+                .ok_or("Consultas XY fuera de rango")?;
+            main.entry_candidates = main
+                .entry_candidates
+                .checked_add(extra.entry_candidates)
+                .ok_or("Entradas XY fuera de rango")?;
+        }
         trace.finish();
         trace_line(format_args!(
             "CHAINS z={z} candidate={} passes={} deferred={} access_queries={} entry_candidates={}",
@@ -3468,6 +3760,74 @@ mod tests {
     use super::super::passes::{PassAxis, PassInterval, PassRow};
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn rough_z_sustained_slot_spans_links_but_not_independent_entries() {
+        let c = AtomicBool::new(false);
+        let block = |x: f64, load: f64, entry: bool| FeedBlock {
+            entry_feed_mm_min: entry.then_some(100.),
+            samples: (0..16)
+                .map(|i| {
+                    let a = x + i as f64 * 0.375;
+                    FeedSample {
+                        points_mm: [[a, 0.], [a + 0.375, 0.]],
+                        load_ratio: load,
+                        feed_mm_min: 100.,
+                        reduced: false,
+                    }
+                })
+                .collect(),
+        };
+        let check = |v: &[FeedBlock]| sustained_slot(v, 6., &c).unwrap();
+        assert_eq!(
+            check(&[block(0., 1., true), block(6., 1., false)]),
+            Some([12., 0.])
+        );
+        assert_eq!(check(&[block(0., 1., true), block(6., 1., true)]), None);
+        assert_eq!(check(&[block(0., 1.4, true), block(6., 0.4, false)]), None);
+        assert_eq!(
+            check(&[
+                block(0., 0., true),
+                block(6., 1., false),
+                block(12., 1., false)
+            ]),
+            Some([17.625, 0.]) // 31 de 32 muestras, primera ventana que alcanza el 95 %
+        );
+    }
+    #[test]
+    fn rough_z_transfers_relocate_whole_independent_chains_only() {
+        let cancel = AtomicBool::new(false);
+        let make = |x: f64, entry: bool| {
+            (
+                entry.then_some(EntryPath {
+                    kind: EntryKind::Air,
+                    points: vec![[x, 0., 20.], [x, 0., 0.]],
+                    stop_at: vec![],
+                    level_start: 1,
+                }),
+                [[x, 0.], [x + 1., 0.]],
+            )
+        };
+        let mut v = vec![
+            make(0., true),
+            make(80., true),
+            make(10., true),
+            make(11., false),
+            make(100., true),
+        ];
+        for margin in [75., 6.] {
+            shorten_transfers(&mut v, margin, &cancel, |p| (p.0.as_ref(), &[], &p.1)).unwrap();
+            let xs: Vec<_> = v.iter().map(|p| p.1[0][0]).collect();
+            assert_eq!(
+                xs,
+                if margin > 6. {
+                    vec![0., 80., 10., 11., 100.]
+                } else {
+                    vec![0., 10., 11., 80., 100.]
+                }
+            );
+        }
+    }
     #[test]
     fn rough_z_contours_graph_cache_keeps_only_active_pitch() {
         let c = AtomicBool::new(false);

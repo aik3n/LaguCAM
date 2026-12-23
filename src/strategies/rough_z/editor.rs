@@ -86,7 +86,7 @@ pub(crate) fn show_strategy_fields(
                 ui.radio_value(&mut p.direction, RoughZDirection::X, "Eje X");
                 ui.radio_value(&mut p.direction, RoughZDirection::Y, "Eje Y");
             });
-            help(ui, "rough_z_direction_help", "Dirección", "Ejes del modelo transformado, no del cero de trabajo. Define la dirección de las pasadas paralelas.");
+            help(ui, "rough_z_direction_help", "Dirección", "Ejes del modelo transformado, no del cero de trabajo. Con contornos activados en Z-grid, es el eje preferido. El desbaste puede combinar X e Y por zonas según la cobertura y el coste estimado. Sin contornos se usa el eje elegido.");
             ui.end_row();
             operation_editor_label(ui, "Recorrido de pasadas:");
             egui::ComboBox::from_id_salt("rough_z_sense").width(240.0)
