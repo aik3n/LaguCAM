@@ -1,7 +1,7 @@
 //! Edicion grafica de los cuatro margenes exteriores del montaje.
 use crate::{
     gizmo_projection::Axis,
-    options::GizmoSnap,
+    options::SnapRule,
     project::{Project, selection::Selection, workspace::Workspace},
 };
 use eframe::egui;
@@ -23,6 +23,10 @@ struct Frame {
     model_min: [f64; 3],
     model_max: [f64; 3],
 }
+pub(crate) fn snap_context(project: &Project) -> bool {
+    context(project).is_some()
+}
+
 fn context(project: &Project) -> Option<Frame> {
     if project.selection != Selection::Workspace || !project.workspace.visible {
         return None;
@@ -39,9 +43,8 @@ fn context(project: &Project) -> Option<Frame> {
         model_max: model.bounds.max,
     })
 }
-fn edited(original: Workspace, index: usize, delta: f64, snap: GizmoSnap) -> Option<Workspace> {
-    let value = original.margins[index] + delta;
-    let value = snap.step_mm().map_or(value, |s| (value / s).round() * s);
+fn edited(original: Workspace, index: usize, delta: f64, snap: SnapRule) -> Option<Workspace> {
+    let value = snap.apply(original.margins[index], delta);
     if !value.is_finite() {
         return None;
     }
@@ -175,7 +178,7 @@ struct Drag {
     frame: Frame,
     rect: egui::Rect,
     mvp: Mat4,
-    snap: GizmoSnap,
+    snap: SnapRule,
     moved: bool,
 }
 #[derive(Default)]
@@ -200,7 +203,7 @@ impl WorkspaceGizmo {
         mvp: Mat4,
         can_start: bool,
         enabled: bool,
-        snap: GizmoSnap,
+        snap: SnapRule,
         reserved: &[Option<egui::Rect>],
     ) -> bool {
         let (pressed, down, released, pointer, focused) = ui.ctx().input(|i| {

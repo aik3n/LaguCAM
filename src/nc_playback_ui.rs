@@ -3496,6 +3496,12 @@ impl NcPlaybackUi {
         }
     }
 
+    pub(crate) fn scene_visible(&self, project: &Project) -> bool {
+        self.open && self.projection_current(project)
+            && (!self.compact_generated || self.compact_visible(project))
+            && project.model.is_some() && project.stock.is_some()
+    }
+
     pub fn paint(
         &self,
         ui: &egui::Ui,
@@ -3507,11 +3513,9 @@ impl NcPlaybackUi {
         pan: glam::Vec3,
         projection: Projection,
         trail_settings: crate::options::TrailSettings,
+        relief_mode: crate::options::ReliefMode,
     ) {
-        if !self.open
-            || !self.projection_current(project)
-            || (self.compact_generated && !self.compact_visible(project))
-        {
+        if !self.scene_visible(project) {
             return;
         }
         let Some(pb) = &self.playback else {
@@ -3568,7 +3572,9 @@ impl NcPlaybackUi {
                 } else {
                     None
                 };
-                crate::nc_scene_gl::Scene::from_sparse_surface(surface).with_deviation(overlay)
+                crate::nc_scene_gl::Scene::from_sparse_surface(surface)
+                    .with_deviation(overlay)
+                    .with_relief_mode(relief_mode)
             });
         let dense_scene = self
             .material

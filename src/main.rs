@@ -1768,16 +1768,37 @@ impl App {
             && !self.cam.calculation_running()
             && self.batch_calculation.is_none()
             && self.pending_cam_command.is_none();
+        let snap_control_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 10.0, rect.bottom() - 36.0),
+            egui::vec2(360.0, 26.0),
+        );
+        let show_snap_control = rect.width() >= 380.0 && rect.height() >= 80.0
+            && ((area_gizmo_enabled && (
+                self.operation_editor.snap_context(&self.project)
+                || origin_gizmo::snap_context(&self.project)
+                || stock_gizmo::snap_context(&self.project)
+                || workspace_gizmo::snap_context(&self.project)))
+                || (gizmo_enabled && obstacle_gizmo::snap_context(&self.project)))
+            && !self.nc_playback_ui.scene_visible(&self.project);
+        // Bloquear inicio de gestos del visor cuando la pulsacion pertenece al control.
+        let (over_snap_control, snap_press) = if show_snap_control {
+            ui.ctx().input(|i| (
+                i.pointer.hover_pos().is_some_and(|p| snap_control_rect.contains(p)),
+                i.pointer.press_origin().is_some_and(|p| snap_control_rect.contains(p)),
+            ))
+        } else { (false, false) };
+        let over_viewport_control = over_projection_control || over_snap_control || snap_press;
         let area_reserved = [
             cube_rect,
             show_projection_control.then_some(projection_control_rect),
+            show_snap_control.then_some(snap_control_rect),
         ];
         let area_blocks_navigation = self.operation_editor.update_area_gizmo(
             ui,
             &self.project,
             rect,
             gizmo_mvp,
-            response.hovered() && !over_projection_control && !over_nav_cube,
+            response.hovered() && !over_viewport_control && !over_nav_cube,
             area_gizmo_enabled,
             self.options.gizmo_snap(),
             &area_reserved,
@@ -1788,7 +1809,7 @@ impl App {
             rect,
             gizmo_mvp,
             response.hovered()
-                && !over_projection_control
+                && !over_viewport_control
                 && !over_nav_cube
                 && !area_blocks_navigation,
             area_gizmo_enabled,
@@ -1801,7 +1822,7 @@ impl App {
             rect,
             gizmo_mvp,
             response.hovered()
-                && !over_projection_control
+                && !over_viewport_control
                 && !over_nav_cube
                 && !area_blocks_navigation
                 && !height_blocks_navigation,
@@ -1815,7 +1836,7 @@ impl App {
             rect,
             gizmo_mvp,
             response.hovered()
-                && !over_projection_control
+                && !over_viewport_control
                 && !over_nav_cube
                 && !area_blocks_navigation
                 && !height_blocks_navigation
@@ -1830,7 +1851,7 @@ impl App {
             rect,
             gizmo_mvp,
             response.hovered()
-                && !over_projection_control
+                && !over_viewport_control
                 && !over_nav_cube
                 && !area_blocks_navigation
                 && !height_blocks_navigation
@@ -1857,7 +1878,7 @@ impl App {
             gizmo_mvp,
             bindings.orbit,
             response.hovered()
-                && !over_projection_control
+                && !over_viewport_control
                 && !over_nav_cube
                 && !area_blocks_navigation
                 && !height_blocks_navigation
@@ -1894,7 +1915,7 @@ impl App {
         if !gizmo_blocks_navigation
             && bindings.orbit_pressed(ui.ctx())
             && response.hovered()
-            && !over_projection_control
+            && !over_viewport_control
             && !over_nav_cube
             && !self.busy()
             && self.project.model.is_some()
@@ -1906,7 +1927,7 @@ impl App {
             self.pivot_press.start();
             ui.ctx().request_repaint();
         }
-        if !gizmo_blocks_navigation && !over_nav_cube && bindings.orbit_dragged(&response) {
+        if !gizmo_blocks_navigation && !over_nav_cube && !snap_press && bindings.orbit_dragged(&response) {
             // La seleccion mediante GL termina antes de ejecutar el arrastre.
             // La primera fraccion de movimiento no se pierde ni usa el pivote viejo.
             if let Some(drag) = self.pivot_press.motion(response.drag_motion()) {
@@ -1914,7 +1935,7 @@ impl App {
             }
             ui.ctx().request_repaint();
         }
-        if !gizmo_blocks_navigation && !over_nav_cube && bindings.pan_dragged(&response) {
+        if !gizmo_blocks_navigation && !over_nav_cube && !snap_press && bindings.pan_dragged(&response) {
             let drag = response.drag_motion();
             // Usar la misma base que la proyeccion y el zoom:
             // Z x direccion se anula en una vista superior exacta.
@@ -1926,7 +1947,7 @@ impl App {
         }
         if !gizmo_blocks_navigation
             && response.hovered()
-            && !over_projection_control
+            && !over_viewport_control
             && !over_nav_cube
         {
             let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
@@ -2130,6 +2151,7 @@ impl App {
         let ruler_reserved = [
             cube_rect,
             show_projection_control.then_some(projection_control_rect),
+            show_snap_control.then_some(snap_control_rect),
         ];
         let graduated_axes =
             ruler_overlay::paint(ui, rect, &self.project, mount_mvp, &ruler_reserved);
@@ -2145,8 +2167,8 @@ impl App {
                 projection,
             },
             graduated_axes,
-            !gizmo_blocks_navigation && response.clicked() && !over_nav_cube,
-            if cube_input.consumed
+            !gizmo_blocks_navigation && response.clicked() && !over_nav_cube && !over_viewport_control,
+            if over_viewport_control || cube_input.consumed
                 || area_blocks_navigation
                 || height_blocks_navigation
                 || origin_blocks_navigation
@@ -2212,6 +2234,7 @@ impl App {
             pan,
             projection,
             self.options.trail_settings(),
+            self.options.relief_mode(),
         );
         self.nc_export_ui.paint_issue_focus(
             ui,
@@ -2269,7 +2292,7 @@ impl App {
                 &self.project,
                 rect,
                 mount_mvp,
-                if over_projection_control || over_nav_cube {
+                if over_viewport_control || over_nav_cube {
                     None
                 } else {
                     response.hover_pos()
@@ -2281,7 +2304,7 @@ impl App {
             &self.project,
             rect,
             mount_mvp,
-            if over_projection_control || over_nav_cube || obstacle_blocks_navigation {
+            if over_viewport_control || over_nav_cube || obstacle_blocks_navigation {
                 None
             } else {
                 response.hover_pos()
@@ -2294,7 +2317,7 @@ impl App {
             &self.project,
             rect,
             mount_mvp,
-            if over_projection_control
+            if over_viewport_control
                 || over_nav_cube
                 || obstacle_blocks_navigation
                 || area_blocks_navigation
@@ -2311,7 +2334,7 @@ impl App {
             &self.project,
             rect,
             mount_mvp,
-            if over_projection_control
+            if over_viewport_control
                 || over_nav_cube
                 || obstacle_blocks_navigation
                 || area_blocks_navigation
@@ -2329,7 +2352,7 @@ impl App {
             &self.project,
             rect,
             mount_mvp,
-            if over_projection_control
+            if over_viewport_control
                 || over_nav_cube
                 || obstacle_blocks_navigation
                 || area_blocks_navigation
@@ -2348,7 +2371,7 @@ impl App {
             &self.project,
             rect,
             mount_mvp,
-            if over_projection_control
+            if over_viewport_control
                 || over_nav_cube
                 || obstacle_blocks_navigation
                 || area_blocks_navigation
@@ -2429,6 +2452,9 @@ impl App {
         }
         if cube_input.dragging {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if show_snap_control {
+            self.options.paint_gizmo_snap(ui, snap_control_rect, !gizmo_blocks_navigation);
         }
         // Dibujar despues de la escena para que el control quede delante.
         if show_projection_control {

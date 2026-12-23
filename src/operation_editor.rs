@@ -304,6 +304,13 @@ impl OperationEditor {
             })
     }
 
+    pub(crate) fn snap_context(&self, project: &Project) -> bool {
+        (self.area_context(project) && self.editor_draft.as_ref().is_some_and(|draft|
+            crate::operation_area_gizmo::snap_context(project, draft.area)))
+            || (self.height_context(project).is_some()
+                && crate::motion_height_gizmo::snap_context(project))
+    }
+
     pub(crate) fn cancel_area_drag(&mut self) {
         self.area_gizmo
             .cancel(self.editor_draft.as_mut().map(|d| &mut d.area));
@@ -317,7 +324,7 @@ impl OperationEditor {
         mvp: glam::Mat4,
         can_start: bool,
         enabled: bool,
-        snap: crate::options::GizmoSnap,
+        snap: crate::options::SnapRule,
         reserved: &[Option<egui::Rect>],
     ) -> bool {
         let enabled = enabled && self.area_context(project);
@@ -392,7 +399,7 @@ impl OperationEditor {
         mvp: glam::Mat4,
         can_start: bool,
         enabled: bool,
-        snap: crate::options::GizmoSnap,
+        snap: crate::options::SnapRule,
         reserved: &[Option<egui::Rect>],
     ) -> bool {
         use crate::motion_height_gizmo::Target;

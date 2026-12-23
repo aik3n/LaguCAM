@@ -1,7 +1,7 @@
 //! Edicion de las seis caras del bruto existente, en ejes fisicos del modelo.
 use crate::{
     gizmo_projection::Axis,
-    options::GizmoSnap,
+    options::SnapRule,
     project::{Project, selection::Selection, stock::Stock},
     stl::Bounds,
 };
@@ -70,13 +70,12 @@ fn edited(
     bounds: &Bounds,
     side: Side,
     delta: f64,
-    snap: GizmoSnap,
+    snap: SnapRule,
 ) -> Option<Stock> {
     let mut next = stock.clone();
     let i = side.axis;
     let max = stock.max()?[i];
-    let extra = side.extra(stock, bounds)? + delta;
-    let extra = snap.step_mm().map_or(extra, |s| (extra / s).round() * s);
+    let extra = snap.apply(side.extra(stock, bounds)?, delta);
     let value = side.reference(bounds) + side.sign() * extra;
     if !value.is_finite() {
         return None;
@@ -93,6 +92,10 @@ fn edited(
         return None;
     }
     Some(next)
+}
+
+pub(crate) fn snap_context(project: &Project) -> bool {
+    context(project).is_some()
 }
 
 fn context(project: &Project) -> Option<&Stock> {
@@ -229,7 +232,7 @@ struct Drag {
     bounds: Bounds,
     rect: egui::Rect,
     mvp: Mat4,
-    snap: GizmoSnap,
+    snap: SnapRule,
     moved: bool,
 }
 #[derive(Default)]
@@ -258,7 +261,7 @@ impl StockGizmo {
         mvp: Mat4,
         can_start: bool,
         enabled: bool,
-        snap: GizmoSnap,
+        snap: SnapRule,
         reserved: &[Option<egui::Rect>],
     ) -> bool {
         let (pressed, down, released, pointer, focused) = ui.ctx().input(|i| {
@@ -464,6 +467,7 @@ impl StockGizmo {
 
 #[cfg(test)]
 mod tests {
+    use crate::options::GizmoSnap;
     use super::*;
     fn sample() -> (Stock, Bounds) {
         (
@@ -482,7 +486,7 @@ mod tests {
     fn each_face_is_independent() {
         let (s, b) = sample();
         for side in sides() {
-            let t = edited(&s, &b, side, 2.0, GizmoSnap::Free).unwrap();
+            let t = edited(&s, &b, side, 2.0, SnapRule::new(GizmoSnap::Free, true)).unwrap();
             for i in 0..3 {
                 assert_eq!(
                     t.min[i],
@@ -512,7 +516,7 @@ mod tests {
             axis: 0,
             high: false,
         };
-        let t = edited(&s, &b, side, -3.2, GizmoSnap::OneMm).unwrap();
+        let t = edited(&s, &b, side, -3.2, SnapRule::new(GizmoSnap::OneMm, true)).unwrap();
         assert_eq!(t.min[0], 1.0);
         assert_eq!(side.extra(&t, &b), Some(-1.0));
         assert_eq!(t.max(), s.max());
@@ -521,7 +525,7 @@ mod tests {
     fn opposite_face_does_not_cross() {
         let (s, b) = sample();
         for side in sides() {
-            let t = edited(&s, &b, side, -1000.0, GizmoSnap::Free).unwrap();
+            let t = edited(&s, &b, side, -1000.0, SnapRule::new(GizmoSnap::Free, true)).unwrap();
             assert!(t.validate().is_ok());
             assert!(t.size[side.axis] > 0.0);
             if side.high {

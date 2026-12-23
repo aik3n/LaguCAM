@@ -26,6 +26,7 @@ pub struct Scene {
     trail: Vec<f32>,
     sparse_surface: Option<Arc<Surface>>,
     deviation: Option<Arc<DeviationOverlay>>,
+    relief_mode: crate::options::ReliefMode,
 }
 
 fn shade(a: [f64; 3], b: [f64; 3], c: [f64; 3], base: [f32; 3]) -> [f32; 3] {
@@ -104,6 +105,11 @@ impl Scene {
             sparse_surface: Some(surface),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn with_relief_mode(mut self, mode: crate::options::ReliefMode) -> Self {
+        self.relief_mode = mode;
+        self
     }
 
     pub(crate) fn with_deviation(mut self, overlay: Option<Arc<DeviationOverlay>>) -> Self {
@@ -597,7 +603,7 @@ void main(){ fragColor=v_color; }
                     self.sparse_gpu = Some(created);
                 }
                 if let Some(Ok(gpu)) = self.sparse_gpu.as_mut() {
-                    if !gpu.paint(gl, surface, &mvp, scene.deviation.as_deref()) {
+                    if !gpu.paint(gl, surface, &mvp, scene.deviation.as_deref(), scene.relief_mode) {
                         if let Some(overlay) = &scene.deviation {
                             overlay.mark_failed();
                         }

@@ -175,6 +175,12 @@ fn projected_handles(
     Some(Handles { origin, axes })
 }
 
+pub(crate) fn snap_context(project: &Project) -> bool {
+    let Selection::Obstacle(index) = project.selection else { return false; };
+    project.model.is_some() && project.stock.is_some()
+        && project.obstacles.get(index).is_some_and(|o| o.visible)
+}
+
 fn handles(project: &Project, rect: egui::Rect, mvp: Mat4, mode: Mode) -> Option<Handles> {
     let Selection::Obstacle(index) = project.selection else {
         return None;
@@ -247,31 +253,17 @@ fn pick_handle(
 }
 
 /// Ajuste de la dimension, independiente del offset y del origen CNC.
-fn edited_size(original: f64, delta: f64, snap: crate::options::GizmoSnap) -> f64 {
-    let value = original + delta;
+fn edited_size(original: f64, delta: f64, snap: crate::options::SnapRule) -> f64 {
+    let value = snap.apply(original, delta);
     if !value.is_finite() {
         return value;
     }
-    match snap.step_mm() {
-        Some(step) => {
-            let rounded = (value / step).round() * step;
-            if rounded.is_finite() {
-                rounded.max(step)
-            } else {
-                rounded
-            }
-        }
-        None => value.max(MIN_SIZE_MM),
-    }
+    value.max(snap.forced_step().unwrap_or(MIN_SIZE_MM))
 }
 
-/// Resuelve el eje respecto al origen del bruto, nunca al comienzo de la cuadricula del arrastre.
-fn edited_axis(original: f64, delta: f64, axis: usize, snap: crate::options::GizmoSnap) -> f64 {
-    let value = original + delta;
-    let value = match snap.step_mm() {
-        Some(step) => (value / step).round() * step,
-        None => value,
-    };
+/// Resuelve el eje respecto al origen del bruto y aplica la regla capturada.
+fn edited_axis(original: f64, delta: f64, axis: usize, snap: crate::options::SnapRule) -> f64 {
+    let value = snap.apply(original, delta);
     if axis == 2 {
         crate::project::obstacle::Obstacle::edited_z(value)
     } else {
@@ -283,7 +275,7 @@ struct Drag {
     mode: Mode,
     other: [f64; 3],
     session: u64,
-    snap: crate::options::GizmoSnap,
+    snap: crate::options::SnapRule,
     moved: bool,
     id: String,
     axis_index: usize,
@@ -328,7 +320,7 @@ impl ObstacleGizmo {
         button: egui::PointerButton,
         can_start: bool,
         enabled: bool,
-        snap: crate::options::GizmoSnap,
+        snap: crate::options::SnapRule,
     ) -> bool {
         let (pressed, down, released, pointer) = ui.ctx().input(|i| {
             (
@@ -587,18 +579,19 @@ mod tests {
     #[test]
     fn resize_snap_positive_and_preserves_origin() {
         use crate::options::GizmoSnap::*;
+        use crate::options::SnapRule;
         assert_eq!(Mode::Resize.length(), Mode::Translate.length() * 0.5);
-        assert_eq!(edited_size(20.0, -30.0, Free), MIN_SIZE_MM);
-        assert_eq!(edited_size(20.0, -30.0, OneMm), 1.0);
-        assert_eq!(edited_size(20.0, -30.0, TenMm), 10.0);
-        assert!((edited_size(2.25, 0.12, TenthMm) - 2.4).abs() < 1e-12);
-        assert_eq!(edited_size(2.25, 0.125, Free), 2.375);
-        assert!(edited_size(1.0, f64::INFINITY, OneMm).is_infinite());
+        assert_eq!(edited_size(20.0, -30.0, SnapRule::new(Free, true)), MIN_SIZE_MM);
+        assert_eq!(edited_size(20.0, -30.0, SnapRule::new(OneMm, true)), 1.0);
+        assert_eq!(edited_size(20.0, -30.0, SnapRule::new(TenMm, true)), 10.0);
+        assert!((edited_size(2.25, 0.12, SnapRule::new(TenthMm, true)) - 2.4).abs() < 1e-12);
+        assert_eq!(edited_size(2.25, 0.125, SnapRule::new(Free, true)), 2.375);
+        assert!(edited_size(1.0, f64::INFINITY, SnapRule::new(OneMm, true)).is_infinite());
         let mut o = crate::project::obstacle::Obstacle::new("Tope".into());
         o.offset = [-2.5, 4.5, 0.0];
         let before = o.offset;
         let mut values = Mode::Resize.values(&o);
-        values[2] = edited_size(values[2], 8.0, OneMm);
+        values[2] = edited_size(values[2], 8.0, SnapRule::new(OneMm, true));
         Mode::Resize.set(&mut o, values);
         assert_eq!(o.offset, before);
         assert_eq!(o.size, [20.0, 20.0, 18.0]);
@@ -608,19 +601,20 @@ mod tests {
     #[test]
     fn absolute_snap_and_z_floor() {
         use crate::options::GizmoSnap::*;
-        assert_eq!(edited_axis(2.25, 0.0, 0, OneMm), 2.0);
-        assert_eq!(edited_axis(2.25, 0.5, 0, OneMm), 3.0);
-        assert_eq!(edited_axis(-2.25, -0.5, 1, OneMm), -3.0);
-        assert_eq!(edited_axis(3.0, 3.0, 0, TenMm), 10.0);
-        assert!((edited_axis(2.25, 0.12, 0, TenthMm) - 2.4).abs() < 1e-12);
-        assert_eq!(edited_axis(2.25, 0.125, 0, Free), 2.375);
-        assert_eq!(edited_axis(2.25, -20.0, 2, Free), 0.0);
-        assert_eq!(edited_axis(2.25, -20.0, 2, TenMm), 0.0);
-        assert_eq!(edited_axis(2.25, 3.75, 2, OneMm), 6.0);
+        use crate::options::SnapRule;
+        assert_eq!(edited_axis(2.25, 0.0, 0, SnapRule::new(OneMm, true)), 2.0);
+        assert_eq!(edited_axis(2.25, 0.5, 0, SnapRule::new(OneMm, true)), 3.0);
+        assert_eq!(edited_axis(-2.25, -0.5, 1, SnapRule::new(OneMm, true)), -3.0);
+        assert_eq!(edited_axis(3.0, 3.0, 0, SnapRule::new(TenMm, true)), 10.0);
+        assert!((edited_axis(2.25, 0.12, 0, SnapRule::new(TenthMm, true)) - 2.4).abs() < 1e-12);
+        assert_eq!(edited_axis(2.25, 0.125, 0, SnapRule::new(Free, true)), 2.375);
+        assert_eq!(edited_axis(2.25, -20.0, 2, SnapRule::new(Free, true)), 0.0);
+        assert_eq!(edited_axis(2.25, -20.0, 2, SnapRule::new(TenMm, true)), 0.0);
+        assert_eq!(edited_axis(2.25, 3.75, 2, SnapRule::new(OneMm, true)), 6.0);
         // Una edicion Z corrige el valor legado incluso si vuelve al origen del gesto.
-        assert_eq!(edited_axis(-3.0, 0.0, 2, OneMm), 0.0);
-        assert_eq!(edited_axis(-3.0, 0.2, 2, OneMm), 0.0);
-        assert!(edited_axis(1.0, f64::INFINITY, 2, OneMm).is_infinite());
+        assert_eq!(edited_axis(-3.0, 0.0, 2, SnapRule::new(OneMm, true)), 0.0);
+        assert_eq!(edited_axis(-3.0, 0.2, 2, SnapRule::new(OneMm, true)), 0.0);
+        assert!(edited_axis(1.0, f64::INFINITY, 2, SnapRule::new(OneMm, true)).is_infinite());
     }
 
     #[test]
@@ -683,7 +677,7 @@ mod tests {
             mode: Mode::Translate,
             other: [20.0, 20.0, 10.0],
             session: 0,
-            snap: crate::options::GizmoSnap::Free,
+            snap: crate::options::SnapRule::new(crate::options::GizmoSnap::Free, false),
             moved: false,
             id: id.clone(),
             axis_index: 0,

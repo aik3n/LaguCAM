@@ -1,5 +1,5 @@
 //! Planos nominales de movimientos; edicion de despejes, nunca verificacion de colisiones.
-use crate::{gizmo_projection::Axis, options::GizmoSnap, project::Project};
+use crate::{gizmo_projection::Axis, options::SnapRule, project::Project};
 use eframe::egui;
 use glam::{DMat4, DVec4, Mat4};
 
@@ -157,12 +157,12 @@ fn hit(h: Handle, p: egui::Pos2) -> bool {
         && (delta - h.axis.direction * along.clamp(10.0, LENGTH)).length() <= HIT
 }
 
-fn candidate(original: f64, delta: f64, snap: GizmoSnap) -> Option<f64> {
-    let value = original + delta;
-    let value = match snap.step_mm() {
-        Some(step) => (value / step).round() * step,
-        None => value,
-    };
+pub(crate) fn snap_context(project: &Project) -> bool {
+    Geometry::new(project).is_some()
+}
+
+fn candidate(original: f64, delta: f64, snap: SnapRule) -> Option<f64> {
+    let value = snap.apply(original, delta);
     value.is_finite().then(|| value.clamp(0.01, 1_000_000.0))
 }
 
@@ -192,7 +192,7 @@ struct Drag {
     clearance: f64,
     axis: Axis,
     pointer: egui::Pos2,
-    snap: GizmoSnap,
+    snap: SnapRule,
     rect: egui::Rect,
     mvp: Mat4,
     moved: bool,
@@ -219,7 +219,7 @@ impl HeightGizmo {
         mvp: Mat4,
         can_start: bool,
         enabled: bool,
-        snap: GizmoSnap,
+        snap: SnapRule,
         reserved: &[Option<egui::Rect>],
     ) -> (bool, Option<(Target, f64)>) {
         let (pressed, down, released, pointer, focused) = ui.ctx().input(|i| {
@@ -480,6 +480,7 @@ fn paint_plane(
 
 #[cfg(test)]
 mod tests {
+    use crate::options::GizmoSnap;
     use super::*;
     #[test]
     fn reference_uses_highest_top_and_rejects_nonfinite() {
@@ -489,10 +490,10 @@ mod tests {
     }
     #[test]
     fn snap_is_absolute_offset_not_delta() {
-        assert_eq!(candidate(2.3, 0.9, GizmoSnap::OneMm), Some(3.0));
-        assert!((candidate(2.3, 0.9, GizmoSnap::Free).unwrap() - 3.2).abs() < 1e-12);
-        assert_eq!(candidate(2.0, -5.0, GizmoSnap::OneMm), Some(0.01));
-        assert_eq!(candidate(2.0, f64::NAN, GizmoSnap::Free), None);
+        assert_eq!(candidate(2.3, 0.9, SnapRule::new(GizmoSnap::OneMm, true)), Some(3.0));
+        assert!((candidate(2.3, 0.9, SnapRule::new(GizmoSnap::Free, true)).unwrap() - 3.2).abs() < 1e-12);
+        assert_eq!(candidate(2.0, -5.0, SnapRule::new(GizmoSnap::OneMm, true)), Some(0.01));
+        assert_eq!(candidate(2.0, f64::NAN, SnapRule::new(GizmoSnap::Free, true)), None);
     }
     #[test]
     fn projection_of_vertical_axis_is_exact_in_ortho() {

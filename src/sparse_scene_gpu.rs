@@ -131,6 +131,7 @@ pub struct GpuSurface {
     mask: glow::Texture,
     u_mvp: glow::UniformLocation,
     u_relief_light: glow::UniformLocation,
+    u_relief_mode: glow::UniformLocation,
     u_heights: glow::UniformLocation,
     u_mask: glow::UniformLocation,
     u_grid: glow::UniformLocation,
@@ -247,10 +248,48 @@ in float v_wall;
 in vec2 v_sample;
 uniform vec4 u_input_color;
 uniform vec3 u_relief_light;
+uniform int u_relief_mode;
+uniform sampler2D u_heights;
+uniform vec2 u_step_xy;
+uniform float u_base_z;
+uniform float u_scale_z;
+uniform float u_top_rel;
 uniform sampler2D u_deviation;
 uniform bool u_show_deviation;
 uniform ivec2 u_grid;
 out vec4 fragColor;
+// Oclusion local de una sola escala; filtro lineal solo en las consultas
+// visuales. Los vertices siguen leyendo alturas exactas con texelFetch.
+float reliefHeight(vec2 sample_xy) {
+    vec2 q = clamp(sample_xy, vec2(0.0), vec2(u_grid - ivec2(1)));
+    return textureLod(u_heights, (q + vec2(0.5)) / vec2(u_grid), 0.0).r;
+}
+float reliefSlope(vec2 center, vec2 offset, float z) {
+    vec2 q = clamp(center + offset, vec2(0.0), vec2(u_grid - ivec2(1)));
+    float distance_xy = length((q - center) * u_step_xy);
+    if (distance_xy <= 0.0) return 0.0;
+    float rise = (reliefHeight(q) - z) * u_scale_z;
+    return rise / max(length(vec2(distance_xy, rise)), 1.e-12);
+}
+float reliefConcavity(vec2 center, vec2 offset, float z) {
+    // Desvanecer al llegar al limite, sin introducir una banda de borde.
+    vec2 margin = min(center, vec2(u_grid - ivec2(1)) - center);
+    float available = offset.x > 0.0 ? margin.x : margin.y;
+    float fade = smoothstep(0.0, length(offset), available);
+    return fade * clamp(reliefSlope(center, offset, z) +
+                        reliefSlope(center, -offset, z), 0.0, 1.0);
+}
+float reliefOcclusion() {
+    vec2 center = clamp(v_sample, vec2(0.0), vec2(u_grid - ivec2(1)));
+    float z = reliefHeight(center);
+    vec2 extent = vec2(u_grid - ivec2(1)) * u_step_xy;
+    // Un radio corto y continuo en lugar de dos escalas con saltos.
+    float radius = 0.005 * min(extent.x, extent.y);
+    vec2 offset = clamp(vec2(radius) / u_step_xy, vec2(1.0), vec2(8.0));
+    float ox = reliefConcavity(center, vec2(offset.x, 0.0), z);
+    float oy = reliefConcavity(center, vec2(0.0, offset.y), z);
+    return 0.5 * (ox + oy);
+}
 void main(){
     if (u_input_color.a >= 0.0 && v_wall > 1.5) {
         fragColor = u_input_color;
@@ -270,7 +309,17 @@ void main(){
         if (normal.z < 0.0) normal = -normal;
         float diffuse = max(dot(normal, u_relief_light), 0.0);
         if (isnan(diffuse)) diffuse = 0.5;
-        fragColor = vec4(color * (0.32 + 0.68 * diffuse), 1.0);
+        float shade = 0.32 + 0.68 * diffuse;
+        if (u_relief_mode >= 1) {
+            float height_fraction = clamp((v_pos.z - u_base_z) /
+                max(u_top_rel * u_scale_z, 1.e-12), 0.0, 1.0);
+            shade *= mix(0.62, 1.18, height_fraction);
+        }
+        // En modo basico y contraste no se consulta la textura de alturas.
+        if (u_relief_mode == 2 && v_cut > 0.0) {
+            shade *= 1.0 - 0.35 * reliefOcclusion();
+        }
+        fragColor = vec4(color * shade, 1.0);
         return;
     }
     float light = abs(dot(normal, normalize(vec3(0.25,-0.40,0.88))));
@@ -328,6 +377,7 @@ void main(){
             };
             let u_mvp = uniform("u_mvp")?;
             let u_relief_light = uniform("u_relief_light")?;
+            let u_relief_mode = uniform("u_relief_mode")?;
             let u_heights = uniform("u_heights")?;
             let u_mask = uniform("u_mask")?;
             let u_grid = uniform("u_grid")?;
@@ -369,15 +419,17 @@ void main(){
             for (unit, tex) in [(glow::TEXTURE0, heights), (glow::TEXTURE1, mask)] {
                 gl.active_texture(unit);
                 gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                // texelFetch (geometria y mascara) ignora el filtro.
+                let filter = if unit == glow::TEXTURE0 { glow::LINEAR } else { glow::NEAREST };
                 gl.tex_parameter_i32(
                     glow::TEXTURE_2D,
                     glow::TEXTURE_MIN_FILTER,
-                    glow::NEAREST as i32,
+                    filter as i32,
                 );
                 gl.tex_parameter_i32(
                     glow::TEXTURE_2D,
                     glow::TEXTURE_MAG_FILTER,
-                    glow::NEAREST as i32,
+                    filter as i32,
                 );
                 gl.tex_parameter_i32(
                     glow::TEXTURE_2D,
@@ -400,6 +452,7 @@ void main(){
                 mask,
                 u_mvp,
                 u_relief_light,
+                u_relief_mode,
                 u_heights,
                 u_mask,
                 u_grid,
@@ -429,8 +482,9 @@ void main(){
         surface: &Surface,
         mvp: &glam::Mat4,
         deviation: Option<&DeviationOverlay>,
+        relief_mode: crate::options::ReliefMode,
     ) -> bool {
-        self.paint_impl(gl, surface, mvp, None, deviation)
+        self.paint_impl(gl, surface, mvp, None, deviation, relief_mode)
     }
 
     fn release_deviation(&mut self, gl: &glow::Context) {
@@ -534,7 +588,8 @@ void main(){
             gl.blend_equation(glow::FUNC_ADD);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
-        let ok = self.paint_impl(gl, surface, mvp, Some((rgb, display)), None);
+        let ok = self.paint_impl(gl, surface, mvp, Some((rgb, display)), None,
+            crate::options::ReliefMode::Basic);
         unsafe {
             gl.depth_mask(true);
             gl.disable(glow::DEPTH_TEST);
@@ -555,6 +610,7 @@ void main(){
         mvp: &glam::Mat4,
         input: Option<([f32; 3], crate::project::display::StockDisplay)>,
         deviation: Option<&DeviationOverlay>,
+        relief_mode: crate::options::ReliefMode,
     ) -> bool {
         unsafe {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
@@ -658,6 +714,7 @@ void main(){
             gl.use_program(Some(self.program));
             gl.uniform_1_i32(Some(&self.u_deviation), 2);
             gl.uniform_1_i32(Some(&self.u_show_deviation), i32::from(show_deviation));
+            gl.uniform_1_i32(Some(&self.u_relief_mode), relief_mode as i32);
             gl.uniform_matrix_4_f32_slice(Some(&self.u_mvp), false, &mvp.to_cols_array());
             // Las dos primeras filas de proyeccion * vista son los ejes de
             // camara derecho y superior, escalados positivamente. Normalizarlos

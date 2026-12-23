@@ -2,7 +2,7 @@
 //! No cambia el proyecto ni los resultados CAM. No utiliza los datos de obstaculos.
 use crate::{
     gizmo_projection::Axis,
-    options::GizmoSnap,
+    options::SnapRule,
     project::{
         Project,
         operations::{AreaBounds, OperationArea},
@@ -172,6 +172,10 @@ struct Handle {
     axis: Axis,
     depth: f64,
 }
+pub(crate) fn snap_context(project: &Project, area: OperationArea) -> bool {
+    Geometry::new(project, area).is_some_and(|g| g.editable)
+}
+
 fn handles(
     g: &Geometry,
     rect: egui::Rect,
@@ -240,15 +244,11 @@ fn edited(
     original: AreaBounds,
     side: Side,
     outward_mm: f64,
-    snap: GizmoSnap,
+    snap: SnapRule,
 ) -> Option<AreaBounds> {
     let mut b = original;
-    let value = side.value(original) + outward_mm * side.sign();
-    if !value.is_finite() {
-        return None;
-    }
-    // Snap absoluto en coordenadas CNC, no relativo al inicio del arrastre.
-    let v = snap.step_mm().map_or(value, |s| (value / s).round() * s);
+    // La cota sigue en coordenadas CNC; el modo decide como cuantizarla.
+    let v = snap.apply(side.value(original), outward_mm * side.sign());
     if !v.is_finite() {
         return None;
     }
@@ -273,7 +273,7 @@ struct Drag {
     frame: Frame,
     rect: egui::Rect,
     mvp: Mat4,
-    snap: GizmoSnap,
+    snap: SnapRule,
     moved: bool,
 }
 #[derive(Default)]
@@ -300,7 +300,7 @@ impl AreaGizmo {
         mvp: Mat4,
         can_start: bool,
         enabled: bool,
-        snap: GizmoSnap,
+        snap: SnapRule,
         reserved: &[Option<egui::Rect>],
     ) -> bool {
         let (pressed, down, released, pointer, focused) = ui.ctx().input(|i| {
@@ -545,6 +545,7 @@ impl AreaGizmo {
 
 #[cfg(test)]
 mod tests {
+    use crate::options::GizmoSnap;
     use super::*;
     fn box_bounds() -> AreaBounds {
         AreaBounds {
@@ -556,7 +557,7 @@ mod tests {
     fn six_faces_change_only_one_bound_and_snap_in_cnc_coordinates() {
         let b = box_bounds();
         for side in sides() {
-            let actual = edited(b, side, 2.4, GizmoSnap::OneMm).unwrap();
+            let actual = edited(b, side, 2.4, SnapRule::new(GizmoSnap::OneMm, true)).unwrap();
             let mut expected = b;
             if side.high {
                 expected.max[side.axis] += 2.0;
@@ -573,10 +574,10 @@ mod tests {
             axis: 2,
             high: false,
         };
-        let a = edited(b, side, -999.0, GizmoSnap::Free).unwrap();
+        let a = edited(b, side, -999.0, SnapRule::new(GizmoSnap::Free, true)).unwrap();
         assert_eq!(a.max, b.max);
         assert!(a.min[2] < a.max[2]);
-        assert_eq!(edited(b, side, 4.0, GizmoSnap::Free).unwrap().min[2], -24.0);
+        assert_eq!(edited(b, side, 4.0, SnapRule::new(GizmoSnap::Free, true)).unwrap().min[2], -24.0);
     }
     #[test]
     fn cnc_quadrants_are_exact_signed_permutations() {
@@ -595,7 +596,7 @@ mod tests {
             axis: 0,
             high: true,
         };
-        let last = edited(original, side, 5.0, GizmoSnap::Free).unwrap();
+        let last = edited(original, side, 5.0, SnapRule::new(GizmoSnap::Free, true)).unwrap();
         let mut gizmo = AreaGizmo {
             captured: true,
             drag: Some(Drag {
@@ -617,7 +618,7 @@ mod tests {
                 },
                 rect: egui::Rect::NOTHING,
                 mvp: Mat4::IDENTITY,
-                snap: GizmoSnap::Free,
+                snap: SnapRule::new(GizmoSnap::Free, true),
                 moved: true,
             }),
         };

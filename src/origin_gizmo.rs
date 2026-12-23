@@ -1,7 +1,7 @@
 //! Edicion grafica del WorkOrigin existente. Los offsets siguen los ejes del modelo.
 use crate::{
     gizmo_projection::Axis,
-    options::GizmoSnap,
+    options::SnapRule,
     project::{Project, origin::WorkOrigin, selection::Selection},
 };
 use eframe::egui;
@@ -61,6 +61,10 @@ fn valid_origin(project: &Project, candidate: &WorkOrigin) -> bool {
         && candidate.rotation_basis().is_ok()
 }
 
+pub(crate) fn snap_context(project: &Project) -> bool {
+    context(project) && project.model.is_some() && project.stock.is_some()
+}
+
 fn context(project: &Project) -> bool {
     project.selection == Selection::Origin && project.origin.visible
 }
@@ -115,12 +119,8 @@ fn signed_delta(from: f64, to: f64) -> f64 {
     (to - from + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
 }
 
-fn edited_offset(original: f64, delta: f64, snap: GizmoSnap) -> f64 {
-    let value = original + delta;
-    match snap.step_mm() {
-        Some(step) => (value / step).round() * step,
-        None => value,
-    }
+fn edited_offset(original: f64, delta: f64, snap: SnapRule) -> f64 {
+    snap.apply(original, delta)
 }
 
 struct Ring {
@@ -269,7 +269,7 @@ enum Motion {
     Offset {
         axis: Axis,
         start: egui::Pos2,
-        snap: GizmoSnap,
+        snap: SnapRule,
     },
     Rotate {
         inverse: DMat4,
@@ -312,7 +312,7 @@ impl OriginGizmo {
         mvp: Mat4,
         can_start: bool,
         enabled: bool,
-        snap: GizmoSnap,
+        snap: SnapRule,
         reserved: &[Option<egui::Rect>],
     ) -> bool {
         let button = egui::PointerButton::Primary;
@@ -557,12 +557,13 @@ impl OriginGizmo {
 
 #[cfg(test)]
 mod tests {
+    use crate::options::GizmoSnap;
     use super::*;
     #[test]
     fn translation_snaps_absolute_offset_and_allows_negative_z() {
-        assert_eq!(edited_offset(2.3, 0.9, GizmoSnap::OneMm), 3.0);
-        assert_eq!(edited_offset(1.0, -4.1, GizmoSnap::OneMm), -3.0);
-        assert!((edited_offset(2.3, 0.9, GizmoSnap::Free) - 3.2).abs() < 1e-12);
+        assert_eq!(edited_offset(2.3, 0.9, SnapRule::new(GizmoSnap::OneMm, true)), 3.0);
+        assert_eq!(edited_offset(1.0, -4.1, SnapRule::new(GizmoSnap::OneMm, true)), -3.0);
+        assert!((edited_offset(2.3, 0.9, SnapRule::new(GizmoSnap::Free, true)) - 3.2).abs() < 1e-12);
     }
     #[test]
     fn rz_wraps_continuously_in_both_directions() {

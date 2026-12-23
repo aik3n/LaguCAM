@@ -18,8 +18,9 @@ pub const INFO: &str = "\u{e0f9}";
 pub const CHECK_CIRCLE: &str = "\u{e226}";
 pub const CIRCLE: &str = "\u{e076}";
 pub const ARROW_LEFT_RIGHT: &str = "\u{e24a}";
+pub const MAGNET: &str = "\u{e2b5}";
 
-fn font(size: f32) -> egui::FontId {
+pub(crate) fn font(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name(FAMILY.into()))
 }
 

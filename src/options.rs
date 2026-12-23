@@ -185,6 +185,31 @@ impl GizmoSnap {
     }
 }
 
+/// Regla capturada al iniciar un arrastre, independiente de cambios posteriores de UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapRule {
+    increment: GizmoSnap,
+    force_multiple: bool,
+}
+
+impl SnapRule {
+    pub(crate) fn new(increment: GizmoSnap, force_multiple: bool) -> Self {
+        Self { increment, force_multiple }
+    }
+
+    pub(crate) fn apply(self, original: f64, delta: f64) -> f64 {
+        match self.increment.step_mm() {
+            Some(step) if self.force_multiple => ((original + delta) / step).round() * step,
+            Some(step) => original + (delta / step).round() * step,
+            None => original + delta,
+        }
+    }
+
+    pub(crate) fn forced_step(self) -> Option<f64> {
+        if self.force_multiple { self.increment.step_mm() } else { None }
+    }
+}
+
 /// Preferencias visuales de reproduccion NC, independientes de los proyectos.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -226,6 +251,17 @@ enum OptionsTab {
     Nc,
 }
 
+/// Calidad visual del material disperso NC; no afecta al barrido.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(i32)]
+pub(crate) enum ReliefMode {
+    Basic = 0,
+    #[default]
+    Contrast = 1,
+    Enhanced = 2,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
@@ -236,11 +272,13 @@ struct Settings {
     memory: MemorySettings,
     dynamic_lod: bool,
     gizmo_snap: GizmoSnap,
+    gizmo_force_multiple: bool,
     show_grid: bool,
     show_planner_links: bool,
     show_cam_report: bool,
     nc_output_dir: Option<PathBuf>,
     trail: TrailSettings,
+    relief_mode: ReliefMode,
 }
 
 impl Default for Settings {
@@ -253,11 +291,13 @@ impl Default for Settings {
             memory: MemorySettings::default(),
             dynamic_lod: true,
             gizmo_snap: GizmoSnap::default(),
+            gizmo_force_multiple: false,
             show_grid: true,
             show_planner_links: true,
             show_cam_report: false,
             nc_output_dir: None,
             trail: TrailSettings::default(),
+            relief_mode: ReliefMode::default(),
         }
     }
 }
@@ -317,8 +357,68 @@ impl Options {
         self.error = result.err();
     }
 
-    pub(crate) fn gizmo_snap(&self) -> GizmoSnap {
-        self.settings.gizmo_snap
+    pub(crate) fn gizmo_snap(&self) -> SnapRule {
+        SnapRule::new(self.settings.gizmo_snap, self.settings.gizmo_force_multiple)
+    }
+
+    /// Cinco botones iguales, dibujados sobre el visor tras la escena GL.
+    pub(crate) fn paint_gizmo_snap(&mut self, ui: &mut egui::Ui, rect: egui::Rect, enabled: bool) {
+        let gap = 4.0;
+        let width = (rect.width() - 24.0 - 4.0 * gap) / 5.0;
+        let mut increment = self.settings.gizmo_snap;
+        let mut force = self.settings.gizmo_force_multiple;
+        let theme = ui.visuals();
+        let active_bg = theme.selection.bg_fill;
+        let active_fg = theme.selection.stroke.color;
+        let normal_bg = theme.widgets.inactive.bg_fill;
+        let normal_fg = theme.text_color();
+        let border = theme.widgets.inactive.bg_stroke.color;
+        let disabled_fg = theme.widgets.noninteractive.fg_stroke.color;
+        for (i, (value, label)) in [
+            (None, "Snap"),
+            (Some(GizmoSnap::Free), "Libre"),
+            (Some(GizmoSnap::TenthMm), "0,1"),
+            (Some(GizmoSnap::OneMm), "1"),
+            (Some(GizmoSnap::TenMm), "10"),
+        ].into_iter().enumerate() {
+            let available = enabled && (value.is_some() || increment != GizmoSnap::Free);
+            let selected = value.map_or(force && increment != GizmoSnap::Free, |v| v == increment);
+            let button_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + i as f32 * (width + gap), rect.top()),
+                egui::vec2(width, rect.height()),
+            );
+            let fg = if !available { disabled_fg } else if selected { active_fg } else { normal_fg };
+            let fill = if selected { active_bg } else { normal_bg };
+            let help = if value.is_none() {
+                "Forzar múltiplos exactos de la cota. Desactivado: incrementos relativos al inicio del arrastre."
+            } else if value == Some(GizmoSnap::Free) {
+                "Movimiento libre, sin ajuste"
+            } else {
+                "Incremento de ajuste en mm"
+            };
+            // El iman y la palabra comparten el mismo rectangulo e interaccion.
+            let button = egui::Button::new(egui::RichText::new(label).color(fg))
+                .min_size(button_rect.size())
+                .selected(selected)
+                .sense(if available { egui::Sense::click() } else { egui::Sense::hover() })
+                .fill(fill).stroke(egui::Stroke::new(1.0, border));
+            let button = if value.is_none() {
+                button.left_text(egui::RichText::new(crate::icons::MAGNET)
+                    .font(crate::icons::font(15.0)).color(fg)).gap(3.0)
+            } else { button };
+            let response = ui.place(button_rect, button).on_hover_text(help);
+            if available && response.clicked() {
+                if let Some(value) = value { increment = value; } else { force = !force; }
+            }
+        }
+        ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y),
+            egui::Align2::CENTER_CENTER, "mm", egui::FontId::proportional(12.0), normal_fg);
+        if increment != self.settings.gizmo_snap || force != self.settings.gizmo_force_multiple {
+            self.settings.gizmo_snap = increment;
+            self.settings.gizmo_force_multiple = force;
+            self.save();
+            ui.ctx().request_repaint();
+        }
     }
 
     pub(crate) fn show_grid(&self) -> bool {
@@ -356,7 +456,25 @@ impl Options {
         self.settings.trail
     }
 
+    pub(crate) fn relief_mode(&self) -> ReliefMode {
+        self.settings.relief_mode
+    }
+
     fn show_simulation(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Visualización del material");
+        let mut relief = self.settings.relief_mode;
+        ui.radio_value(&mut relief, ReliefMode::Basic, "Básica")
+            .on_hover_text("Iluminación lateral, sin contraste por altura ni oclusión.");
+        ui.radio_value(&mut relief, ReliefMode::Contrast, "Contraste de altura")
+            .on_hover_text("Diferencia las cotas sin lecturas adicionales de textura.");
+        ui.radio_value(&mut relief, ReliefMode::Enhanced, "Relieve reforzado")
+            .on_hover_text("Contraste de altura y oclusión local suave. Mayor coste GPU.");
+        if relief != self.settings.relief_mode {
+            self.settings.relief_mode = relief;
+            self.save();
+            ui.ctx().request_repaint();
+        }
+        ui.separator();
         let mut trail = self.settings.trail;
         ui.heading("Estela de herramienta");
         ui.checkbox(&mut trail.enabled, "Mostrar estela");
@@ -477,23 +595,6 @@ impl Options {
                     self.save();
                     ctx.request_repaint();
                 }
-                ui.horizontal(|ui| {
-                    ui.label("Snap del manipulador (mm)");
-                    let mut snap = self.settings.gizmo_snap;
-                    for (value, label) in [
-                        (GizmoSnap::Free, "Libre"),
-                        (GizmoSnap::TenthMm, "0,1"),
-                        (GizmoSnap::OneMm, "1"),
-                        (GizmoSnap::TenMm, "10"),
-                    ] {
-                        ui.selectable_value(&mut snap, value, label);
-                    }
-                    if snap != self.settings.gizmo_snap {
-                        self.settings.gizmo_snap = snap;
-                        self.save();
-                        ctx.request_repaint();
-                    }
-                }).response.on_hover_text("Ajusta la posición relativa al bruto o la dimensión durante el arrastre. La edición numérica es libre.");
                 }
                 OptionsTab::Cam => {
                 ui.heading("Calculo CAM");
@@ -679,6 +780,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relief_mode_settings_legacy_and_roundtrip() {
+        let mut settings: Settings = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(settings.relief_mode, ReliefMode::Contrast);
+        for (mode, code) in [
+            (ReliefMode::Basic, 0),
+            (ReliefMode::Contrast, 1),
+            (ReliefMode::Enhanced, 2),
+        ] {
+            settings.relief_mode = mode;
+            let restored: Settings = serde_json::from_slice(
+                &serde_json::to_vec(&settings).unwrap(),
+            ).unwrap();
+            assert_eq!(restored.relief_mode, mode);
+            assert_eq!(mode as i32, code);
+            assert_eq!(restored.version, 1);
+        }
+    }
+
+    #[test]
     fn trail_settings_legacy_and_roundtrip() {
         let mut settings: Settings = serde_json::from_str(r#"{"version":1}"#).unwrap();
         assert_eq!(settings.trail, TrailSettings::default());
@@ -743,6 +863,30 @@ mod tests {
             settings.geometry.resolution_mm = step;
             assert!(settings.geometry.validate().is_err());
         }
+    }
+
+    #[test]
+    fn gizmo_snap_rule_relative_and_forced() {
+        let relative = SnapRule::new(GizmoSnap::OneMm, false);
+        let forced = SnapRule::new(GizmoSnap::OneMm, true);
+        assert!((relative.apply(12.37, 0.9) - 13.37).abs() < 1e-12);
+        assert!((relative.apply(-12.37, -0.9) + 13.37).abs() < 1e-12);
+        assert_eq!(relative.apply(12.37, 0.0), 12.37);
+        assert_eq!(forced.apply(12.37, 0.9), 13.0);
+        assert_eq!(forced.apply(-12.37, -0.9), -13.0);
+        assert_eq!(SnapRule::new(GizmoSnap::Free, true).apply(12.25, 0.125), 12.375);
+        assert_eq!(relative.forced_step(), None);
+        assert_eq!(forced.forced_step(), Some(1.0));
+        for increment in [GizmoSnap::TenthMm, GizmoSnap::OneMm, GizmoSnap::TenMm] {
+            let step = increment.step_mm().unwrap();
+            assert!((SnapRule::new(increment, false).apply(12.37, step) - (12.37 + step)).abs() < 1e-12);
+        }
+        let mut settings: Settings = serde_json::from_str(r#"{"version":1,"gizmo_snap":"one_mm"}"#).unwrap();
+        assert!(!settings.gizmo_force_multiple);
+        settings.gizmo_force_multiple = true;
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(restored.gizmo_force_multiple);
+        assert_eq!(restored.gizmo_snap, GizmoSnap::OneMm);
     }
 
     #[test]
@@ -826,11 +970,13 @@ mod tests {
                 memory: MemorySettings::default(),
                 dynamic_lod: true,
                 gizmo_snap: GizmoSnap::default(),
+                gizmo_force_multiple: false,
                 show_grid: true,
                 show_planner_links: true,
                 show_cam_report: false,
                 nc_output_dir: None,
                 trail: TrailSettings::default(),
+                relief_mode: ReliefMode::default(),
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();
@@ -929,11 +1075,13 @@ mod tests {
                 memory: MemorySettings::default(),
                 dynamic_lod: true,
                 gizmo_snap: GizmoSnap::default(),
+                gizmo_force_multiple: false,
                 show_grid: true,
                 show_planner_links: true,
                 show_cam_report: false,
                 nc_output_dir: None,
                 trail: TrailSettings::default(),
+                relief_mode: ReliefMode::default(),
             };
             let json = serde_json::to_vec(&settings).unwrap();
             let restored: Settings = serde_json::from_slice(&json).unwrap();
