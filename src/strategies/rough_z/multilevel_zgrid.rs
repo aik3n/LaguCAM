@@ -550,6 +550,7 @@ pub(crate) fn plan_grid(
                     main_passes: 0,
                     complements: 0,
                     deferred: 0,
+                    pending_xy: None,
                     entry_not_found: 0,
                     remaining: MaterialAreas {
                         estimate_mm2: area,
@@ -573,7 +574,7 @@ pub(crate) fn plan_grid(
             solver: None,
             planar: Some(planar),
         };
-        let plan = geometry.plan_complemented_level(
+        let plan = geometry.plan_with_cost(
             p.passes,
             limits.passes,
             p.material,
@@ -587,6 +588,74 @@ pub(crate) fn plan_grid(
             p.complements,
             limits.complements,
             cancel,
+            |g, plan| {
+                // Ejecutar contra una copia independiente. Conservar posicion,
+                // topes y alturas del comienzo del nivel para las dos rutas.
+                let copy = |values: &[f64]| -> Result<Vec<f64>, String> {
+                    let mut v = Vec::new();
+                    v.try_reserve_exact(values.len())
+                        .map_err(|_| "Sin memoria para comparar enlaces")?;
+                    for block in values.chunks(4096) {
+                        check_cancel(cancel)?;
+                        v.extend_from_slice(block);
+                    }
+                    Ok(v)
+                };
+                let mut trial = Heights {
+                    values: copy(&context.values)?,
+                    cut: match &context.cut {
+                        Some(c) => Some(CutStock {
+                            centers: copy(&c.centers)?,
+                            max_depth: c.max_depth,
+                        }),
+                        None => None,
+                    },
+                    stock: context.stock,
+                    dims: context.dims,
+                    step: context.step,
+                    scale: context.scale,
+                };
+                let mut preview = Execution {
+                    start: out.start,
+                    position: out.position,
+                    moves: Vec::new(),
+                    raised: 0,
+                    global: 0,
+                    cap: out.cap.saturating_sub(out.moves.len()),
+                };
+                let mut trial_budget = Budget {
+                    cells: budget.cells,
+                    queries: budget.queries,
+                    limits,
+                };
+                execute(
+                    plan,
+                    g,
+                    &mut trial,
+                    z,
+                    previous - z,
+                    p,
+                    &mut trial_budget,
+                    &mut preview,
+                    cancel,
+                )?;
+                let mut minutes = 0.;
+                let mut links = 0.;
+                for mv in &preview.moves {
+                    check_cancel(cancel)?;
+                    let a = mv.from_mm;
+                    let b = mv.to_mm;
+                    let t = (b[0] - a[0]).hypot(b[1] - a[1]).hypot(b[2] - a[2]) / mv.feed_mm_min;
+                    minutes += t;
+                    if mv.kind != MoveKind::Cut {
+                        links += t;
+                    }
+                }
+                trace_line(format_args!(
+                    "XYZ_COST z={z} minutes={minutes} access_min={links}"
+                ));
+                Ok(minutes)
+            },
         )?;
         let planning_s = level_started.elapsed().as_secs_f64();
         if !plan.main.deferred.is_empty() || plan.counts.entry_not_found != 0 {
@@ -656,6 +725,11 @@ pub(crate) fn plan_grid(
                 main_passes: plan.main.passes.len(),
                 complements: plan.complementary.len(),
                 deferred: plan.main.deferred.len(),
+                pending_xy: plan.main.deferred.first().map(|d| d.start_mm).or_else(|| {
+                    (plan.counts.entry_not_found > 0)
+                        .then_some(plan.counts.last_failed_start)
+                        .flatten()
+                }),
                 entry_not_found: plan.counts.entry_not_found,
                 remaining: plan.remaining,
                 residual: plan.residual,

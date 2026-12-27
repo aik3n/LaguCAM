@@ -105,8 +105,10 @@ fn rough_summary(outcome: &crate::cam_results::CamResult, first_issue: &str) -> 
     if let StrategyResultDetails::RoughZ(details) = &outcome.details {
         let message = format!(
             "Desbaste Z · {} · residuo estimado acumulado {:.2} mm² · {} niveles, {} pasadas, {} complementos, {} movimientos; traslados locales {}, globales {}. Z final={:.3}, despeje Z={:.3}. Validacion: {}. Solo simulacion.{}",
-            match details.pending_access {
-                Some((count, z)) => format!("incompleto · {count} accesos pendientes desde Z={z:.3} mm · queda material"),
+            match &details.pending_access {
+                Some((count, samples)) => format!(
+                    "incompleto · material sin acceso con la entrada elegida · {count} intentos pendientes · ejemplos en mm ({samples})"
+                ),
                 None if details.incomplete => "incompleto".into(),
                 None => "cota final alcanzada".into(),
             },

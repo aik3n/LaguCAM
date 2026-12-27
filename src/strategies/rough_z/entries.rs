@@ -73,6 +73,7 @@ pub enum DeferredReason {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeferredPass {
+    pub start_mm: XY,
     pub pass: DirectedPass,
     pub reason: DeferredReason,
 }
@@ -806,6 +807,7 @@ pub(super) fn replay(
             push(
                 &mut out.deferred,
                 DeferredPass {
+                    start_mm: p.points[0],
                     pass: p.pass,
                     reason: DeferredReason::PassNotCertified,
                 },
@@ -841,6 +843,7 @@ pub(super) fn replay(
                 push(
                     &mut out.deferred,
                     DeferredPass {
+                        start_mm: p.points[0],
                         pass: p.pass,
                         reason: DeferredReason::EntryNotFound,
                     },
@@ -1511,6 +1514,7 @@ pub(super) fn plan_chains(
                 push(
                     &mut out.deferred,
                     DeferredPass {
+                        start_mm: graph.axis.point(p.along_mm[0], row.across_mm),
                         pass: DirectedPass { id, reverse: false },
                         reason: DeferredReason::PassNotCertified,
                     },
@@ -1688,6 +1692,7 @@ pub(super) fn plan_chains(
         push(
             &mut out.deferred,
             DeferredPass {
+                start_mm: n.full(graph.axis, false)[0],
                 pass: DirectedPass {
                     id: n.id,
                     reverse: false,

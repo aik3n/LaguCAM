@@ -58,6 +58,8 @@ fn filled<T: Clone>(n: usize, v: T) -> Result<Vec<T>, String> {
     Ok(out)
 }
 pub(super) fn select(
+    slot: Option<XY>,
+    rings: &mut usize,
     graph: &PassGraph,
     paths: &mut Vec<Vec<XY>>,
     domain: &LevelMaterial<'_, '_>,
@@ -66,6 +68,10 @@ pub(super) fn select(
     cancel: &AtomicBool,
 ) -> Result<PassGraph, String> {
     check_cancel(cancel)?;
+    if *rings > paths.len() {
+        return Err("Recuento de anillos invalido".into());
+    }
+    let trim = *rings > 0;
     let n = graph.rows.iter().map(|r| r.intervals.len()).sum::<usize>();
     let size = n
         .checked_add(paths.len())
@@ -83,6 +89,11 @@ pub(super) fn select(
     let mut keep = filled(size, false)?;
     let mut distance = filled(size, 0.)?;
     let radius = domain.nominal_radius_mm();
+    let mut spans = filled(if trim { n } else { 0 }, [f64::INFINITY, f64::NEG_INFINITY])?;
+    let axis = match graph.axis {
+        super::passes::PassAxis::X => 0,
+        super::passes::PassAxis::Y => 1,
+    };
     let mut visits = 0;
     let mut register = |id: usize, points: &[XY], family: u8| -> Result<(), String> {
         parent[id] = id;
@@ -97,6 +108,11 @@ pub(super) fn select(
                 let sample = &mut labels[k];
                 if family == LINES && sample.families & BOUNDARY == 0 {
                     keep[id] = true;
+                    if trim {
+                        let t = domain.sample_center(k)[axis];
+                        spans[id][0] = spans[id][0].min(t);
+                        spans[id][1] = spans[id][1].max(t);
+                    }
                 }
                 sample.families |= family;
                 if sample.owner == NONE {
@@ -192,8 +208,30 @@ pub(super) fn select(
             .try_reserve_exact(row.intervals.len())
             .map_err(|_| "Sin memoria para intervalos de regiones")?;
         for iv in &row.intervals {
-            if keep[i] {
-                intervals.push(*iv)
+            // Mantener las pasadas de apoyo locales alrededor del ranurado detectado
+            // en el replay. El nuevo plan se verifica de nuevo de principio a fin.
+            let support = iv.possible_cut
+                && slot.is_some_and(|p| {
+                    let delta = p[axis] - p[axis].clamp(iv.along_mm[0], iv.along_mm[1]);
+                    delta.hypot(p[1 - axis] - row.across_mm) <= radius * 6.
+                });
+            if keep[i] || support {
+                let mut part = *iv;
+                // Conservar las aproximaciones cortas y el solape con el anillo.
+                if !support && trim && cost[root(&mut parent, i)].choose() == Choice::Mixed {
+                    let [a, b] = iv.along_mm;
+                    let lo = spans[i][0].clamp(a, b);
+                    let hi = spans[i][1].clamp(a, b);
+                    if hi > lo {
+                        if lo - a > radius * 1.5 {
+                            part.along_mm[0] = lo - radius * 0.3;
+                        }
+                        if b - hi > radius * 1.5 {
+                            part.along_mm[1] = hi + radius * 0.3;
+                        }
+                    }
+                }
+                intervals.push(part)
             }
             i += 1;
         }
@@ -204,6 +242,7 @@ pub(super) fn select(
         });
     }
     let before = paths.len();
+    *rings = keep[n..n + *rings].iter().filter(|&&b| b).count();
     paths.retain(|_| {
         let take = keep[i];
         i += 1;
@@ -229,10 +268,84 @@ pub(super) fn select(
     })
 }
 
+// Componentes de cuatro vecinos. Cada borde izquierdo inicia un tramo X;
+// cada borde inferior inicia uno Y. Ponderar por el paso real de celda.
+pub(super) fn orient(
+    mut mask: Vec<u8>,
+    nx: usize,
+    step: XY,
+    axis: super::passes::PassAxis,
+    diameter: f64,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let mut queue = Vec::new();
+    let mut regions = 0;
+    let mut cross = 0;
+    for seed in 0..mask.len() {
+        if seed % 4096 == 0 {
+            check_cancel(cancel)?;
+        }
+        if mask[seed] != 1 {
+            continue;
+        }
+        queue.clear();
+        queue
+            .try_reserve(1)
+            .map_err(|_| "Sin memoria para la region")?;
+        queue.push(seed);
+        mask[seed] = 2;
+        let mut head = 0;
+        let mut runs = [0., 0.];
+        while head < queue.len() {
+            if head % 4096 == 0 {
+                check_cancel(cancel)?;
+            }
+            let k = queue[head];
+            head += 1;
+            let x = k % nx;
+            if x == 0 || mask[k - 1] == 0 {
+                runs[0] += step[1];
+            }
+            if k < nx || mask[k - nx] == 0 {
+                runs[1] += step[0];
+            }
+            queue
+                .try_reserve(4)
+                .map_err(|_| "Sin memoria para vecinos")?;
+            for j in [
+                if x > 0 { k - 1 } else { k },
+                if x + 1 < nx { k + 1 } else { k },
+                k.checked_sub(nx).unwrap_or(k),
+                k + nx,
+            ] {
+                if j < mask.len() && mask[j] == 1 {
+                    mask[j] = 2;
+                    queue.push(j);
+                }
+            }
+        }
+        regions += 1;
+        let i = usize::from(axis == super::passes::PassAxis::Y);
+        if runs[i] - runs[1 - i] > diameter && runs[1 - i] < 0.85 * runs[i] {
+            cross += 1;
+            for &k in &queue {
+                mask[k] = 3;
+            }
+        }
+    }
+    trace_line(format_args!(
+        "PENDING_REGIONS regions={regions} transverse={cross}"
+    ));
+    if cross == 0 {
+        mask.clear();
+    }
+    Ok(mask)
+}
 // El eje preferido proporciona la cobertura de referencia. Cada muestra que
 // no resuelve el contorno se asigna a una pasada transversal. Agrupar filas
 // que necesiten la misma transversal para contabilizar su coste una sola vez.
 pub(super) fn cross_axes(
+    mask: &[u8],
     primary: &mut PassGraph,
     other: &mut PassGraph,
     paths: &[Vec<XY>],
@@ -268,6 +381,9 @@ pub(super) fn cross_axes(
                 &mut visits,
                 cancel,
                 |k| {
+                    if mask[k] != 3 {
+                        return;
+                    }
                     let prev = owner[k];
                     if prev == NONE || (prev != boundary && price[id] < price[prev]) {
                         owner[k] = id;
@@ -373,6 +489,30 @@ mod tests {
         cam_geometry::tool_profile::CutterGeometry,
         cam_inputs::{AreaXY, Bounds},
     };
+
+    #[test]
+    fn pending_regions_choose_axes_before_passes() {
+        let mut mask = vec![0; 400];
+        for i in 1..13 {
+            mask[i * 20 + 1] = 1;
+            mask[17 * 20 + i] = 1;
+        }
+        for (axis, vertical, horizontal) in [(PassAxis::X, 3, 2), (PassAxis::Y, 2, 3)] {
+            let result = orient(
+                mask.clone(),
+                20,
+                [1., 1.],
+                axis,
+                2.,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(result[21], vertical);
+            assert_eq!(result[341], horizontal);
+            assert_eq!(result[0], 0);
+        }
+        assert!(orient(mask, 20, [1., 1.], PassAxis::X, 2., &AtomicBool::new(true)).is_err());
+    }
     #[test]
     fn separate_regions_select_by_coverage_without_committing_stock() {
         let cancel = AtomicBool::new(false);
@@ -493,7 +633,16 @@ mod tests {
                 queries: 0,
             };
             assert_eq!(
-                cross_axes(&mut base, &mut other, &[], &material, limits, &cancel).unwrap(),
+                cross_axes(
+                    &vec![3; material.sample_count()],
+                    &mut base,
+                    &mut other,
+                    &[],
+                    &material,
+                    limits,
+                    &cancel
+                )
+                .unwrap(),
                 1
             );
             assert!(base.rows[..8].iter().all(|r| r.intervals.is_empty()));
@@ -507,7 +656,33 @@ mod tests {
                 path(14., 6., 13.),
                 path(23., 2., 5.),
             ];
-            let selected = select(&graph, &mut contours, &material, limits, 5., &cancel).unwrap();
+            let mut trial = contours.clone();
+            let mut count = 2;
+            let supported = select(
+                Some(axis.point(5., 8.)),
+                &mut count,
+                &graph,
+                &mut trial,
+                &material,
+                limits,
+                5.,
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(supported.rows[1].intervals, graph.rows[1].intervals);
+            assert_eq!(count, 1);
+            assert_eq!(material.areas(), before);
+            let selected = select(
+                None,
+                &mut 0,
+                &graph,
+                &mut contours,
+                &material,
+                limits,
+                5.,
+                &cancel,
+            )
+            .unwrap();
             assert_eq!(selected.rows[0].intervals, graph.rows[0].intervals);
             assert!(selected.rows[1].intervals.is_empty());
             assert_eq!(selected.rows[2].intervals, graph.rows[2].intervals);
@@ -515,6 +690,8 @@ mod tests {
             assert_eq!(material.areas(), before);
             assert!(
                 select(
+                    None,
+                    &mut 0,
                     &graph,
                     &mut contours,
                     &material,

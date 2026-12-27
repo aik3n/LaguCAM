@@ -82,6 +82,203 @@ fn tree_header_label(ui: &mut egui::Ui, icon: TreeIcon, title: &str) -> bool {
     icon_response.clicked() || title_response.clicked()
 }
 
+// El segundo clic separado abre el nombre, no las propiedades. El breve
+// aplazamiento permite a egui reconocer primero un doble clic rapido.
+const INLINE_RENAME_DELAY: f64 = 0.50;
+
+#[derive(Clone)]
+struct InlineRename {
+    key: egui::Id,
+    original: String,
+    draft: String,
+    due: Option<f64>,
+    rect: egui::Rect,
+}
+
+fn inline_name_valid(name: &str, operation: bool) -> bool {
+    !name.trim().is_empty() && (!operation || name.len() <= 4096)
+}
+
+fn apply_inline_name(name: &mut String, draft: &str, operation: bool) -> bool {
+    if !inline_name_valid(draft, operation) {
+        return false;
+    }
+    name.clear();
+    name.push_str(draft);
+    true
+}
+
+// El icono del obstaculo y la indicacion T de la operacion son solo dibujo:
+// el TextEdit contiene exclusivamente el nombre persistente.
+fn inline_name_rect(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    icon: Option<TreeIcon>,
+    tool_number: Option<u32>,
+) -> egui::Rect {
+    let mut name_rect = rect;
+    if icon.is_some() {
+        name_rect.min.x = (rect.left() + 20.0).min(rect.right() - 1.0);
+    }
+    if let Some(number) = tool_number {
+        let suffix = ui.painter().layout_no_wrap(
+            format!("  T{number}"),
+            egui::TextStyle::Button.resolve(ui.style()),
+            ui.visuals().text_color(),
+        );
+        name_rect.max.x = (rect.right() - suffix.size().x - 3.0).max(name_rect.left() + 1.0);
+    }
+    name_rect
+}
+
+fn inline_tree_name(
+    ui: &mut egui::Ui,
+    rename: &mut Option<InlineRename>,
+    seen: &mut bool,
+    key: egui::Id,
+    selected: bool,
+    name: &mut String,
+    icon: Option<TreeIcon>,
+    tool_number: Option<u32>,
+) -> Option<egui::Response> {
+    let operation = icon.is_none();
+    let now = ui.input(|i| i.time);
+    let edit_id = key.with("edit");
+    // La sesion pertenece a una fila concreta y al nombre que tenia al comenzar.
+    if rename.as_ref().is_some_and(|r| r.key == key) {
+        let mut r = rename.take().unwrap();
+        if r.original == *name && ui.is_enabled() {
+            let start = r.due.is_some_and(|due| {
+                selected && now >= due
+                    && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released())
+            });
+            if start || r.due.is_none() {
+                r.due = None;
+                *seen = true;
+                // Reutilizar exactamente el rectangulo del nombre anterior.
+                let (rect, _) = ui.allocate_exact_size(r.rect.size(), egui::Sense::hover());
+                r.rect = rect;
+                let field = inline_name_rect(ui, rect, icon, tool_number);
+                if let Some(icon) = icon {
+                    paint_tree_icon(ui, rect, icon, false, selected);
+                }
+                if let Some(number) = tool_number {
+                    ui.painter().text(
+                        egui::pos2(rect.right() - 3.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("T{number}"),
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    );
+                }
+                let had_focus = ui.memory(|m| m.has_focus(edit_id));
+                let escape = ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                });
+                let enter = had_focus && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let outside = !start && ui.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer.interact_pos().is_some_and(|p| !field.contains(p))
+                });
+                let response = ui.put(
+                    field,
+                    egui::TextEdit::singleline(&mut r.draft)
+                        .id(edit_id)
+                        .font(egui::TextStyle::Button)
+                        .desired_width((field.width() - 8.0).max(1.0)),
+                );
+                if start {
+                    response.request_focus();
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(r.draft.chars().count()),
+                        )));
+                        state.store(ui.ctx(), edit_id);
+                    }
+                    ui.ctx().request_repaint();
+                }
+                if escape {
+                    response.surrender_focus();
+                    ui.ctx().request_repaint();
+                    return None;
+                }
+                let valid = inline_name_valid(&r.draft, operation);
+                if !valid {
+                    ui.painter().rect_stroke(
+                        response.rect, 2.0,
+                        egui::Stroke::new(1.0, ui.visuals().error_fg_color),
+                        egui::StrokeKind::Inside,
+                    );
+                    response.clone().on_hover_text(if operation {
+                        "Nombre no vacio, maximo 4096 bytes"
+                    } else {
+                        "El nombre del obstaculo no puede estar vacio"
+                    });
+                }
+                if enter {
+                    if apply_inline_name(name, &r.draft, operation) {
+                        response.surrender_focus();
+                        ui.ctx().request_repaint();
+                        return None;
+                    }
+                    // Enter invalido: conservar el borrador y permitir corregirlo.
+                    response.request_focus();
+                } else if !start && (outside || !selected || response.lost_focus() || !response.has_focus()) {
+                    // Al salir de la fila, solo se confirma un nombre valido.
+                    apply_inline_name(name, &r.draft, operation);
+                    response.surrender_focus();
+                    ui.ctx().request_repaint();
+                    return None;
+                }
+                *rename = Some(r);
+                return None;
+            }
+            if selected {
+                *seen = true;
+                let delay = (r.due.unwrap_or(now) - now).max(0.01);
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(delay));
+                *rename = Some(r);
+            }
+        } else {
+            // Una carga/reordenacion/cambio externo no debe escribir un nombre antiguo.
+            ui.memory_mut(|m| m.surrender_focus(edit_id));
+        }
+    }
+
+    let display = match tool_number {
+        Some(number) => format!("{name}  T{number}"),
+        None => name.clone(),
+    };
+    let response = if let Some(icon) = icon {
+        icon_selectable_label(ui, selected, &display, icon)
+    } else {
+        ui.selectable_label(selected, &display)
+    };
+    if response.double_clicked() {
+        if rename.as_ref().is_some_and(|r| r.key == key) {
+            *rename = None;
+        }
+    } else if selected && response.clicked() && ui.is_enabled()
+        && response.interact_pointer_pos().is_some_and(|p| {
+            inline_name_rect(ui, response.rect, icon, tool_number).contains(p)
+        })
+    {
+        *seen = true;
+        *rename = Some(InlineRename {
+            key,
+            original: name.clone(),
+            draft: name.clone(),
+            due: Some(now + INLINE_RENAME_DELAY),
+            rect: response.rect,
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(INLINE_RENAME_DELAY));
+    } else if let Some(r) = rename.as_mut().filter(|r| r.key == key && r.due.is_some()) {
+        r.rect = response.rect;
+    }
+    Some(response)
+}
+
 /// Solo la lista de operaciones acepta este tipo de arrastre.
 #[derive(Clone, Copy)]
 struct OperationDrag(usize);
@@ -251,6 +448,21 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
     let files_ctx = ui.ctx().clone();
     let mut actions = OperationTreeActions::default();
     let mut information_target = None;
+    let rename_id = egui::Id::new("lagucam_project_inline_rename");
+    let rename_session = project.model_session;
+    let mut rename = ui.ctx().data(|d| d.get_temp::<Option<InlineRename>>(rename_id)).flatten();
+    let mut rename_seen = false;
+    if !ui.is_enabled() || ui.input(|i| !i.raw.focused)
+        || rename.as_ref().is_some_and(|r| r.due.is_some() && ui.input(|i| {
+            i.key_pressed(egui::Key::Escape)
+                || i.pointer.button_pressed(egui::PointerButton::Secondary)
+                || (i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.rect.contains(p)))
+        }))
+    {
+        if let Some(r) = rename.take() {
+            ui.memory_mut(|m| m.surrender_focus(r.key.with("edit")));
+        }
+    }
     ui.separator();
     ui.vertical(|ui| {
         // Se mantiene el ID anterior para conservar el estado abierto/cerrado.
@@ -361,12 +573,12 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                             if crate::icons::visibility_button(ui, obstacle.visible).clicked() {
                                 obstacle.visible = !obstacle.visible;
                             }
-                            let response = icon_selectable_label(
-                                ui,
+                            let key = egui::Id::new(("obstacle_inline_name", rename_session, &obstacle.id));
+                            let Some(response) = inline_tree_name(
+                                ui, &mut rename, &mut rename_seen, key,
                                 project.selection == Selection::Obstacle(i),
-                                &obstacle.name,
-                                TreeIcon::Obstacle,
-                            );
+                                &mut obstacle.name, Some(TreeIcon::Obstacle), None,
+                            ) else { return; };
                             if response.clicked() {
                                 crate::local_nc_files::clear_selection(&files_ctx);
                                 project.selection = Selection::Obstacle(i);
@@ -490,14 +702,12 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
                                         );
                                     },
                                 );
-                                let display_name = match op.tool_number {
-                                    Some(number) => format!("{}  T{number}", op.name),
-                                    None => op.name.clone(),
-                                };
-                                let response = ui.selectable_label(
+                                let key = egui::Id::new(("operation_inline_name", rename_session, i));
+                                let Some(response) = inline_tree_name(
+                                    ui, &mut rename, &mut rename_seen, key,
                                     project.selection == Selection::Operation(i),
-                                    &display_name,
-                                );
+                                    &mut op.name, None, op.tool_number,
+                                ) else { return; };
                                 if response.clicked() {
                                     crate::local_nc_files::clear_selection(&files_ctx);
                                     project.selection = Selection::Operation(i);
@@ -576,6 +786,13 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
             crate::local_nc_files::tree(ui);
         });
     });
+    // No mantener un editor de una fila oculta, eliminada o reordenada.
+    if !rename_seen || actions.move_operation.is_some() {
+        if let Some(r) = rename.take() {
+            ui.memory_mut(|m| m.surrender_focus(r.key.with("edit")));
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(rename_id, rename));
     if let Some(target) = information_target {
         let units = crate::work_units::current(ui.ctx());
         let (title, text) = project.information(target, &|v| units.length(v, 6));
@@ -587,6 +804,44 @@ pub fn tree(ui: &mut egui::Ui, project: &mut Project) -> OperationTreeActions {
 #[cfg(test)]
 mod operation_tree_tests {
     use super::*;
+
+    #[test]
+    fn inline_rename_preserves_operation_result_and_tool() {
+        let mut project = Project::default();
+        let index = project.operations.add_new().unwrap();
+        let op = &mut project.operations.items[index];
+        op.status = OperationStatus::Ready;
+        op.toolpath_id = Some(42);
+        op.tool_number = Some(3);
+        let previous = op.clone();
+        assert!(!apply_inline_name(&mut op.name, "  ", true));
+        assert!(!apply_inline_name(&mut op.name, &"x".repeat(4097), true));
+        assert_eq!(op.name, previous.name);
+        assert!(apply_inline_name(&mut op.name, "Acabado final", true));
+        assert_eq!(op.name, "Acabado final");
+        assert_eq!(op.kind, previous.kind);
+        assert_eq!(op.area, previous.area);
+        assert_eq!(op.conditions, previous.conditions);
+        assert_eq!(op.tool_id, previous.tool_id);
+        assert_eq!(op.tool_number, previous.tool_number);
+        assert_eq!(op.toolpath_id, previous.toolpath_id);
+        assert_eq!(op.status, previous.status);
+        assert_eq!(op.active, previous.active);
+        assert_eq!(op.visible, previous.visible);
+    }
+
+    #[test]
+    fn inline_rename_preserves_obstacle_identity_and_geometry() {
+        let mut obstacle = crate::project::obstacle::Obstacle::new("Tope".into());
+        let original = obstacle.clone();
+        assert!(!apply_inline_name(&mut obstacle.name, "", false));
+        assert_eq!(obstacle, original);
+        assert!(apply_inline_name(&mut obstacle.name, "Mordaza izquierda", false));
+        let mut expected = original;
+        expected.name = "Mordaza izquierda".into();
+        assert_eq!(obstacle, expected);
+        assert!(obstacle.validate().is_ok());
+    }
 
     #[test]
     fn duplicate_is_new_inactive_operation_without_calculated_result() {

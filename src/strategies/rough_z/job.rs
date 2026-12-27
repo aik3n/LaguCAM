@@ -56,7 +56,7 @@ const MIN_ENGINE_BYTES: usize = 32 * MIB;
 pub(crate) struct RoughZResultDetails {
     pub(crate) unresolved_mm2: f64,
     pub(crate) incomplete: bool,
-    pub(crate) pending_access: Option<(usize, f64)>,
+    pub(crate) pending_access: Option<(usize, String)>,
     pub(crate) levels: usize,
     pub(crate) main_passes: usize,
     pub(crate) complements: usize,
@@ -313,7 +313,28 @@ fn finish(
     use super::rough_z_geometry::multilevel::LayerStatus;
     let details = RoughZResultDetails {
         pending_access: match plan.status {
-            LayerStatus::AccessResidual { first_z, pending } => Some((pending, first_z)),
+            LayerStatus::AccessResidual { pending, .. } => {
+                let mut locations = plan
+                    .layers
+                    .iter()
+                    .filter(|l| l.deferred != 0 || l.entry_not_found != 0);
+                let mut samples = locations
+                    .by_ref()
+                    .take(3)
+                    .map(|l| {
+                        let z = l.z_mm;
+                        match l.pending_xy {
+                            Some([x, y]) => format!("X{x:.2} Y{y:.2} Z{z:.2}"),
+                            None => format!("Z{z:.2}"),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if locations.next().is_some() {
+                    samples.push_str(" …");
+                }
+                Some((pending, samples))
+            }
             _ => None,
         },
         unresolved_mm2: plan
@@ -873,6 +894,7 @@ mod tests {
                 main_passes: 1,
                 complements: 0,
                 deferred: 0,
+                pending_xy: None,
                 entry_not_found: 0,
                 remaining: MaterialAreas {
                     estimate_mm2: 0.0,

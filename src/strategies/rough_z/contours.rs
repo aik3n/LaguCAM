@@ -252,8 +252,10 @@ pub struct ComplementCounts {
     pub stopped_links: usize,
     pub not_certified: usize,
     pub entry_not_found: usize,
+    pub last_failed_start: Option<XY>,
     pub grid_cells: usize,
     pub contour_layers: usize,
+    pub executed_rings: usize,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComplementedLevel {
@@ -1185,6 +1187,7 @@ fn evaluate_path_mode(
     }
     let Some(entry) = entry else {
         counts.entry_not_found += 1;
+        counts.last_failed_start = Some(path[0]);
         return Ok(Outcome::NoEntry);
     };
     let path = if rotated.is_empty() {
@@ -1611,7 +1614,7 @@ fn offset_paths(
     path_cap: usize,
     point_cap: usize,
     cancel: &AtomicBool,
-    mut crossing: impl FnMut(XY, XY) -> Result<Option<XY>, String>,
+    mut crossing: impl FnMut(XY, XY, usize, usize) -> Result<Option<XY>, String>,
 ) -> Result<Vec<Vec<XY>>, String> {
     use std::collections::BTreeMap;
     let stride = lattice.dims[0] + 1;
@@ -1639,6 +1642,8 @@ fn offset_paths(
                     let v = if let Some(p) = crossing(
                         lattice.point(vertices[free]),
                         lattice.point(vertices[blocked]),
+                        ids[free],
+                        ids[blocked],
                     )? {
                         let k = points.len();
                         push(&mut points, p)?;
@@ -1831,14 +1836,152 @@ fn implicit_contour_layer(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let chunks = offset_chunks(
-        domain, bounds, reserve, params, limits, turn, radius, s, budget, counts, cancel,
+        None, domain, bounds, reserve, params, limits, turn, radius, s, budget, counts, cancel,
     )?;
     run_chunks(
-        false, domain, chunks, reserve, limits, policy, s, target, budget, counts, result, cancel,
+        0, false, domain, chunks, reserve, limits, policy, s, target, budget, counts, result,
+        cancel,
     )
 }
 
+// Distancia aproximada a la frontera del centro admisible. Dos barridos
+// propagan el punto protegido mas cercano. La distancia solo propone curvas;
+// cada cuerda se vuelve a certificar contra la geometria de la capa.
+fn concentric(
+    l: &Lattice,
+    states: &[CellState],
+    pitch: f64,
+    limits: ComplementLimits,
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<XY>>, String> {
+    let [nx, ny] = l.dims;
+    let w = nx + 1;
+    if nx == 0 || ny == 0 {
+        return Ok(Vec::new());
+    }
+    let dx = l.edges[0][1] - l.edges[0][0];
+    let dy = l.edges[1][1] - l.edges[1][0];
+    let mut paths = Vec::new();
+    if pitch < 2. * dx.max(dy) || !states.contains(&CellState::Boundary) {
+        return Ok(paths);
+    }
+    if states.len()
+        != w.checked_mul(ny + 1)
+            .ok_or("Dimensiones de anillos invalidas")?
+    {
+        return Err("Mapa de anillos incoherente".into());
+    }
+    let mut source = filled(states.len(), usize::MAX)?;
+    let mut dist = filled(states.len(), f64::INFINITY)?;
+    for (i, s) in states.iter().enumerate() {
+        if i % 4096 == 0 {
+            check_cancel(cancel)?;
+        }
+        if *s == CellState::Boundary {
+            source[i] = i;
+            dist[i] = 0.;
+        }
+    }
+    for reverse in [false, true] {
+        for j in 0..states.len() {
+            if j % 4096 == 0 {
+                check_cancel(cancel)?;
+            }
+            let i = if reverse { states.len() - 1 - j } else { j };
+            if states[i] != CellState::Free {
+                continue;
+            }
+            let x = i % w;
+            let y = i / w;
+            let mut relax = |k: usize| {
+                let a = source[k];
+                if a != usize::MAX {
+                    let u = x.abs_diff(a % w) as f64 * dx;
+                    let v = y.abs_diff(a / w) as f64 * dy;
+                    let d = u * u + v * v;
+                    if d < dist[i] {
+                        dist[i] = d;
+                        source[i] = a;
+                    }
+                }
+            };
+            if reverse && x < nx {
+                relax(i + 1)
+            }
+            if !reverse && x > 0 {
+                relax(i - 1)
+            }
+            if (reverse && y < ny) || (!reverse && y > 0) {
+                let k = if reverse { i + w } else { i - w };
+                relax(k);
+                if x > 0 {
+                    relax(k - 1)
+                }
+                if x < nx {
+                    relax(k + 1)
+                }
+            }
+        }
+    }
+    drop(source);
+    for block in dist.chunks_mut(4096) {
+        check_cancel(cancel)?;
+        for d in block {
+            *d = d.sqrt();
+        }
+    }
+    let mut layer = filled(states.len(), CellState::Other)?;
+    // Hasta tres bandas ademas del perfil final. Las zonas mas anchas
+    // conservan las paralelas que cubren muestras exclusivas.
+    for band in 1..=limits.max_contour_layers.saturating_sub(1).min(3) {
+        let level = pitch * band as f64 + 0.5 * dx.min(dy);
+        for (i, t) in layer.iter_mut().enumerate() {
+            if i % 4096 == 0 {
+                check_cancel(cancel)?;
+            }
+            *t = if states[i] == CellState::Other || !dist[i].is_finite() {
+                CellState::Other
+            } else if dist[i] > level {
+                CellState::Free
+            } else {
+                CellState::Boundary
+            };
+        }
+        let loops = offset_paths(
+            l,
+            &layer,
+            limits.max_paths,
+            limits.max_points_per_path,
+            cancel,
+            |a, b, ia, ib| {
+                let da = dist[ia];
+                let db = dist[ib];
+                let t = ((da - level) / (da - db)).clamp(0.00001, 0.99999);
+                Ok(Some(std::array::from_fn(|k| a[k] + t * (b[k] - a[k]))))
+            },
+        )?;
+        if loops.is_empty() {
+            break;
+        }
+        for p in loops {
+            if p.len() > 3 && p.first() == p.last() && paths.len() < limits.max_paths {
+                push(&mut paths, p)?;
+            }
+        }
+    }
+    paths.reverse();
+    Ok(paths)
+}
+
+fn starts(p: &ComplementedLevel) -> usize {
+    p.main.passes.iter().filter(|v| v.entry.is_some()).count()
+        + p.complementary
+            .iter()
+            .filter(|v| matches!(v.access, ComplementAccess::Entry(_)))
+            .count()
+}
 fn offset_chunks(
+    cache: Option<&mut RingCache>,
     domain: &mut LevelMaterial<'_, '_>,
     bounds: Rect,
     reserve: f64,
@@ -1899,7 +2042,7 @@ fn offset_chunks(
         limits.max_paths - counts.attempted,
         limits.max_points_per_path,
         cancel,
-        |mut free, mut blocked| {
+        |mut free, mut blocked, _, _| {
             for _ in 0..12 {
                 check_cancel(cancel)?;
                 let mid = std::array::from_fn(|i| free[i] + (blocked[i] - free[i]) * 0.5);
@@ -1933,9 +2076,25 @@ fn offset_chunks(
             push(&mut result, chunk)?;
         }
     }
+    // Limitar la memoria adicional del campo de distancias opcional.
+    if let Some(cache) = cache
+        && !result.is_empty()
+        && states.len() <= 2_000_000
+    {
+        cache.field = Some((lattice, states));
+        for path in &result {
+            check_cancel(cancel)?;
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(path.len())
+                .map_err(|_| "Sin memoria para perfil base")?;
+            copy.extend_from_slice(path);
+            push(&mut cache.base, copy)?;
+        }
+    }
     Ok(result)
 }
 fn run_chunks(
+    rings: usize,
     order_regions: bool,
     domain: &mut LevelMaterial<'_, '_>,
     chunks: Vec<Vec<XY>>,
@@ -1949,6 +2108,12 @@ fn run_chunks(
     result: &mut Vec<ComplementPath>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    if rings > chunks.len() {
+        return Err("Recuento de anillos invalido".into());
+    }
+    let mut is_ring = filled(chunks.len(), false)?;
+    is_ring[..rings].fill(true);
+    is_ring.reverse();
     let mut pending = chunks;
     pending.reverse();
     // Un ciclo admite cualquier vertice inicial. Elegir la siguiente region
@@ -1981,6 +2146,8 @@ fn run_chunks(
                 }
             }
         }
+        let added_ring = is_ring.swap_remove(next);
+        let before = result.len();
         let mut chunk = pending.swap_remove(next);
         if vertex != 0 {
             chunk = rotate_cycle(&chunk, vertex, false)?;
@@ -1999,6 +2166,9 @@ fn run_chunks(
                 domain, &chunk, kind, None, policy, s, target, limits, budget, counts, result,
                 cancel,
             )?;
+        }
+        if added_ring && result.len() > before {
+            counts.executed_rings += 1;
         }
     }
     Ok(())
@@ -2742,7 +2912,16 @@ fn lab_replay_slice(
 // no del material privado barrido por cada candidato. Las dos densidades se
 // recorren consecutivamente: descartar la anterior antes de construir otra.
 #[derive(Default)]
+struct RingCache {
+    field: Option<(Lattice, Vec<CellState>)>,
+    base: Vec<Vec<XY>>,
+    rings: Vec<Vec<XY>>,
+}
+#[derive(Default)]
 struct CandidateGraphs {
+    slot: Option<XY>,
+    cache: RingCache,
+    rings: bool,
     primary_only: bool,
     transverse: usize,
     support: bool,
@@ -2926,7 +3105,7 @@ const LAB_CANDIDATES: [(bool, f64, bool); 6] = [
 struct LabScore {
     last: Option<[XY; 2]>,
     corners: usize,
-    entries: usize,
+    descent: f64,
     travel: f64,
     cut: f64,
     slow: f64,
@@ -2934,12 +3113,23 @@ struct LabScore {
     reduced: bool,
 }
 impl LabScore {
-    fn entry(&mut self, e: &EntryPath, cancel: &AtomicBool) -> Result<(), String> {
+    fn entry(&mut self, e: &EntryPath, axial: f64, cancel: &AtomicBool) -> Result<(), String> {
         if let (Some(last), Some(first)) = (self.last, e.points.first()) {
             self.travel += (last[1][0] - first[0]).hypot(last[1][1] - first[1]);
         }
         self.last = None;
-        self.entries += 1;
+        // La llegada horizontal, la subida y la aproximacion usan F de vacio.
+        // Estimar el despeje local por el espesor de capa, limitado por el global.
+        let z = e.points[e.level_start][2];
+        let top = e.points[1][2];
+        let h = (z + axial).max(top).min(e.points[0][2]);
+        self.travel += (h - z).max(0.) + (h - top).max(0.);
+        for w in e.points[1..=e.level_start].windows(2) {
+            check_cancel(cancel)?;
+            self.descent += (w[1][0] - w[0][0])
+                .hypot(w[1][1] - w[0][1])
+                .hypot(w[1][2] - w[0][2]);
+        }
         // replaySlice no reinicia la histeresis al cambiar de cadena.
         // El ataque lateral a Z final cuenta como corte, no como descenso.
         if e.kind == EntryKind::Lateral {
@@ -2986,7 +3176,7 @@ fn lab_rank(plan: &ComplementedLevel, axial: f64, cancel: &AtomicBool) -> Result
     for p in &plan.main.passes {
         check_cancel(cancel)?;
         if let Some(e) = &p.entry {
-            score.entry(e, cancel)?;
+            score.entry(e, axial, cancel)?;
         }
         if let Some(l) = &p.link_from_previous {
             score.path(&l.points, cancel)?;
@@ -2997,7 +3187,7 @@ fn lab_rank(plan: &ComplementedLevel, axial: f64, cancel: &AtomicBool) -> Result
     for p in &plan.complementary {
         check_cancel(cancel)?;
         match &p.access {
-            ComplementAccess::Entry(e) => score.entry(e, cancel)?,
+            ComplementAccess::Entry(e) => score.entry(e, axial, cancel)?,
             ComplementAccess::Link { link, .. } => score.path(&link.points, cancel)?,
             ComplementAccess::StoppedLink { points, .. } => score.path(points, cancel)?,
         }
@@ -3012,7 +3202,7 @@ fn lab_rank(plan: &ComplementedLevel, axial: f64, cancel: &AtomicBool) -> Result
     let cost = (score.cut + score.slow * (100.0 / feed.reduced_percent - 1.0) + 2.0 * score.high)
         / feed.nominal_mm_min
         + score.travel / feed.void_mm_min
-        + score.entries as f64 * axial / feed.entry_mm_min;
+        + score.descent / feed.entry_mm_min;
     let r = [
         if pending { 1.0 } else { 0.0 },
         plan.residual.unresolved_estimate_mm2,
@@ -3051,6 +3241,40 @@ impl LevelGeometry<'_> {
         limits: ComplementLimits,
         cancel: &AtomicBool,
     ) -> Result<ComplementedLevel, String> {
+        self.plan_with_cost(
+            pass_params,
+            pass_limits,
+            material_params,
+            material_limits,
+            sense,
+            planning_limits,
+            turn_params,
+            turn_limits,
+            entry_params,
+            entry_limits,
+            params,
+            limits,
+            cancel,
+            |_, plan| Ok(lab_rank(plan, entry_params.max_axial_mm, cancel)?[3]),
+        )
+    }
+    pub(super) fn plan_with_cost(
+        &mut self,
+        pass_params: PassParameters,
+        pass_limits: PassLimits,
+        material_params: MaterialParameters,
+        material_limits: MaterialLimits,
+        sense: PassSense,
+        planning_limits: PlanningLimits,
+        turn_params: TurnParameters,
+        turn_limits: TurnLimits,
+        entry_params: EntryParameters,
+        entry_limits: EntryLimits,
+        params: ComplementParameters,
+        limits: ComplementLimits,
+        cancel: &AtomicBool,
+        mut estimate: impl FnMut(&mut Self, &ComplementedLevel) -> Result<f64, String>,
+    ) -> Result<ComplementedLevel, String> {
         validate(params, limits, pass_params.max_step_percent)?;
         let mut best: Option<(ComplementedLevel, [f64; 4])> = None;
         let mut graphs = CandidateGraphs::default();
@@ -3087,6 +3311,7 @@ impl LevelGeometry<'_> {
         };
 
         let mut selected_cross = 0;
+        let mut mixed_minutes = f64::INFINITY;
         for (retry, &index) in attempts[..1].iter().chain(attempts.iter()).enumerate() {
             if retry == 1 && graphs.transverse == 0 {
                 continue;
@@ -3127,6 +3352,21 @@ impl LevelGeometry<'_> {
                 &mut graphs,
                 cancel,
             )?;
+            // Si una cavidad queda aislada, conservar apoyos cercanos al primer
+            // intento fallido. Nunca cambiar la entrada elegida para llegar a ella.
+            if retry == 0 && grid && params.contour {
+                graphs.slot = candidate
+                    .main
+                    .deferred
+                    .first()
+                    .filter(|d| d.reason == super::entries::DeferredReason::EntryNotFound)
+                    .map(|d| d.start_mm)
+                    .or_else(|| {
+                        (candidate.counts.entry_not_found > 0)
+                            .then_some(candidate.counts.last_failed_start)
+                            .flatten()
+                    });
+            }
             let mut rank = lab_rank(&candidate, entry_params.max_axial_mm, cancel)?;
             if grid && params.contour {
                 rank[0] = (candidate.main.deferred.len() + candidate.counts.entry_not_found) as f64;
@@ -3158,16 +3398,10 @@ impl LevelGeometry<'_> {
             trace.finish();
             // Comparar la alternativa mixta con la de referencia antes de aceptar.
             // En empate de accesos solo conservar XY si reduce coste y no deja mas material.
-            if best.as_ref().is_none_or(|(_, old)| {
-                if retry == 1 {
-                    rank[0] < old[0]
-                        || (rank[0] == old[0] && (rank[1] + 1e-7 < old[1] || rank[3] <= old[3]))
-                } else {
-                    lab_better(&rank, old)
-                }
-            }) {
+            if retry == 1 || best.as_ref().is_none_or(|(_, old)| lab_better(&rank, old)) {
                 // Validar incluso los enlaces y los contornos antes de aceptar.
                 if let Some(confirmed) = self.confirm_candidate(
+                    &mut graphs.slot,
                     candidate,
                     pass_params,
                     material_params,
@@ -3179,8 +3413,23 @@ impl LevelGeometry<'_> {
                     limits,
                     cancel,
                 )? {
-                    selected_cross = graphs.transverse;
-                    best = Some((confirmed, rank));
+                    let mut minutes = f64::INFINITY;
+                    if graphs.transverse > 0 || (retry == 1 && best.is_some()) {
+                        minutes = estimate(self, &confirmed)?;
+                        if graphs.transverse > 0 {
+                            mixed_minutes = minutes;
+                        }
+                    }
+                    if retry != 1
+                        || best.as_ref().is_none_or(|(_, old)| {
+                            rank[0] < old[0]
+                                || (rank[0] == old[0]
+                                    && (rank[1] + 1e-7 < old[1] || minutes <= mixed_minutes))
+                        })
+                    {
+                        selected_cross = graphs.transverse;
+                        best = Some((confirmed, rank));
+                    }
                 }
             }
             if grid
@@ -3193,6 +3442,124 @@ impl LevelGeometry<'_> {
             }
         }
 
+        // Comparar solo capas fragmentadas. Reutilizar la clasificacion Z-grid
+        // del primer candidato, nunca su material ya barrido.
+        if let Some((l, states)) = graphs.cache.field.take()
+            && let Some((base, rank)) = &best
+            && rank[0] == 0.
+            && starts(base) >= 3
+            && base.main.passes.len() >= 2
+            && base.main.passes.len() < starts(base) * 2
+        {
+            let pitch = 2. * self.level.radius * pass_params.max_step_percent / 100.;
+            let step = l.edges[0][1] - l.edges[0][0];
+            let stride = if pitch > 6. * step { 2 } else { 1 };
+            let dims = l.dims.map(|n| n / stride);
+            let coarse = Lattice {
+                edges: std::array::from_fn(|i| {
+                    l.edges[i].iter().step_by(stride).copied().collect()
+                }),
+                dims,
+                cells: Vec::new(),
+            };
+            // Submuestrear solo la propuesta. Conservar Z-grid completo para validar.
+            let mut sampled = Vec::new();
+            sampled
+                .try_reserve_exact((dims[0] + 1) * (dims[1] + 1))
+                .map_err(|_| "Sin memoria para anillos")?;
+            for row in states.chunks_exact(l.dims[0] + 1).step_by(stride) {
+                check_cancel(cancel)?;
+                sampled.extend(row.iter().step_by(stride).copied());
+            }
+            graphs.cache.rings = concentric(&coarse, &sampled, pitch, limits, cancel)?;
+            trace_line(format_args!("RINGS count={}", graphs.cache.rings.len()));
+        }
+        if !graphs.cache.rings.is_empty()
+            || (graphs.slot.is_some()
+                && graphs.support
+                && !graphs.cache.base.is_empty()
+                && best
+                    .as_ref()
+                    .is_some_and(|(p, r)| r[0] == 0. && starts(p) * 2 > p.main.passes.len()))
+        {
+            // Recuperar apoyos locales si el barrido anterior detecto ranurado.
+            let index = 1;
+            graphs.rings = true;
+            graphs.primary_only = true;
+            graphs.support = false;
+            graphs.transverse = 0;
+            let (distance_first, density, compact) = LAB_CANDIDATES[index];
+            let candidate = self.plan_lab_candidate(
+                pass_params,
+                pass_limits,
+                material_params,
+                material_limits,
+                sense,
+                planning_limits,
+                turn_params,
+                turn_limits,
+                entry_params,
+                entry_limits,
+                params,
+                limits,
+                ChainPolicy {
+                    distance_first,
+                    compact,
+                },
+                density,
+                index,
+                &mut graphs,
+                cancel,
+            )?;
+            let (base, old) = best.as_ref().ok_or("Falta referencia de contornos")?;
+            let rank = lab_rank(&candidate, entry_params.max_axial_mm, cancel)?;
+            trace_line(format_args!(
+                "RING_TEST z={} executed={} entries={}/{} passes={}/{} residual={}/{} cost={}/{}",
+                self.level.inputs.z_mm,
+                candidate.counts.executed_rings,
+                starts(&candidate),
+                starts(base),
+                candidate.main.passes.len(),
+                base.main.passes.len(),
+                rank[1],
+                old[1],
+                rank[3],
+                old[3]
+            ));
+            if rank[0] == 0.
+                && rank[1] <= old[1] + 1e-7
+                && starts(&candidate) <= starts(base)
+                && let Some(confirmed) = self.confirm_candidate(
+                    &mut graphs.slot,
+                    candidate,
+                    pass_params,
+                    material_params,
+                    material_limits,
+                    turn_limits,
+                    entry_params,
+                    entry_limits,
+                    params,
+                    limits,
+                    cancel,
+                )?
+                && estimate(self, &confirmed)? + 1e-7 < estimate(self, base)?
+            {
+                trace_line(format_args!(
+                    "RING_ACCEPT z={} executed={} axis={:?}",
+                    self.level.inputs.z_mm, confirmed.counts.executed_rings, pass_params.axis
+                ));
+                trace_line(format_args!(
+                    "CANDIDATE z={} candidate={} passes={} complements={} deferred=0 entry_not_found=0 residual_mm2={}",
+                    self.level.inputs.z_mm,
+                    index + 1,
+                    confirmed.main.passes.len(),
+                    confirmed.complementary.len(),
+                    rank[1]
+                ));
+                selected_cross = 0;
+                best = Some((confirmed, rank));
+            }
+        }
         let (plan, _) = best.ok_or_else(|| {
             format!(
                 "No hay una trayectoria sin ranurado sostenido en Z={:.3} mm",
@@ -3209,6 +3576,7 @@ impl LevelGeometry<'_> {
     }
     fn confirm_candidate(
         &mut self,
+        slot: &mut Option<XY>,
         mut plan: ComplementedLevel,
         pass_params: PassParameters,
         material_params: MaterialParameters,
@@ -3297,6 +3665,7 @@ impl LevelGeometry<'_> {
         plan.rounding_replay_previews = rounding_previews;
         capture.schedule.replay_queries = budget.queries;
         if let Some(pt) = sustained_slot(&capture.schedule.blocks, 2. * radius, cancel)? {
+            *slot = Some(pt);
             trace_line(format_args!("SLOT_REJECT z={z} pt={pt:?}"));
             return Ok(None);
         }
@@ -3336,7 +3705,7 @@ impl LevelGeometry<'_> {
         let reserve = self.level.inputs.radial_reserve_mm;
         let bounds = scan_bounds(&self.level)?;
         let offsets = if params.contour && self.planar.is_some() {
-            // runContours solo ejecuta el offset de acabado.
+            // Los anillos de rejilla se proponen aparte del perfil de limpieza.
             vec![0.0]
         } else if params.contour {
             reserves(
@@ -3360,6 +3729,18 @@ impl LevelGeometry<'_> {
             entry_limits,
         )?;
         let target = pass_params.max_step_percent / 100.0;
+        let orientations = if !graphs.primary_only
+            && !graphs.support
+            && params.contour
+            && self.planar.as_ref().is_some_and(|p| p.uses_grid())
+        {
+            let (mask, nx, step) = self
+                .level_material(material_params, material_limits, cancel)?
+                .pending_mask(cancel)?;
+            super::regions::orient(mask, nx, step, pass_params.axis, 2. * radius, cancel)?
+        } else {
+            Vec::new()
+        };
         // El limite axial participa en la topologia ANTES de planificar.
         // Mantener la certificacion posterior de pasadas, enlaces y accesos.
         let trace = TracePhase::start("main_pass_graph", Some(z), Some(index + 1));
@@ -3423,7 +3804,7 @@ impl LevelGeometry<'_> {
             && params.contour
             && self.planar.as_ref().is_some_and(|p| p.uses_grid());
 
-        let mut cross = if !graphs.primary_only && regional && bounds.is_some() {
+        let mut cross = if !orientations.is_empty() && regional && bounds.is_some() {
             use super::passes::PassAxis;
             let axis = match pass_params.axis {
                 PassAxis::X => PassAxis::Y,
@@ -3448,10 +3829,38 @@ impl LevelGeometry<'_> {
         let mut counts = ComplementCounts::default();
         let mut prior = Budget::default();
         let mut prepared = None;
+        let mut ring_count = 0;
         let mut selected;
         let graph = if regional && let Some(area) = bounds {
             let mut chunks = domain.with_radial_reserve(0., |m| {
+                if graphs.rings {
+                    let mut out = Vec::new();
+                    for path in graphs.cache.rings.drain(..) {
+                        let mut pieces = certified_offset_chunks(
+                            &path,
+                            params.contour_cell_mm * 0.3,
+                            m,
+                            s,
+                            &mut prior,
+                            cancel,
+                        )?;
+                        if pieces.len() == 1
+                            && let Some(p) = pieces.pop()
+                            && p.len() > 3
+                            && p.first() == p.last()
+                        {
+                            push(&mut out, p)?;
+                        }
+                    }
+                    ring_count = out.len();
+                    trace_line(format_args!("RING_CERTIFIED z={z} count={}", out.len()));
+                    out.try_reserve(graphs.cache.base.len())
+                        .map_err(|_| "Sin memoria para anillos y perfiles")?;
+                    out.append(&mut graphs.cache.base);
+                    return Ok(out);
+                }
                 offset_chunks(
+                    (!graphs.rings && !graphs.primary_only).then_some(&mut graphs.cache),
                     m,
                     area,
                     0.,
@@ -3465,9 +3874,19 @@ impl LevelGeometry<'_> {
                     cancel,
                 )
             })?;
-            selected = super::regions::select(graph, &mut chunks, &domain, pass_limits, z, cancel)?;
+            selected = super::regions::select(
+                if graphs.rings { graphs.slot } else { None },
+                &mut ring_count,
+                graph,
+                &mut chunks,
+                &domain,
+                pass_limits,
+                z,
+                cancel,
+            )?;
             if let Some(other) = cross.as_mut() {
                 let count = super::regions::cross_axes(
+                    &orientations,
                     &mut selected,
                     other,
                     &chunks,
@@ -3580,6 +3999,7 @@ impl LevelGeometry<'_> {
         if let Some(chunks) = prepared {
             domain.with_radial_reserve(0., |m| {
                 run_chunks(
+                    ring_count,
                     true,
                     m,
                     chunks,
@@ -4019,6 +4439,28 @@ mod tests {
     }
 
     #[test]
+    fn nested_offsets_close_in_order_and_reject_open_arcs() {
+        let cancel = AtomicBool::new(false);
+        let grid = lattice([24, 24], vec![]);
+        let mut states = vec![CellState::Free; 25 * 25];
+        states[12 * 25 + 12] = CellState::Boundary;
+        let rings = concentric(&grid, &states, 3., limits(), &cancel).unwrap();
+        assert_eq!(rings.len(), 3);
+        for (p, r) in rings.iter().zip([9.5, 6.5, 3.5]) {
+            assert_eq!(p.first(), p.last());
+            assert!(p.iter().all(|q| (length(*q, [12., 12.]) - r).abs() < 0.1));
+        }
+        states.fill(CellState::Free);
+        states[0] = CellState::Boundary;
+        assert!(
+            concentric(&grid, &states, 3., limits(), &cancel)
+                .unwrap()
+                .is_empty()
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(concentric(&grid, &states, 3., limits(), &cancel).is_err());
+    }
+    #[test]
     fn rough_z_contours_island_closed_loop_and_no_spurious_external_boundary() {
         let c = AtomicBool::new(false);
         let mut grid = lattice([5, 5], vec![CellState::Free; 25]);
@@ -4057,7 +4499,7 @@ mod tests {
         let grid = lattice([4, 4], vec![CellState::Other; 16]);
         let mut st = vec![CellState::Free; 25];
         st[12] = CellState::Boundary;
-        let p = offset_paths(&grid, &st, 10, 40, &c, |a, b| {
+        let p = offset_paths(&grid, &st, 10, 40, &c, |a, b, _, _| {
             Ok(Some([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]))
         })
         .unwrap();
@@ -4069,7 +4511,7 @@ mod tests {
                 .all(|p| p[0][0] != p[1][0] && p[0][1] != p[1][1])
         );
         assert!(contour_stops(&p[0]).len() >= 4);
-        assert!(offset_paths(&grid, &st, 0, 40, &c, |a, _| Ok(Some(a))).is_err());
+        assert!(offset_paths(&grid, &st, 0, 40, &c, |a, _, _, _| Ok(Some(a))).is_err());
     }
     #[test]
     fn rough_z_contours_localized_residual_does_not_repeat_full_row() {
@@ -4418,6 +4860,7 @@ mod tests {
             .unwrap(),
             Outcome::NoEntry
         );
+        assert_eq!(counts.last_failed_start, Some(path[0]));
         assert_eq!(o.area, 4.0);
         assert_eq!(o.commits, 0);
         assert!(out.is_empty());

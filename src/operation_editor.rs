@@ -148,6 +148,8 @@ fn show_area_fields(
 #[derive(Clone)]
 struct OperationEditorDraft {
     name: String,
+    // Nombre confirmado en el proyecto al abrir/sincronizar el borrador.
+    source_name: String,
     kind: OperationKind,
     area: OperationArea,
     conditions: CuttingConditions,
@@ -169,11 +171,19 @@ impl OperationEditorDraft {
         }
         Self {
             name: op.name.clone(),
+            source_name: op.name.clone(),
             kind,
             area: op.area,
             conditions,
             tool_id: op.tool_id.clone(),
             tool_number: op.tool_number,
+        }
+    }
+
+    fn sync_source_name(&mut self, current: &str) {
+        if self.source_name != current {
+            self.name = current.to_owned();
+            self.source_name = current.to_owned();
         }
     }
 
@@ -466,6 +476,8 @@ impl OperationEditor {
             self.editing = None;
             return;
         };
+        // Si el arbol confirma otro nombre, no restaurar el anterior al aceptar.
+        draft.sync_source_name(&op.name);
         let title = format!("Operacion · {}", op.name);
         let mut tab = self.editor_tab;
         let running = cam.calculation_running();
@@ -477,6 +489,7 @@ impl OperationEditor {
         let mut window_open = true;
 
         egui::Window::new(title)
+            .id(egui::Id::new(("operation_editor_window", project.model_session, index)))
             .open(&mut window_open)
             .resizable(true)
             .default_size(egui::vec2(650.0, 550.0))
@@ -1038,9 +1051,27 @@ mod operation_editor_tabs_tests {
     }
 
     #[test]
+    fn inline_rename_syncs_open_operation_draft() {
+        let mut project = Project::default();
+        let index = project.operations.add_new().unwrap();
+        let op = &mut project.operations.items[index];
+        let mut draft = OperationEditorDraft::from_operation(op);
+        draft.name = "Nombre aun sin aceptar".into();
+        draft.tool_number = Some(7);
+        draft.sync_source_name(&op.name);
+        assert_eq!(draft.name, "Nombre aun sin aceptar");
+        op.name = "Nombre confirmado desde el arbol".into();
+        draft.sync_source_name(&op.name);
+        assert_eq!(draft.name, op.name);
+        assert_eq!(draft.source_name, op.name);
+        assert_eq!(draft.tool_number, Some(7));
+    }
+
+    #[test]
     fn validates_name_and_test_strategy_parameters() {
         let mut draft = OperationEditorDraft {
             name: " ".into(),
+            source_name: " ".into(),
             kind: OperationKind::Placeholder,
             area: OperationArea::default(),
             conditions: CuttingConditions::default(),

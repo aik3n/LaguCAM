@@ -71,6 +71,8 @@ pub struct LayerMove {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerRecord {
+    /// Un inicio de pasada sin acceso, no el centro de la cavidad.
+    pub pending_xy: Option<[f64; 2]>,
     pub z_mm: f64,
     pub step_mm: f64,
     pub moves: Range<usize>,
@@ -3014,6 +3016,11 @@ fn measure_slice_probe(
                     main_passes: plan.main.passes.len(),
                     complements: plan.complementary.len(),
                     deferred: plan.main.deferred.len(),
+                    pending_xy: plan.main.deferred.first().map(|d| d.start_mm).or_else(|| {
+                        (plan.counts.entry_not_found > 0)
+                            .then_some(plan.counts.last_failed_start)
+                            .flatten()
+                    }),
                     entry_not_found: plan.counts.entry_not_found,
                     remaining: plan.remaining,
                     residual: plan.residual,
@@ -3772,13 +3779,14 @@ impl Execution {
             let mut found = false;
             if p.void_height_percent > 0. && g.level.inputs.obstacles.is_empty() {
                 let base = local + resolution;
-                for h in [
-                    base,
-                    base + step,
-                    base + 3. * step,
-                    base + 7. * step,
-                    base + 15. * step,
-                ] {
+
+                // Acotar la menor altura comprobada. El despeje global sigue
+                // siendo el respaldo si ninguna sonda local supera ambas pruebas.
+                let mut low = base;
+                let mut high = safe;
+                let mut h = base;
+                let mut delta = step;
+                for _ in 0..14 {
                     if h >= safe {
                         break;
                     }
@@ -3793,8 +3801,19 @@ impl Execution {
                         )?
                     {
                         found = true;
+                        high = h;
                         local = h;
+                    } else {
+                        low = h;
+                    }
+                    if high - low <= resolution.max(0.25) {
                         break;
+                    }
+                    if found || h + delta >= high {
+                        h = low + (high - low) * 0.5;
+                    } else {
+                        h += delta;
+                        delta *= 2.;
                     }
                 }
             }
@@ -4315,6 +4334,7 @@ pub fn plan_layered(
                 moves: begin..out.moves.len(),
                 main_passes: plan.main.passes.len(),
                 complements: plan.complementary.len(),
+                pending_xy: None,
                 deferred,
                 entry_not_found,
                 remaining: plan.remaining,

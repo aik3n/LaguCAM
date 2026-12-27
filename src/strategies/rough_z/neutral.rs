@@ -211,6 +211,7 @@ mod tests {
             main_passes: 1,
             complements: 0,
             deferred: 0,
+            pending_xy: None,
             entry_not_found: 0,
             remaining: MaterialAreas {
                 estimate_mm2: 0.0,

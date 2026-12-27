@@ -719,6 +719,54 @@ impl<'a> LevelGeometry<'a> {
 }
 
 impl LevelMaterial<'_, '_> {
+    // Solo para elegir orientacion. El barrido y la certificacion siguen
+    // usando la geometria y el material completo del nivel.
+    pub(super) fn pending_mask(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<u8>, usize, [f64; 2]), String> {
+        use super::Rect;
+        let grid = &self.grid;
+        let nx = grid.edges[0].len() - 1;
+        let step = std::array::from_fn(|i| {
+            (grid.edges[i].last().unwrap() - grid.edges[i][0]) / (grid.edges[i].len() - 1) as f64
+        });
+        let mut mask = Vec::new();
+        mask.try_reserve_exact(grid.cells.len())
+            .map_err(|_| "Sin memoria para material pendiente")?;
+        let input = &self.geometry.level.inputs;
+        for (k, &v) in grid.cells.iter().enumerate() {
+            if k % 4096 == 0 {
+                check_cancel(cancel)?;
+            }
+            let mut pending = v & ESTIMATE != 0;
+            if pending {
+                let p = grid.cell(k % nx, k / nx)?.center;
+                pending = Rect::of(input.operation).contains_disk(p, 0.)
+                    && Rect::area(input.workspace).contains_disk(p, 0.)
+                    && !self.geometry.planar.as_ref().is_some_and(|s| {
+                        s.protected_sample(k, nx, p, margin(p[0].abs().max(p[1].abs())))
+                    })
+                    && !input.obstacles.iter().any(|b| {
+                        b.max[2] >= input.z_mm
+                            && b.min[2] <= input.z_mm
+                            && Rect::of(*b).touches(p, 0.)
+                    });
+            }
+            mask.push(u8::from(pending));
+        }
+        Ok((mask, nx, step))
+    }
+    pub(super) fn sample_center(&self, k: usize) -> [f64; 2] {
+        let edges = &self.grid.edges;
+        let nx = edges[0].len() - 1;
+        let [x, y] = [k % nx, k / nx];
+        [
+            (edges[0][x] + edges[0][x + 1]) * 0.5,
+            (edges[1][y] + edges[1][y + 1]) * 0.5,
+        ]
+    }
+
     pub(super) fn sample_count(&self) -> usize {
         self.grid.cells.len()
     }
