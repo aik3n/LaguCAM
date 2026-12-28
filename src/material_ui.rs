@@ -509,12 +509,10 @@ impl MaterialUi {
         }
         ctx.request_repaint_after(Duration::from_millis(24));
     }
-    /// Clasificacion geometrica del movimiento NC confirmado (local).
-    pub(crate) fn playback_removed(&self, index: usize) -> Option<bool> {
-        if self.sparse_runtime.is_none() {
-            return None;
-        }
-        self.sparse_cut_window.removed(index)
+    /// Mascara de retirada del movimiento NC confirmado (local).
+    pub(crate) fn playback_removal_mask(&self, index: usize) -> Option<u8> {
+        self.sparse_runtime.as_ref()?;
+        self.sparse_cut_window.removal_mask(index)
     }
 
     /// Herramienta y altura deben mostrar el mismo estado NC confirmado.

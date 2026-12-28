@@ -861,6 +861,23 @@ impl LevelMaterial<'_, '_> {
         self.grid.clear(a, b, cancel)
     }
 
+    /// Un cruce paralelo a la cara del bruto puede ser tangente sin penetrar
+    /// material. Dentro de esa envolvente se exige evidencia del barrido.
+    pub(super) fn transverse_clear(&self, a: [f64; 2], b: [f64; 2], cancel: &AtomicBool)
+        -> Result<bool, String>
+    {
+        check_cancel(cancel)?;
+        let stock = self.geometry.level.inputs.stock;
+        let radius = self.nominal_radius_mm();
+        if (0..2).any(|axis| {
+            a[axis] == b[axis]
+                && (a[axis] - stock.max[axis] >= radius || stock.min[axis] - a[axis] >= radius)
+        }) {
+            return Ok(true);
+        }
+        self.nominal_material_clear(a, b, cancel)
+    }
+
     /// Evalua una alternativa y restaura exactamente el estado inicial.
     pub fn preview_path(
         &mut self,
@@ -1019,6 +1036,10 @@ impl LevelMaterial<'_, '_> {
             .filter(|section| !section.uses_grid())
             .map(|section| section.contours(reserve, max_points, cancel))
             .transpose()
+    }
+
+    pub(super) fn uses_z_grid(&self) -> bool {
+        self.geometry.planar.as_ref().is_some_and(|p| p.uses_grid())
     }
 
     pub(super) fn nominal_radius_mm(&self) -> f64 {

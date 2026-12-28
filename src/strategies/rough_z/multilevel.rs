@@ -4062,7 +4062,8 @@ fn execute(
                 entry_points(&mut points, e)?;
             }
             (None, Some(l)) if block.entry_feed_mm_min.is_none() => {
-                append_points(&mut points, &l.points, &[])?
+                let stops: &[usize] = if l.stop_at_ends { &[0, 1] } else { &[] };
+                append_points(&mut points, &l.points, stops)?;
             }
             _ => return Err("Acceso principal multinivel incoherente".into()),
         }

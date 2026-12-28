@@ -36,7 +36,7 @@ use cam_libre_visor::{
     nc_interpreter::interpret_program,
     nc_post::PostProcessorProfile,
     sparse_material::{
-        MaterialCacheContext, MaterialCacheDomain, MaterialOperationKey, SparseMaterial,
+        MaterialCacheContext, MaterialCacheDomain, MaterialOperationKey, PLAYBACK_CUT_PARTS, SparseMaterial,
     },
 };
 use eframe::egui;
@@ -125,14 +125,14 @@ fn material_cache_keys(
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_VISIBLE_SEGMENTS: usize = 12_000;
-// Presupuesto grafico: como maximo 16384 movimientos NC por frame de estela.
+// Presupuesto grafico para piezas de estela, incluso al subdividir un movimiento.
 const MAX_TRAIL_SEGMENTS: usize = crate::sparse_runtime::PLAYBACK_CUT_WINDOW_MOVES;
 
 struct TrailSegment {
     from: [f64; 3],
     to: [f64; 3],
-    index: usize,
     kind: NcMotionKind,
+    removed: Option<bool>,
 }
 
 // La retirada de material tiene prioridad sobre el tipo de movimiento.
@@ -156,6 +156,7 @@ fn trail_segments(
     moves: &DisplayPath,
     cursor: f64,
     horizon: f64,
+    removal: impl Fn(usize) -> Option<u8>,
 ) -> Vec<TrailSegment> {
     if !cursor.is_finite() || !horizon.is_finite() || horizon <= 0.0 {
         return Vec::new();
@@ -182,9 +183,36 @@ fn trail_segments(
         let at = |t: f64| -> [f64; 3] {
             std::array::from_fn(|axis| motion.from_work_mm[axis] + delta[axis] * t)
         };
-        segments.push(TrailSegment { from: at(lo), to: at(hi), index: i, kind: motion.kind });
+        let mask = removal(i);
+        let mut end_fraction = hi;
+        while end_fraction > lo && segments.len() < MAX_TRAIL_SEGMENTS {
+            let (start_fraction, removed) = match mask {
+                None => (lo, None),
+                Some(0) => (lo, Some(false)),
+                Some(u8::MAX) => (lo, Some(true)),
+                Some(bits) => {
+                    let parts = PLAYBACK_CUT_PARTS as f64;
+                    let mut band = ((end_fraction * parts).ceil() as usize).saturating_sub(1);
+                    let removed = (bits >> band) & 1;
+                    // Fusionar intervalos contiguos del mismo color.
+                    while band > 0 && ((bits >> (band - 1)) & 1) == removed {
+                        band -= 1;
+                    }
+                    (lo.max(band as f64 / parts), Some(removed != 0))
+                }
+            };
+            segments.push(TrailSegment {
+                from: at(start_fraction),
+                to: at(end_fraction),
+                kind: motion.kind,
+                removed,
+            });
+            end_fraction = start_fraction;
+        }
         age += used;
-        if age >= horizon { break; }
+        if age >= horizon || segments.len() == MAX_TRAIL_SEGMENTS {
+            break;
+        }
     }
     // Corte neto en el horizonte o en el limite de segmentos.
     segments.reverse();
@@ -3601,14 +3629,17 @@ impl NcPlaybackUi {
             let trail_active = self.compact_generated && self.compact_progressive
                 && trail_settings.enabled;
             if trail_active && self.material.progressive_ready() {
-                for segment in trail_segments(&pb.moves, visual_cursor, trail_settings.distance_mm) {
+                for segment in trail_segments(
+                    &pb.moves, visual_cursor, trail_settings.distance_mm,
+                    |index| self.material.playback_removal_mask(index),
+                ) {
                     let a = project.origin.work_to_model(stock, &model.bounds, segment.from);
                     let b = project.origin.work_to_model(stock, &model.bounds, segment.to);
                     if let (Ok(a), Ok(b)) = (a, b) {
                         let color = trail_color(
                             trail_settings,
                             segment.kind,
-                            self.material.playback_removed(segment.index),
+                            segment.removed,
                         );
                         scene.add_trail_line(project, a, b, color, [1.0; 2]);
                     }
@@ -4190,19 +4221,30 @@ mod tests {
     #[test]
     fn trail_clips_distance_and_confirmed_cursor() {
         let moves = motion_list(&simple()).unwrap();
-        let trail = trail_segments(&moves, 1.5, 5.0);
+        let trail = trail_segments(&moves, 1.5, 5.0, |_| None);
         assert_eq!(trail.len(), 2);
-        assert_eq!(trail[0].index, 0);
-        assert_eq!(trail[1].index, 1);
         assert_eq!(trail[0].kind, NcMotionKind::Rapid);
         assert_eq!(trail[1].kind, NcMotionKind::LinearFeed);
         assert_eq!(trail[0].from, [7.5, 0.0, 5.0]);
         assert_eq!(trail[1].to, [10.0, 0.0, 2.5]);
         assert_eq!(trail[0].to, trail[1].from);
-        assert!(trail_segments(&moves, 0.0, 5.0).is_empty());
-        assert!(trail_segments(&moves, 1.5, 0.0).is_empty());
-        let rewound = trail_segments(&moves, 0.5, 5.0);
+        assert!(trail_segments(&moves, 0.0, 5.0, |_| None).is_empty());
+        assert!(trail_segments(&moves, 1.5, 0.0, |_| None).is_empty());
+        let rewound = trail_segments(&moves, 0.5, 5.0, |_| None);
         assert_eq!(rewound.last().unwrap().to, [5.0, 0.0, 5.0]);
+    }
+
+    #[test]
+    fn trail_splits_mixed_motion_between_horizon_and_cursor() {
+        let moves = motion_list(&simple()).unwrap();
+        let trail = trail_segments(&moves, 0.75, 5., |_| Some(0b1111_0000));
+        assert_eq!(trail.len(), 2);
+        assert_eq!(trail[0].from, [2.5, 0., 5.]);
+        assert_eq!(trail[0].to, [5., 0., 5.]);
+        assert_eq!(trail[0].removed, Some(false));
+        assert_eq!(trail[1].from, trail[0].to);
+        assert_eq!(trail[1].to, [7.5, 0., 5.]);
+        assert_eq!(trail[1].removed, Some(true));
     }
 
     #[test]
@@ -4240,11 +4282,16 @@ mod tests {
                 to_work_mm: [i as f64, 0.0, 0.0], feed_mm_min: 60.0, line: 1,
             }).collect()),
         };
-        let trail = trail_segments(&moves, count as f64, count as f64);
+        let trail = trail_segments(&moves, count as f64, count as f64, |_| None);
         assert_eq!(trail.len(), MAX_TRAIL_SEGMENTS);
         assert_eq!(trail[0].from, [10.0, 0.0, 0.0]);
         assert_eq!(trail.last().unwrap().to, [count as f64, 0.0, 0.0]);
         assert!(trail.windows(2).all(|pair| pair[0].to == pair[1].from));
+        let mixed = trail_segments(&moves, count as f64, count as f64, |_| Some(0b1010_1010));
+        assert_eq!(mixed.len(), MAX_TRAIL_SEGMENTS);
+        assert!(mixed[0].from[0] > trail[0].from[0]);
+        assert_eq!(mixed.last().unwrap().to, trail.last().unwrap().to);
+        assert!(mixed.windows(2).all(|pair| pair[0].to == pair[1].from));
     }
 
     #[test]

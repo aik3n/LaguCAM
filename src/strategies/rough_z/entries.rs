@@ -272,7 +272,7 @@ impl Domain for LevelMaterial<'_, '_> {
         self.commit_path(p, start, cancel)
     }
 }
-fn query(
+pub(super) fn query(
     domain: &mut impl Domain,
     a: XY,
     b: XY,
@@ -1322,6 +1322,41 @@ fn chain_candidates(
     });
     Ok(list)
 }
+// Solo se consulta después de confirmar la pasada anterior. El cruce
+// requiere espacio libre en toda la huella y dos paradas en los extremos.
+fn stopped_row_cross(
+    end: XY,
+    next: [XY; 2],
+    axis: super::passes::PassAxis,
+    domain: &mut LevelMaterial<'_, '_>,
+    settings: Settings,
+    turn: TurnParameters,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<Option<TangentLink>, String> {
+    let along = if axis == super::passes::PassAxis::X { 0 } else { 1 };
+    let [arrival, finish] = next;
+    if end[along] != arrival[along] || (arrival[along] - finish[along]).abs() <= 2e-6 {
+        return Ok(None);
+    }
+    let length_mm = distance(end, arrival);
+    if length_mm == 0.0
+        || length_mm > turn.max_link_length_mm
+        || !certify(domain, end, arrival, settings, budget, cancel)?
+        || !domain.transverse_clear(end, arrival, cancel)?
+        || !certify(domain, arrival, next[1], settings, budget, cancel)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(TangentLink {
+        points: vec![end, arrival],
+        radius_mm: None,
+        arc_count: 0,
+        length_mm,
+        stop_at_ends: true,
+    }))
+}
+
 fn directional_degree(nodes: &[ChainNode], n: usize, dy: f64) -> usize {
     nodes[n]
         .neighbors
@@ -1679,6 +1714,34 @@ pub(super) fn plan_chains(
                 nodes[node].pending = false;
             }
             previous = Some(end);
+            if selected.is_none() && !split && sense == PassSense::Bidirectional {
+                let mut fallback = None;
+                for &neighbor in &nodes[node].neighbors {
+                    if !nodes[neighbor].pending {
+                        continue;
+                    }
+                    let side = (nodes[neighbor].across - nodes[node].across).signum();
+                    if fallback.is_some() && side != dy {
+                        continue;
+                    }
+                    let pass = nodes[neighbor].full(graph.axis, !reverse);
+                    if let Some(link) = stopped_row_cross(
+                        end, pass, graph.axis, domain, s, turn, &mut budget, cancel,
+                    )? {
+                        fallback = Some(ChainTurn {
+                            node: neighbor,
+                            end,
+                            link,
+                            dy: side,
+                            loss: 0.0,
+                        });
+                        if dy == 0.0 || side == dy {
+                            break;
+                        }
+                    }
+                }
+                selected = fallback;
+            }
             let Some(next) = selected else {
                 break;
             };
@@ -1910,6 +1973,7 @@ mod tests {
                 points: vec![],
                 radius_mm: None,
                 arc_count: 0,
+                stop_at_ends: false,
                 length_mm: 0.0,
             },
         };
@@ -2102,6 +2166,7 @@ mod tests {
                     points: vec![[8.0, 3.0], [8.0, 4.0]],
                     radius_mm: None,
                     arc_count: 0,
+                    stop_at_ends: false,
                     length_mm: 1.0,
                 }),
             ),
@@ -2135,6 +2200,7 @@ mod tests {
                     points: vec![[15.0, 3.0], [15.0, 4.0]],
                     radius_mm: None,
                     arc_count: 0,
+                    stop_at_ends: false,
                     length_mm: 1.0,
                 }),
             ),
@@ -2343,6 +2409,31 @@ pub(super) fn check_with_real_geometry(g: &mut LevelGeometry<'_>, cancel: &Atomi
         .unwrap()
         .unwrap();
     assert_eq!(e.kind, EntryKind::Air);
+    let cross_turn = TurnParameters {
+        min_radius_mm: 0.5,
+        chord_error_mm: 0.01,
+        max_link_length_mm: 5.0,
+    };
+    let cross = |m: &mut LevelMaterial<'_, '_>, x, finish| {
+        stopped_row_cross(
+            [x, 3.0],
+            [[x, 3.5], [finish, 3.5]],
+            super::passes::PassAxis::X,
+            m,
+            s,
+            cross_turn,
+            &mut Budget::default(),
+            cancel,
+        )
+        .unwrap()
+    };
+    // Las filas separadas 0,5 mm no admiten el radio tangente mínimo.
+    // El cruce exterior mantiene ambas paradas. Detrás del disco previo,
+    // a x=5, todavía hay material dentro de la cápsula transversal.
+    let link = cross(&mut m, 23.0, -2.0).unwrap();
+    assert_eq!(link.points, [[23.0, 3.0], [23.0, 3.5]]);
+    assert!(link.stop_at_ends);
+    assert!(cross(&mut m, 5.0, -2.0).is_none());
     drop(m);
     // Integracion real: el nuevo plan no presupone entradas ni enlaces.
     let graph = g
@@ -2396,7 +2487,7 @@ pub(super) fn check_with_real_geometry(g: &mut LevelGeometry<'_>, cancel: &Atomi
             max_previews: 10_000,
         },
         TurnParameters {
-            min_radius_mm: 0.25,
+            min_radius_mm: 10.0,
             chord_error_mm: 0.005,
             max_link_length_mm: 50.0,
         },
@@ -2412,7 +2503,7 @@ pub(super) fn check_with_real_geometry(g: &mut LevelGeometry<'_>, cancel: &Atomi
         cancel,
     )
     .unwrap();
-    assert!(plan.passes.iter().any(|p| p.link_from_previous.is_some()));
+    assert!(plan.passes.iter().any(|p| p.link_from_previous.as_ref().is_some_and(|link| link.stop_at_ends)));
     assert!(plan.remaining_at_level.estimate_mm2 < plan.initial_material.estimate_mm2);
     let mut prev = None;
     for p in &plan.passes {

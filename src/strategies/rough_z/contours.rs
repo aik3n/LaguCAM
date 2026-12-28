@@ -6,7 +6,7 @@ use super::check_cancel;
 use super::entries::{
     AccessiblePlan, Budget, ChainPolicy, Context, Domain, EntryKind, EntryLimits, EntryParameters,
     EntryPath, Settings, certify, choose_complement_entry, empty_at, entry_certified, plan_chains,
-    query_cell,
+    query, query_cell,
 };
 use super::material::{
     LevelMaterial, MaterialAreas, MaterialLimits, MaterialParameters, PathStart, ResidualBreakdown,
@@ -1608,18 +1608,18 @@ fn offset_state(
 // Marching squares con topologia compartida por aristas de muestreo. No
 // conectar por proximidad espacial. Los contactos diagonales son ambiguos:
 // elegir las conexiones alrededor de los vertices libres, nunca cruzarlas.
-fn offset_paths(
+fn offset_paths<P: Copy + PartialEq>(
     lattice: &Lattice,
     states: &[CellState],
     path_cap: usize,
     point_cap: usize,
     cancel: &AtomicBool,
-    mut crossing: impl FnMut(XY, XY, usize, usize) -> Result<Option<XY>, String>,
-) -> Result<Vec<Vec<XY>>, String> {
+    mut crossing: impl FnMut(XY, XY, usize, usize) -> Result<Option<P>, String>,
+) -> Result<Vec<Vec<P>>, String> {
     use std::collections::BTreeMap;
     let stride = lattice.dims[0] + 1;
     let mut cache = BTreeMap::<[usize; 2], Option<usize>>::new();
-    let mut points = Vec::<XY>::new();
+    let mut points = Vec::<P>::new();
     let mut adjacency = Vec::<[Option<usize>; 2]>::new();
     for y in 0..lattice.dims[1] {
         for x in 0..lattice.dims[0] {
@@ -1733,6 +1733,79 @@ fn offset_paths(
         }
     }
     Ok(paths)
+}
+
+// Asignar remates a los contornos que realmente entraron en el plan.
+// La distancia solo decide el orden de prueba, nunca acredita retirada.
+fn recovery_before_contours(
+    paths: &[ComplementPath],
+    diameter: f64,
+    max_checks: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<usize>>, String> {
+    let mut contours = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        check_cancel(cancel)?;
+        if matches!(path.kind, ComplementKind::Contour { .. }) {
+            push(&mut contours, (index, path))?;
+        }
+    }
+    if contours.is_empty()
+        || !paths
+            .iter()
+            .any(|path| path.kind == ComplementKind::Recovery)
+    {
+        return Ok(None);
+    }
+    let mut before = filled(paths.len(), Vec::new())?;
+    let mut moved = filled(paths.len(), false)?;
+    let mut checks = 0;
+    for (index, path) in paths.iter().enumerate() {
+        check_cancel(cancel)?;
+        if path.kind != ComplementKind::Recovery {
+            continue;
+        }
+        let (a, b) = path
+            .points
+            .first()
+            .zip(path.points.last())
+            .ok_or("Remate sin trayectoria")?;
+        let center = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let mut nearest = None;
+        let mut distance = diameter;
+        for &(contour_index, contour) in &contours {
+            for edge in contour.points.windows(2) {
+                if checks >= max_checks {
+                    return Ok(None);
+                }
+                check_cancel(cancel)?;
+                checks += 1;
+                let candidate = point_segment_distance(center, edge[0], edge[1]);
+                if candidate < distance {
+                    distance = candidate;
+                    nearest = Some(contour_index);
+                }
+            }
+        }
+        if let Some(contour_index) = nearest.filter(|&index_before| index_before < index) {
+            push(&mut before[contour_index], index)?;
+            moved[index] = true;
+        }
+    }
+    if !moved.contains(&true) {
+        return Ok(None);
+    }
+    let mut order = Vec::new();
+    for (index, group) in before.into_iter().enumerate() {
+        check_cancel(cancel)?;
+        for recovery in group {
+            push(&mut order, recovery)?;
+        }
+        if !moved[index] {
+            push(&mut order, index)?;
+        }
+    }
+    Ok(Some(order))
 }
 
 fn point_segment_distance(p: XY, a: XY, b: XY) -> f64 {
@@ -1980,6 +2053,90 @@ fn starts(p: &ComplementedLevel) -> usize {
             .filter(|v| matches!(v.access, ComplementAccess::Entry(_)))
             .count()
 }
+#[derive(Clone, Copy, PartialEq)]
+struct OffsetVertex {
+    guide: XY,
+    near_model: XY,
+}
+
+// La reticula ampliada conserva la topologia. Solo buscar un centro mas
+// cercano si la consulta con radio real encuentra la frontera del modelo.
+fn nominal_offset_point(
+    guide: XY,
+    direction: XY,
+    pad: f64,
+    domain: &mut impl Domain,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<XY, String> {
+    let mut free = guide;
+    let mut blocked = std::array::from_fn(|i| guide[i] + direction[i] * (2. * pad));
+    if query(domain, blocked, blocked, s, budget, cancel)?.0 != CenterClass::ProtectedModel {
+        return Ok(guide);
+    }
+    for _ in 0..10 {
+        let middle = std::array::from_fn(|i| free[i] + (blocked[i] - free[i]) * 0.5);
+        if middle == free || middle == blocked {
+            break;
+        }
+        match query(domain, middle, middle, s, budget, cancel)? {
+            (CenterClass::PossibleCut | CenterClass::Transit, true) => free = middle,
+            (CenterClass::ProtectedModel, _) => blocked = middle,
+            _ => return Ok(guide),
+        }
+    }
+    // Evitar saltar una cresta protegida entre dos puntos admisibles.
+    Ok(if certify(domain, guide, free, s, budget, cancel)? { free } else { guide })
+}
+
+fn refine_offset_path(
+    vertices: &[OffsetVertex],
+    domain: &mut impl Domain,
+    s: Settings,
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<Vec<XY>, String> {
+    let mut points = Vec::new();
+    for vertex in vertices {
+        push(&mut points, vertex.guide)?;
+    }
+    let closed = points.len() > 2 && points.first() == points.last();
+    let count = points.len() - usize::from(closed);
+    for i in 0..count {
+        check_cancel(cancel)?;
+        let OffsetVertex { guide, near_model } = vertices[i];
+        if guide == near_model {
+            continue;
+        }
+        let previous = if i == 0 { closed.then_some(count - 1) } else { Some(i - 1) };
+        let next = if i + 1 == count { closed.then_some(0) } else { Some(i + 1) };
+        for fraction in [1.0, 0.5, 0.25] {
+            let p = if fraction == 1.0 {
+                near_model
+            } else {
+                std::array::from_fn(|k| guide[k] + (near_model[k] - guide[k]) * fraction)
+            };
+            if let Some(j) = previous
+                && (p == points[j] || !certify(domain, points[j], p, s, budget, cancel)?)
+            {
+                continue;
+            }
+            if let Some(j) = next
+                && (p == points[j] || !certify(domain, p, points[j], s, budget, cancel)?)
+            {
+                continue;
+            }
+            points[i] = p;
+            if closed && i == 0 {
+                points[count] = p;
+            }
+            break;
+        }
+    }
+    Ok(points)
+}
+
 fn offset_chunks(
     cache: Option<&mut RingCache>,
     domain: &mut LevelMaterial<'_, '_>,
@@ -1995,6 +2152,7 @@ fn offset_chunks(
     cancel: &AtomicBool,
 ) -> Result<Vec<Vec<XY>>, String> {
     let mut result = Vec::new();
+    let refine = reserve == 0. && domain.uses_z_grid();
     let cap = limits.max_grid_cells - counts.grid_cells;
     let fine = params.contour_cell_mm * 0.5;
     let fine_cells = ((bounds.max[0] - bounds.min[0]) / fine).ceil().max(1.0)
@@ -2043,6 +2201,7 @@ fn offset_chunks(
         limits.max_points_per_path,
         cancel,
         |mut free, mut blocked, _, _| {
+            let direction = unit(free, blocked);
             for _ in 0..12 {
                 check_cancel(cancel)?;
                 let mid = std::array::from_fn(|i| free[i] + (blocked[i] - free[i]) * 0.5);
@@ -2055,11 +2214,19 @@ fn offset_chunks(
                     CellState::Other => return Ok(None),
                 }
             }
-            Ok(Some(free))
+            let near_model = if refine {
+                nominal_offset_point(free, direction, pad, domain, s, budget, cancel)?
+            } else {
+                free
+            };
+            Ok(Some(OffsetVertex { guide: free, near_model }))
         },
     )?;
     counts.contour_layers += 1;
-    for path in paths {
+    let mut refined_points = 0;
+    for vertices in paths {
+        let path = refine_offset_path(&vertices, domain, s, budget, cancel)?;
+        refined_points += vertices.iter().zip(&path).filter(|(v, p)| v.guide != **p).count();
         let chunks = certified_offset_chunks(
             &path,
             (turn.chord_error_mm * 0.2).min(pad * 0.25),
@@ -2075,6 +2242,9 @@ fn offset_chunks(
         for chunk in chunks {
             push(&mut result, chunk)?;
         }
+    }
+    if refine {
+        trace_line(format_args!("CONTOUR_REFINE points={refined_points} chunks={}", result.len()));
     }
     // Limitar la memoria adicional del campo de distancias opcional.
     if let Some(cache) = cache
@@ -2538,6 +2708,7 @@ fn lab_round_stopped(
         points,
         radius_mm: Some(radius),
         arc_count: arcs,
+        stop_at_ends: false,
         length_mm,
     }))
 }
@@ -2817,22 +2988,19 @@ fn lab_replay_complement(
 // replaySlice: reevaluar el recorrido COMPLETO, en el orden de ejecucion,
 // sobre una reticula nueva. El residual y la carga se vuelven a calcular;
 // no copiar la retirada del plan anterior ni retocar solamente el dibujo.
-fn lab_replay_slice(
-    plan: &mut ComplementedLevel,
+fn lab_replay_main(
+    main: &mut AccessiblePlan,
     domain: &mut LevelMaterial<'_, '_>,
     s: Settings,
     target: f64,
-    attack_limit: f64,
-    limits: ComplementLimits,
-    turn_limits: TurnLimits,
     budget: &mut Budget,
     mut capture: Option<&mut FeedCapture>,
     cancel: &AtomicBool,
 ) -> Result<bool, String> {
-    if domain.areas() != plan.main.initial_material {
+    if domain.areas() != main.initial_material {
         return Err("Material inicial distinto al reevaluar".into());
     }
-    for p in &mut plan.main.passes {
+    for p in &mut main.passes {
         check_cancel(cancel)?;
         if !path_certified(domain, &p.points, s, budget, cancel)? {
             return Ok(false);
@@ -2847,6 +3015,11 @@ fn lab_replay_slice(
             }
             (None, Some(link)) => {
                 if !lab_replay_link(&link.points, p.points[0], domain, s, budget, cancel)? {
+                    return Ok(false);
+                }
+                if link.stop_at_ends
+                    && !domain.transverse_clear(link.points[0], p.points[0], cancel)?
+                {
                     return Ok(false);
                 }
                 let mut prefix = Vec::new();
@@ -2864,7 +3037,33 @@ fn lab_replay_slice(
             capture.record(&report, &actual, start, target, cancel)?;
         }
     }
-    plan.main.remaining_at_level = domain.areas();
+    main.remaining_at_level = domain.areas();
+    Ok(true)
+}
+
+fn lab_replay_slice(
+    plan: &mut ComplementedLevel,
+    domain: &mut LevelMaterial<'_, '_>,
+    s: Settings,
+    target: f64,
+    attack_limit: f64,
+    limits: ComplementLimits,
+    turn_limits: TurnLimits,
+    budget: &mut Budget,
+    mut capture: Option<&mut FeedCapture>,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    if !lab_replay_main(
+        &mut plan.main,
+        domain,
+        s,
+        target,
+        budget,
+        capture.as_deref_mut(),
+        cancel,
+    )? {
+        return Ok(false);
+    }
     plan.counts.void_links = 0;
     plan.counts.attack_links = 0;
     plan.counts.stopped_links = 0;
@@ -3411,6 +3610,7 @@ impl LevelGeometry<'_> {
                     entry_limits,
                     params,
                     limits,
+                    false,
                     cancel,
                 )? {
                     let mut minutes = f64::INFINITY;
@@ -3540,6 +3740,7 @@ impl LevelGeometry<'_> {
                     entry_limits,
                     params,
                     limits,
+                    false,
                     cancel,
                 )?
                 && estimate(self, &confirmed)? + 1e-7 < estimate(self, base)?
@@ -3566,6 +3767,38 @@ impl LevelGeometry<'_> {
                 self.level.inputs.z_mm
             )
         })?;
+        let plan = if grid
+            && params.contour
+            && plan.main.deferred.is_empty()
+            && plan.counts.entry_not_found == 0
+        {
+            let alternative = self.try_recovery_before_contours(
+                &plan,
+                pass_params,
+                material_params,
+                material_limits,
+                turn_params,
+                turn_limits,
+                entry_params,
+                entry_limits,
+                params,
+                limits,
+                cancel,
+            )?;
+            if let Some(candidate) = alternative
+                && estimate(self, &candidate)? + 1e-7 < estimate(self, &plan)?
+            {
+                trace_line(format_args!(
+                    "RECOVERY_BEFORE_CONTOUR z={} accepted",
+                    self.level.inputs.z_mm
+                ));
+                candidate
+            } else {
+                plan
+            }
+        } else {
+            plan
+        };
         trace_line(format_args!(
             "SELECTED z={} candidate={} transverse={selected_cross}",
             self.level.inputs.z_mm,
@@ -3574,6 +3807,153 @@ impl LevelGeometry<'_> {
 
         Ok(plan)
     }
+    fn try_recovery_before_contours(
+        &mut self,
+        base: &ComplementedLevel,
+        pass_params: PassParameters,
+        material_params: MaterialParameters,
+        material_limits: MaterialLimits,
+        turn_params: TurnParameters,
+        turn_limits: TurnLimits,
+        entry_params: EntryParameters,
+        entry_limits: EntryLimits,
+        params: ComplementParameters,
+        limits: ComplementLimits,
+        cancel: &AtomicBool,
+    ) -> Result<Option<ComplementedLevel>, String> {
+        let (z, top, radius) = self.access_context(cancel)?;
+        let Some(order) = recovery_before_contours(
+            &base.complementary,
+            2. * radius,
+            entry_limits.max_geometry_queries,
+            cancel,
+        )?
+        else {
+            return Ok(None);
+        };
+        let s = Settings::new(
+            Context { z, top, radius },
+            EntryParameters {
+                boundary_resolution_mm: entry_params
+                    .boundary_resolution_mm
+                    .max(material_params.boundary_resolution_mm),
+                ..entry_params
+            },
+            entry_limits,
+        )?;
+        let target = pass_params.max_step_percent / 100.;
+        let policy = ContinuationPolicy {
+            turn: turn_params,
+            limits: turn_limits,
+            preferred_radius: radius * target,
+            attack_area_limit: 2. * radius * material_params.cell_mm,
+            marginal_area: material_params.cell_mm * material_params.cell_mm,
+            filter_marginal: true,
+        };
+        let mut main = base.main.clone();
+        let mut domain = self.level_material(material_params, material_limits, cancel)?;
+        let mut budget = Budget::default();
+        if !lab_replay_main(&mut main, &mut domain, s, target, &mut budget, None, cancel)? {
+            return Ok(None);
+        }
+        let mut counts = ComplementCounts {
+            executed_rings: base.counts.executed_rings,
+            contour_layers: base.counts.contour_layers,
+            grid_cells: base.counts.grid_cells,
+            ..Default::default()
+        };
+        let mut complementary = Vec::new();
+        let penetrates = |access: &ComplementAccess| {
+            matches!(
+                access,
+                ComplementAccess::Entry(EntryPath {
+                    kind: EntryKind::Vertical | EntryKind::Ramp | EntryKind::Helix,
+                    ..
+                })
+            )
+        };
+        for index in order {
+            check_cancel(cancel)?;
+            let previous = &base.complementary[index];
+            let mut evaluate = |m: &mut LevelMaterial<'_, '_>| {
+                evaluate_path(
+                    m,
+                    &previous.points,
+                    previous.kind,
+                    None,
+                    Some(policy),
+                    s,
+                    target,
+                    limits,
+                    &mut budget,
+                    &mut counts,
+                    &mut complementary,
+                    cancel,
+                )
+            };
+            let outcome = match previous.kind {
+                ComplementKind::Recovery => evaluate(&mut domain)?,
+                ComplementKind::Contour { radial_reserve_mm } => {
+                    domain.with_radial_reserve(radial_reserve_mm, evaluate)?
+                }
+            };
+            if outcome != Outcome::Executed {
+                return Ok(None);
+            }
+            let executed = complementary
+                .last()
+                .ok_or("Complemento reordenado ausente")?;
+            if (penetrates(&executed.access) && !penetrates(&previous.access))
+                || executed.metrics.peak_load_ratio
+                    > target.max(previous.metrics.peak_load_ratio) + 1e-7
+                || executed.metrics.high_mm > previous.metrics.high_mm + 1e-7
+            {
+                return Ok(None);
+            }
+        }
+        let remaining = domain.areas();
+        let residual = domain.residual_breakdown(limits.max_residual_samples, cancel)?;
+        if remaining.estimate_mm2 > base.remaining.estimate_mm2 + 1e-7
+            || remaining.possible_mm2 > base.remaining.possible_mm2 + 1e-7
+            || residual.unresolved_estimate_mm2 > base.residual.unresolved_estimate_mm2 + 1e-7
+        {
+            return Ok(None);
+        }
+        drop(domain);
+        let candidate = ComplementedLevel {
+            main,
+            complementary,
+            after_recovery: remaining,
+            remaining,
+            residual,
+            counts,
+            geometry_queries: budget.queries,
+            entry_candidates: budget.candidates,
+            contour_enabled: true,
+            recovery_uncertified_intervals: base.recovery_uncertified_intervals,
+            selected_lab_candidate: base.selected_lab_candidate,
+            rounding_edits: 0,
+            rounding_scale: 0.,
+            rounding_replay_queries: 0,
+            rounding_replay_previews: 0,
+            feed: FeedSchedule::new(params.feed),
+        };
+        self.confirm_candidate(
+            &mut None,
+            candidate,
+            pass_params,
+            material_params,
+            material_limits,
+            turn_limits,
+            entry_params,
+            entry_limits,
+            params,
+            limits,
+            true,
+            cancel,
+        )
+    }
+
     fn confirm_candidate(
         &mut self,
         slot: &mut Option<XY>,
@@ -3586,6 +3966,7 @@ impl LevelGeometry<'_> {
         entry_limits: EntryLimits,
         params: ComplementParameters,
         limits: ComplementLimits,
+        preserve_order: bool,
         cancel: &AtomicBool,
     ) -> Result<Option<ComplementedLevel>, String> {
         let grid = self.planar.as_ref().is_some_and(|p| p.uses_grid());
@@ -3607,7 +3988,7 @@ impl LevelGeometry<'_> {
             },
             entry_limits,
         )?;
-        if grid {
+        if grid && !preserve_order {
             let margin = 2. * radius + 2. * material_params.cell_mm;
             shorten_transfers(&mut plan.main.passes, margin, cancel, |p| {
                 (
@@ -4657,6 +5038,70 @@ mod tests {
             Ok(self.report(self.area))
         }
     }
+    struct WallWithSpur;
+
+    impl Domain for WallWithSpur {
+        fn classify(
+            &mut self,
+            a: XY,
+            b: XY,
+            _: f64,
+            cancel: &AtomicBool,
+        ) -> Result<(CenterClass, bool), String> {
+            check_cancel(cancel)?;
+            let crosses = (a[1].min(b[1]) <= 0. && a[1].max(b[1]) >= 0.)
+                && if a[1] == b[1] {
+                    a[0].max(b[0]) >= -0.09
+                } else {
+                    a[0] + (b[0] - a[0]) * (-a[1] / (b[1] - a[1])) >= -0.09
+                };
+            if a[0].max(b[0]) >= 0. || crosses {
+                Ok((CenterClass::ProtectedModel, false))
+            } else {
+                Ok((CenterClass::PossibleCut, true))
+            }
+        }
+
+        fn areas(&self) -> MaterialAreas {
+            MaterialAreas { estimate_mm2: 0., possible_mm2: 0. }
+        }
+
+        fn commit(&mut self, _: &[XY], _: PathStart, _: &AtomicBool) -> Result<SweepReport, String> {
+            panic!("La prueba del contorno solo consulta geometría")
+        }
+    }
+
+    #[test]
+    fn rough_z_refines_final_offset_without_crossing_protected_spur() {
+        let c = AtomicBool::new(false);
+        let mut wall = WallWithSpur;
+        let mut budget = Budget::default();
+        for (ordinates, expect_full_shift) in [([1., 2.], true), ([-1., 1.], false)] {
+            let vertices = ordinates.map(|y| {
+                let guide = [-0.1, y];
+                let near_model = nominal_offset_point(
+                    guide, [1., 0.], 0.1, &mut wall, settings(), &mut budget, &c,
+                ).unwrap();
+                assert!(near_model[0] > -0.001 && near_model[0] < 0.);
+                OffsetVertex { guide, near_model }
+            });
+            assert_eq!(
+                certify(
+                    &mut wall, vertices[0].near_model, vertices[1].near_model,
+                    settings(), &mut budget, &c,
+                ).unwrap(),
+                expect_full_shift
+            );
+            let path = refine_offset_path(&vertices, &mut wall, settings(), &mut budget, &c).unwrap();
+            assert!(certify(&mut wall, path[0], path[1], settings(), &mut budget, &c).unwrap());
+            if expect_full_shift {
+                assert_eq!(path, vertices.map(|v| v.near_model));
+            } else {
+                assert_eq!(path, vertices.map(|v| v.guide));
+            }
+        }
+    }
+
     #[test]
     fn rough_z_contours_lab_fillet_arbitrary_angle_and_limits() {
         let cancel = AtomicBool::new(false);
@@ -5502,4 +5947,167 @@ pub(super) fn check_with_real_geometry(g: &mut LevelGeometry<'_>, cancel: &Atomi
         );
     }
     g.level.inputs.radial_reserve_mm = saved;
+    check_recovery_before_contours(g, cancel);
+}
+
+#[cfg(all(test, windows))]
+fn check_recovery_before_contours(g: &mut LevelGeometry<'_>, cancel: &AtomicBool) {
+    use super::{entries::EntryFallback, passes::PassAxis};
+    let (z, top, radius) = g.access_context(cancel).unwrap();
+    let pass = PassParameters {
+        axis: PassAxis::X,
+        max_step_percent: 40.,
+        boundary_resolution_mm: 0.025,
+    };
+    let material = MaterialParameters {
+        cell_mm: 0.25,
+        load_sample_mm: 0.5,
+        boundary_resolution_mm: 0.025,
+    };
+    let material_limits = MaterialLimits {
+        max_cells: 100_000,
+        max_cell_visits: 1_000_000,
+        max_samples: 5000,
+        max_geometry_queries: 100_000,
+        max_saved_segments: 5000,
+    };
+    let turn = TurnParameters {
+        min_radius_mm: 0.5,
+        chord_error_mm: 0.01,
+        max_link_length_mm: 5.,
+    };
+    let turn_limits = TurnLimits {
+        max_points_per_link: 100,
+        max_geometry_queries: 100_000,
+        max_previews: 1000,
+    };
+    let entry = EntryParameters {
+        prefer_lateral: false,
+        max_lateral_mm: 5.,
+        fallback: EntryFallback::Vertical,
+        approach_z_mm: 12.,
+        max_axial_mm: 6.,
+        boundary_resolution_mm: 0.025,
+    };
+    let entry_limits = EntryLimits {
+        max_points_per_entry: 100,
+        max_geometry_queries: 100_000,
+        max_candidates: 1000,
+    };
+    let params = ComplementParameters {
+        contour: true,
+        contour_cell_mm: 0.5,
+        recovery_step_percent: 20.,
+        feed: FeedParameters::default(),
+    };
+    let limits = ComplementLimits {
+        max_contour_layers: 10,
+        max_grid_cells: 100_000,
+        max_paths: 2000,
+        max_points_per_path: 2000,
+        max_previews: 2000,
+        max_residual_samples: 100_000,
+        max_feed_samples: 200_000,
+    };
+    let settings = Settings::new(Context { z, top, radius }, entry, entry_limits).unwrap();
+    let mut domain = g.level_material(material, material_limits, cancel).unwrap();
+    let initial = domain.areas();
+    let mut paths = Vec::new();
+    let mut budget = Budget::default();
+    let mut counts = ComplementCounts::default();
+    let contour = ComplementKind::Contour {
+        radial_reserve_mm: 0.,
+    };
+    let recovery = [[2., 1. + 1.95 * radius], [3.5, 1. + 1.95 * radius]];
+    for (points, kind) in [
+        ([[2., 1.], [3.5, 1.]], contour),
+        ([[16., 17.], [17.5, 17.]], contour),
+        (recovery, ComplementKind::Recovery),
+    ] {
+        assert_eq!(
+            evaluate_path(
+                &mut domain,
+                &points,
+                kind,
+                None,
+                None,
+                settings,
+                0.4,
+                limits,
+                &mut budget,
+                &mut counts,
+                &mut paths,
+                cancel,
+            )
+            .unwrap(),
+            Outcome::Executed,
+        );
+    }
+    assert_eq!(
+        recovery_before_contours(&paths, 2. * radius, 10, cancel).unwrap(),
+        Some(vec![2, 0, 1])
+    );
+    assert!(
+        recovery_before_contours(&paths, radius, 10, cancel)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        recovery_before_contours(&paths, 2. * radius, 1, cancel)
+            .unwrap()
+            .is_none()
+    );
+    let remaining = domain.areas();
+    let residual = domain
+        .residual_breakdown(limits.max_residual_samples, cancel)
+        .unwrap();
+    drop(domain);
+    let base = ComplementedLevel {
+        main: AccessiblePlan {
+            passes: Vec::new(),
+            deferred: Vec::new(),
+            initial_material: initial,
+            remaining_at_level: initial,
+            uncertified_intervals: 0,
+            initial_transit_intervals: 0,
+            geometry_queries: 0,
+            entry_candidates: 0,
+        },
+        complementary: paths,
+        counts,
+        after_recovery: remaining,
+        remaining,
+        residual,
+        geometry_queries: budget.queries,
+        entry_candidates: budget.candidates,
+        contour_enabled: true,
+        recovery_uncertified_intervals: 0,
+        selected_lab_candidate: 0,
+        rounding_edits: 0,
+        rounding_scale: 0.,
+        rounding_replay_queries: 0,
+        rounding_replay_previews: 0,
+        feed: FeedSchedule::new(params.feed),
+    };
+    let candidate = g
+        .try_recovery_before_contours(
+            &base,
+            pass,
+            material,
+            material_limits,
+            turn,
+            turn_limits,
+            entry,
+            entry_limits,
+            params,
+            limits,
+            cancel,
+        )
+        .unwrap()
+        .expect("El remate cabe antes del contorno local");
+    assert_eq!(candidate.complementary[0].kind, ComplementKind::Recovery);
+    assert_eq!(candidate.complementary[0].points, recovery);
+    assert_eq!(candidate.feed.blocks.len(), 3);
+    assert!(candidate.remaining.estimate_mm2 <= base.remaining.estimate_mm2 + 1e-7);
+    assert!(lab_rank(&candidate, 6., cancel).unwrap()[3] < lab_rank(&base, 6., cancel).unwrap()[3]);
 }

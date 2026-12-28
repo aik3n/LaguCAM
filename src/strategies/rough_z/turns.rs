@@ -42,6 +42,7 @@ pub struct TangentLink {
     pub radius_mm: Option<f64>,
     pub arc_count: usize,
     pub length_mm: f64,
+    pub stop_at_ends: bool,
 }
 
 #[cfg(test)]
@@ -264,6 +265,7 @@ fn finish(
         points,
         radius_mm: radius,
         arc_count,
+        stop_at_ends: false,
         length_mm: length,
     }))
 }
@@ -415,6 +417,7 @@ pub(super) fn complement_link_candidates(
                     points: vec![start],
                     radius_mm: None,
                     arc_count: 0,
+                    stop_at_ends: false,
                     length_mm: 0.0,
                 },
             )?;
