@@ -1,6 +1,25 @@
 //! Estrategias CAM incorporadas.
 pub(crate) mod parallel;
 
+#[path = "rough_3d/compensation.rs"]
+mod rough_3d_compensation;
+#[path = "rough_3d/levels.rs"]
+mod rough_3d_levels;
+#[path = "rough_3d/regions.rs"]
+mod rough_3d_regions;
+#[path = "rough_3d/clearing.rs"]
+mod rough_3d_clearing;
+#[path = "rough_3d/quality.rs"]
+mod rough_3d_quality;
+#[path = "rough_3d/xyz.rs"]
+mod rough_3d_xyz;
+#[path = "rough_3d/params.rs"]
+pub(crate) mod rough_3d_params;
+#[path = "rough_3d/editor.rs"]
+pub(crate) mod rough_3d_editor;
+#[path = "rough_3d/job.rs"]
+pub(crate) mod rough_3d_job;
+
 // Adaptadores de la aplicacion alrededor del nucleo Z independiente.
 #[path = "rough_z/domain.rs"]
 pub(crate) mod rough_z_domain;
@@ -63,6 +82,9 @@ pub(crate) fn calculate_operation(
         OperationKind::RoughZ(_) => {
             return rough_z_job::start(cam, index, project, stl_path, tool_library, ctx);
         }
+        OperationKind::Rough3D(_) => {
+            return rough_3d_job::start(cam, index, project, stl_path, tool_library, ctx);
+        }
         OperationKind::Adaptive(_) => {
             return adaptive_job::start(cam, index, project, stl_path, tool_library, ctx);
         }
@@ -113,6 +135,7 @@ pub(crate) enum StrategyCalculationInputs {
     Parallel(parallel::params::ParallelCalculationInputs),
     RoughZ(rough_z_params::RoughZCalculationInputs),
     Adaptive(adaptive_params::AdaptiveCalculationInputs),
+    Rough3D(rough_3d_params::Rough3DCalculationInputs),
 }
 
 impl StrategyCalculationInputs {
@@ -126,6 +149,9 @@ impl StrategyCalculationInputs {
             OperationKind::RoughZ(p) => Ok(Some(Self::RoughZ(
                 rough_z_params::RoughZCalculationInputs::capture(*p, conditions)?,
             ))),
+            OperationKind::Rough3D(p) => Ok(Some(Self::Rough3D(
+                rough_3d_params::Rough3DCalculationInputs::capture(*p, conditions)?,
+            ))),
             OperationKind::Adaptive(p) => Ok(Some(Self::Adaptive(
                 adaptive_params::AdaptiveCalculationInputs::capture(*p, conditions)?,
             ))),
@@ -138,7 +164,7 @@ impl StrategyCalculationInputs {
     ) -> Result<Option<crate::project::cam_mounting::CamMounting>, String> {
         use crate::project::cam_mounting::{CamMounting, resolve_clearance, resolve_stock};
         match self {
-            Self::Parallel(_) | Self::Adaptive(_) | Self::RoughZ(_) => {
+            Self::Parallel(_) | Self::Adaptive(_) | Self::RoughZ(_) | Self::Rough3D(_) => {
                 let stock = resolve_stock(project)?;
                 let clearance_z = resolve_clearance(project, stock)?;
                 Ok(Some(CamMounting::capture(project, stock, clearance_z)?))
@@ -150,6 +176,7 @@ impl StrategyCalculationInputs {
         match self {
             Self::Parallel(_) => parallel::params::CALCULATION_VERSION,
             Self::Adaptive(p) => p.version,
+            Self::Rough3D(p) => p.version,
             Self::RoughZ(p) => p.version,
         }
     }
@@ -157,6 +184,7 @@ impl StrategyCalculationInputs {
     pub(crate) fn material_requirement(self) -> MaterialRequirement {
         match self {
             Self::Adaptive(_) => MaterialRequirement::Independent,
+            Self::Rough3D(_) => MaterialRequirement::Independent,
             Self::Parallel(_) => MaterialRequirement::Independent,
             Self::RoughZ(p) => match p.parameters.material {
                 rough_z_params::MaterialSource::OriginalStock => MaterialRequirement::Independent,
@@ -202,6 +230,7 @@ mod material_requirement_tests {
 pub(crate) enum StrategyResultDetails {
     Parallel(parallel::result::ParallelResultDetails),
     Adaptive(adaptive_core::Stats),
+    Rough3D(rough_3d_xyz::Stats),
     RoughZ(rough_z_job::RoughZResultDetails),
 }
 
@@ -211,6 +240,7 @@ impl StrategyResultDetails {
             Self::Parallel(details) => Some(details),
             Self::RoughZ(_) => None,
             Self::Adaptive(_) => None,
+            Self::Rough3D(_) => None,
         }
     }
 }

@@ -1613,6 +1613,7 @@ impl NcPlaybackUi {
                         crate::project::operations::OperationKind::ParallelTest(_)
                             | crate::project::operations::OperationKind::RoughZ(_)
                             | crate::project::operations::OperationKind::Adaptive(_)
+                            | crate::project::operations::OperationKind::Rough3D(_)
                     )
                 }) =>
             {

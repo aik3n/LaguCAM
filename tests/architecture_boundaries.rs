@@ -43,6 +43,10 @@ fn forbid(path: &str, body: &str, forbidden: &[&str]) {
 
 // Registro explicito de nucleos: ampliar al integrar cada estrategia.
 const CORES: &[(&str, &[&str])] = &[
+    (
+        "rough_3d",
+        &["compensation.rs", "levels.rs", "regions.rs", "clearing.rs", "quality.rs", "xyz.rs", "params.rs"],
+    ),
     ("adaptive", &["core.rs", "params.rs"]),
     (
         "parallel",

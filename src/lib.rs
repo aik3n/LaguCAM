@@ -49,3 +49,30 @@ mod rough_z_params;
 #[cfg(test)]
 #[path = "../tests/diagnostics/diagnostico_envolvente_monotona.rs"]
 mod diagnostico_envolvente_monotona;
+
+#[cfg(test)]
+#[path = "strategies/rough_3d/compensation.rs"]
+mod rough_3d_compensation;
+
+#[cfg(test)]
+#[path = "strategies/rough_3d/levels.rs"]
+mod rough_3d_levels;
+#[cfg(test)]
+#[path = "strategies/rough_3d/regions.rs"]
+mod rough_3d_regions;
+
+#[cfg(test)]
+#[path = "strategies/rough_3d/clearing.rs"]
+mod rough_3d_clearing;
+
+#[cfg(test)]
+#[path = "strategies/rough_3d/quality.rs"]
+mod rough_3d_quality;
+
+#[cfg(test)]
+#[path = "strategies/rough_3d/xyz.rs"]
+mod rough_3d_xyz;
+
+#[cfg(test)]
+#[path = "strategies/rough_3d/params.rs"]
+mod rough_3d_params;

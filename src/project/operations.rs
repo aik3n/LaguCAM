@@ -1,6 +1,7 @@
 //! Operaciones CAM: definiciones persistentes, independientes del visor y de OpenGL.
 pub use crate::strategies::parallel::params::ParallelTestParameters;
 use crate::strategies::{adaptive_domain, adaptive_params::AdaptiveParameters};
+use crate::strategies::{rough_3d_job, rough_3d_params::Rough3DParameters};
 use crate::strategies::{rough_z_domain, rough_z_params::RoughZParameters};
 use crate::tools::model::ToolId;
 use cam_libre_visor::cam_contract::CuttingConditions;
@@ -267,6 +268,7 @@ pub enum OperationKind {
     ParallelTest(ParallelTestParameters),
     RoughZ(RoughZParameters),
     Adaptive(AdaptiveParameters),
+    Rough3D(Rough3DParameters),
 }
 
 impl OperationKind {
@@ -276,6 +278,7 @@ impl OperationKind {
             Self::ParallelTest(params) => params.validate(),
             Self::RoughZ(params) => params.validate(),
             Self::Adaptive(params) => params.validate(),
+            Self::Rough3D(params) => params.validate(),
         }
     }
 
@@ -284,6 +287,10 @@ impl OperationKind {
             Self::Placeholder => Ok(()),
             Self::ParallelTest(params) => params.validate_with_clearance(clearance_mm),
             Self::RoughZ(params) => {
+                super::validate_clearance_mm(clearance_mm)?;
+                params.validate()
+            }
+            Self::Rough3D(params) => {
                 super::validate_clearance_mm(clearance_mm)?;
                 params.validate()
             }
@@ -312,6 +319,7 @@ impl OperationKind {
                 rough_z_domain::resolve_stock(project)?,
             )
             .map(|_| ()),
+            Self::Rough3D(_) => rough_3d_job::validate_area(project, area),
             Self::Adaptive(_) => adaptive_domain::resolve_operation(
                 project,
                 area,
@@ -973,6 +981,9 @@ impl Operation {
                     p.max_step_percent,
                     length(p.max_axial_mm)
                 );
+            }
+            OperationKind::Rough3D(p) => {
+                let _ = writeln!(text, "Estrategia: Desbaste 3D experimental\nPaso lateral: {} %\nPaso axial: {}\nExportacion NC deshabilitada", p.max_step_percent, length(p.max_axial_mm));
             }
             OperationKind::Adaptive(p) => {
                 let _ = writeln!(

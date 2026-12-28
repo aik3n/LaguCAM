@@ -365,7 +365,7 @@ pub fn operation_commands(
     let configured = matches!(op.kind, OperationKind::ParallelTest(_));
     let rough_z = matches!(
         op.kind,
-        OperationKind::RoughZ(_) | OperationKind::Adaptive(_)
+        OperationKind::RoughZ(_) | OperationKind::Adaptive(_) | OperationKind::Rough3D(_)
     );
     let mut command = None;
     ui.separator();

@@ -95,6 +95,13 @@ pub struct CamPanel {
 }
 
 fn rough_summary(outcome: &crate::cam_results::CamResult, first_issue: &str) -> Option<String> {
+    if let StrategyResultDetails::Rough3D(d) = &outcome.details {
+        return Some(format!("Desbaste 3D · {} niveles ({} vacíos), {} anillos, {} movimientos · {} entradas de rampa, {} laterales, {} enlaces locales · corte {:.2} m, entrada {:.2} m, traslado {:.2} m, retirada {:.2} m · celdas-nivel bloqueadas por montaje {}, por axial {} · dominio libre {}, sin cobertura completa {} (centros sin cubrir {}) · celdas de bruto no acreditadas a Z final {} (incluye objetivo protegido) · {} · solo simulación.{}",
+            d.levels,d.empty_levels,d.loops,outcome.linked.moves.len(),d.ramp_entries,d.lateral_entries,d.local_links,
+            d.length_cut_mm/1000.,d.length_entry_mm/1000.,d.length_transfer_mm/1000.,d.length_retract_mm/1000.,
+            d.blocked_mount,d.blocked_axial,d.free_cells,d.whole_uncovered_free,d.uncovered_free,d.final_stock_not_swept,
+            validation_label(&outcome.validation),first_issue));
+    }
     if let StrategyResultDetails::Adaptive(d) = &outcome.details {
         let message = format!(
             "Desbaste adaptativo · {} niveles · {} frentes · {} limpiezas · {} entradas superiores · pico estimado {:.1}% · residuo accesible estimado acumulado {:.2} mm² · solo simulación.{}",
@@ -251,7 +258,7 @@ impl CamPanel {
                     .cloned()
                     .ok_or("No hay resumen para esta operacion")?,
             ),
-            StrategyResultDetails::Adaptive(_) | StrategyResultDetails::RoughZ(_) => {
+            StrategyResultDetails::Adaptive(_) | StrategyResultDetails::RoughZ(_) | StrategyResultDetails::Rough3D(_) => {
                 CamReportDetails::Rough(rough_summary(outcome, "").unwrap_or_default())
             }
         };

@@ -9,6 +9,7 @@ use crate::{
     },
     strategies::{
         adaptive_editor,
+        rough_3d_editor,
         parallel::{editor as parallel_editor, params::ParallelTestParameters as Parameters},
         rough_z_editor,
     },
@@ -163,7 +164,7 @@ impl OperationEditorDraft {
         let mut conditions = op.conditions;
         if matches!(
             &kind,
-            OperationKind::ParallelTest(_) | OperationKind::RoughZ(_)
+            OperationKind::ParallelTest(_) | OperationKind::RoughZ(_) | OperationKind::Rough3D(_)
         ) {
             // Mantener los valores iniciales del borrador; no alterar el proyecto al abrirlo.
             conditions.feed_mm_min.get_or_insert(1000.0);
@@ -193,6 +194,7 @@ impl OperationEditorDraft {
             1 => OperationKind::ParallelTest(Parameters::default()),
             2 => OperationKind::RoughZ(Default::default()),
             3 => OperationKind::Adaptive(Default::default()),
+            4 => OperationKind::Rough3D(Default::default()),
             _ => OperationKind::Placeholder,
         };
         self.conditions = if matches!(&self.kind, OperationKind::Placeholder) {
@@ -211,6 +213,9 @@ impl OperationEditorDraft {
         self.conditions
             .validate_optional()
             .map_err(|e| e.to_string())?;
+        if let OperationKind::Rough3D(p) = &self.kind {
+            crate::strategies::rough_3d_params::Rough3DCalculationInputs::capture(*p,self.conditions)?;
+        }
         if let OperationKind::Adaptive(p) = &self.kind {
             crate::strategies::adaptive_params::AdaptiveCalculationInputs::capture(
                 *p,
@@ -390,7 +395,7 @@ impl OperationEditor {
         }
         let offset = match &self.editor_draft.as_ref()?.kind {
             OperationKind::ParallelTest(p) => p.approach_mm,
-            OperationKind::Placeholder | OperationKind::Adaptive(_) | OperationKind::RoughZ(_) => {
+            OperationKind::Placeholder | OperationKind::Adaptive(_) | OperationKind::RoughZ(_) | OperationKind::Rough3D(_) => {
                 return None;
             }
         };
@@ -426,6 +431,7 @@ impl OperationEditor {
                         OperationKind::ParallelTest(p) => p.approach_mm = value,
                         OperationKind::Placeholder
                         | OperationKind::Adaptive(_)
+                        | OperationKind::Rough3D(_)
                         | OperationKind::RoughZ(_) => {}
                     }
                 }
@@ -586,7 +592,11 @@ impl OperationEditor {
                                     if let Some(tool) = tool_library.get(id) {
                                         ui.small(format!("{} · Diametro Ø{} (biblioteca)",
                                             tool.geometry.kind().label(), units.length(tool.geometry.diameter_mm(), 3)));
-                                        if matches!(&draft.kind, OperationKind::Adaptive(_)){if !matches!(&tool.geometry,crate::tools::model::ToolGeometry::Flat{..}){ui.colored_label(ui.visuals().warn_fg_color,"Desbaste adaptativo requiere una fresa plana.");}} else if matches!(&draft.kind, OperationKind::RoughZ(_)) {
+                                        if matches!(&draft.kind, OperationKind::Rough3D(_)) {
+                                            if !matches!(&tool.geometry,crate::tools::model::ToolGeometry::Flat{..}) {
+                                                ui.colored_label(ui.visuals().warn_fg_color,"Desbaste 3D requiere una fresa plana.");
+                                            }
+                                        } else if matches!(&draft.kind, OperationKind::Adaptive(_)){if !matches!(&tool.geometry,crate::tools::model::ToolGeometry::Flat{..}){ui.colored_label(ui.visuals().warn_fg_color,"Desbaste adaptativo requiere una fresa plana.");}} else if matches!(&draft.kind, OperationKind::RoughZ(_)) {
                                             if !matches!(&tool.geometry, crate::tools::model::ToolGeometry::Flat { .. } | crate::tools::model::ToolGeometry::BullNose { .. }) {
                                                 ui.colored_label(ui.visuals().warn_fg_color, "Desbaste Z: solo fresa plana o toroidal.");
                                             }
@@ -609,6 +619,7 @@ impl OperationEditor {
                                     OperationKind::ParallelTest(_) => 1,
                                     OperationKind::RoughZ(_) => 2,
                                     OperationKind::Adaptive(_) => 3,
+                                    OperationKind::Rough3D(_) => 4,
                                 };
                                 let mut selected = previous;
                                 ui.add_enabled_ui(!running, |ui| {
@@ -620,6 +631,7 @@ impl OperationEditor {
                                                 1 => "Acabado paralelo - TEST",
                                                 2 => "Desbaste Z - experimental",
                                                 3 => "Desbaste adaptativo",
+                                                4 => "Desbaste 3D - experimental",
                                                 _ => "Sin seleccionar",
                                             })
                                             .show_ui(ui, |ui| {
@@ -627,6 +639,7 @@ impl OperationEditor {
                                                 ui.selectable_value(&mut selected, 1, "Acabado paralelo - TEST");
                                                 ui.selectable_value(&mut selected, 2, "Desbaste Z - experimental");
                                                 ui.selectable_value(&mut selected, 3, "Desbaste adaptativo");
+                                                ui.selectable_value(&mut selected, 4, "Desbaste 3D - experimental");
                                             });
                                         ui.label("");
                                         ui.end_row();
@@ -642,6 +655,9 @@ impl OperationEditor {
                                     OperationKind::RoughZ(p) => rough_z_editor::show_strategy_fields(
                                         ui, p, draft.conditions, units, running, project.clearance_mm,
                                     ),
+                                    OperationKind::Rough3D(p) => rough_3d_editor::show_strategy_fields(
+                                        ui, p, units, running, cam.geometry_step_mm(),
+                                    ),
                                     OperationKind::Adaptive(p) => adaptive_editor::show_strategy_fields(
                                         ui, p, draft.conditions, units, running, project.clearance_mm,
                                     ),
@@ -656,7 +672,7 @@ impl OperationEditor {
                             }
                             OperationEditorTab::Condiciones => {
                                 ui.heading("Condiciones de corte");
-                                if matches!(&draft.kind, OperationKind::ParallelTest(_) | OperationKind::RoughZ(_)) {
+                                if matches!(&draft.kind, OperationKind::ParallelTest(_) | OperationKind::RoughZ(_) | OperationKind::Rough3D(_)) {
                                     ui.add_enabled_ui(!running, |ui| {
                                         operation_editor_grid(ui, "editor_cutting_conditions", |ui| {
                                             operation_editor_label(ui, "Avance F de corte:");
@@ -703,6 +719,9 @@ impl OperationEditor {
                     ),
                     OperationKind::RoughZ(_) => {
                         ui.small("Desbaste Z experimental: exportacion NC deshabilitada.");
+                    }
+                    OperationKind::Rough3D(_) => {
+                        ui.small("Desbaste 3D experimental: exportacion NC deshabilitada.");
                     }
                     OperationKind::Adaptive(_) => {
                         ui.small("Desbaste adaptativo experimental: exportacion NC deshabilitada.");

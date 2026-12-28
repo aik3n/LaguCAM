@@ -152,6 +152,11 @@ impl Grid {
     pub fn dimensions(&self) -> [usize; 2] {
         [self.nx, self.ny]
     }
+    /// Maximum Z of each closed XY cell, in row-major order (X fast).
+    /// Negative infinity means no STL coverage. The slice is immutable.
+    pub fn upper_cells(&self) -> &[f32] {
+        &self.z
+    }
     pub fn hierarchy_bytes(&self) -> usize {
         self.levels.capacity() * std::mem::size_of::<MaxLevel>()
             + self

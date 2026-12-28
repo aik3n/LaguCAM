@@ -6,6 +6,7 @@ use super::operations::{
 use crate::strategies::{
     adaptive_params::AdaptiveParameters, parallel::params::SavedParallelParameters,
     rough_z_params::RoughZParameters,
+    rough_3d_params::Rough3DParameters,
 };
 use crate::tools::model::{ToolId, validate_tool_id};
 use cam_libre_visor::cam_contract::CuttingConditions;
@@ -64,6 +65,8 @@ pub struct SavedOperation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive: Option<SavedAdaptiveParameters>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rough_3d: Option<SavedRough3DParameters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rough_z_layered: Option<SavedRoughZParameters>,
 }
 
@@ -121,13 +124,32 @@ impl SavedAdaptiveParameters {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedRough3DParameters {
+    pub parameters: Rough3DParameters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutting_feed_mm_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_rpm: Option<f64>,
+}
+impl SavedRough3DParameters {
+    fn from_parts(parameters: Rough3DParameters, conditions: CuttingConditions) -> Self {
+        Self { parameters, cutting_feed_mm_min: conditions.feed_mm_min, spindle_rpm: conditions.spindle_rpm }
+    }
+    fn conditions(self) -> CuttingConditions {
+        CuttingConditions {feed_mm_min:self.cutting_feed_mm_min, spindle_rpm:self.spindle_rpm}
+    }
+}
+
 impl SavedOperation {
     pub(super) fn capture(op: &Operation) -> Self {
-        let (kind, parallel_test, rough_z_layered, adaptive) = match &op.kind {
-            OperationKind::Placeholder => ("placeholder", None, None, None),
+        let (kind, parallel_test, rough_z_layered, adaptive, rough_3d) = match &op.kind {
+            OperationKind::Placeholder => ("placeholder", None, None, None, None),
             OperationKind::ParallelTest(params) => (
                 "parallel_test",
                 Some(SavedParallelParameters::from_parts(*params, op.conditions)),
+                None,
                 None,
                 None,
             ),
@@ -136,12 +158,18 @@ impl SavedOperation {
                 None,
                 Some(SavedRoughZParameters::from_parts(*params, op.conditions)),
                 None,
+                None,
             ),
             OperationKind::Adaptive(params) => (
                 "adaptive",
                 None,
                 None,
                 Some(SavedAdaptiveParameters::from_parts(*params, op.conditions)),
+                None,
+            ),
+            OperationKind::Rough3D(params) => (
+                "rough_3d", None, None, None,
+                Some(SavedRough3DParameters::from_parts(*params, op.conditions)),
             ),
         };
         let status = if matches!(&op.kind, OperationKind::Placeholder) {
@@ -170,11 +198,18 @@ impl SavedOperation {
             parallel_test,
             rough_z_layered,
             adaptive,
+            rough_3d,
         }
     }
 
     // No deducir la estrategia por la mera presencia de un bloque de parametros.
     fn decoded_kind(&self) -> Result<OperationKind, String> {
+        if let Some(a) = self.rough_3d {
+            return if self.kind == "rough_3d" && self.parallel_test.is_none()
+                && self.rough_z_layered.is_none() && self.adaptive.is_none() {
+                Ok(OperationKind::Rough3D(a.parameters))
+            } else { Err("Bloques de estrategia incompatibles".into()) };
+        }
         if let Some(a) = self.adaptive {
             return if self.kind == "adaptive"
                 && self.parallel_test.is_none()
@@ -227,6 +262,7 @@ impl SavedOperation {
     }
 
     fn decoded_conditions(&self) -> CuttingConditions {
+        if let Some(a) = self.rough_3d { return a.conditions(); }
         if let Some(a) = self.adaptive {
             return a.conditions();
         }
@@ -300,6 +336,31 @@ impl SavedOperation {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rough_3d_registration_roundtrip_and_reject_mixed_payload() {
+        let mut ops = crate::project::operations::Operations::default();
+        let i = ops.add_new().unwrap();
+        let op = &mut ops.items[i];
+        op.kind = OperationKind::Rough3D(Rough3DParameters::default());
+        op.conditions = CuttingConditions {feed_mm_min:Some(1000.), spindle_rpm:Some(5000.)};
+        op.status = OperationStatus::Ready;
+        let wire = serde_json::to_value(SavedOperation::capture(op)).unwrap();
+        assert_eq!(wire["kind"], "rough_3d");
+        assert!(wire.get("adaptive").is_none());
+        let decoded:SavedOperation = serde_json::from_value(wire).unwrap();
+        decoded.validate(crate::project::DEFAULT_CLEARANCE_MM).unwrap();
+        let restored = decoded.restore().unwrap();
+        assert_eq!(restored.kind, op.kind);
+        assert_eq!(restored.conditions, op.conditions);
+        assert_eq!(restored.status, OperationStatus::NotCalculated);
+        let mut bad = decoded.clone();
+        bad.adaptive = Some(SavedAdaptiveParameters::from_parts(Default::default(),op.conditions));
+        assert!(bad.validate(crate::project::DEFAULT_CLEARANCE_MM).is_err());
+        let mut bad = decoded;
+        bad.rough_3d = None;
+        assert!(bad.validate(crate::project::DEFAULT_CLEARANCE_MM).is_err());
+    }
 
     #[test]
     fn adaptive_registration_roundtrip_preserves_config_and_resets_status() {
