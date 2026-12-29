@@ -15,6 +15,7 @@ struct PhaseState {
     completed: Vec<Duration>,
     stopped: Option<Instant>,
     measured: Option<(usize, usize)>,
+    layer_z: Option<f64>,
 }
 
 pub(crate) struct PhaseSnapshot {
@@ -23,6 +24,7 @@ pub(crate) struct PhaseSnapshot {
     active_elapsed: Duration,
     elapsed: Duration,
     measured: Option<(usize, usize)>,
+    layer_z: Option<f64>,
 }
 
 impl PhaseProgress {
@@ -36,6 +38,7 @@ impl PhaseProgress {
                 completed: Vec::with_capacity(labels.len()),
                 stopped: None,
                 measured: None,
+                layer_z: None,
             }),
         }
     }
@@ -52,6 +55,7 @@ impl PhaseProgress {
         let duration = now.duration_since(state.started).saturating_sub(previous);
         state.completed.push(duration);
         state.measured = None;
+        state.layer_z = None;
         crate::diagnostics::record(format!(
             "Fase completada: {} {:.3} s",
             self.labels[next - 1],
@@ -62,6 +66,16 @@ impl PhaseProgress {
         }
         if next == self.labels.len() {
             state.stopped = Some(now);
+        }
+    }
+
+    pub(crate) fn layer(&self, phase: usize, done: usize, total: usize, z: f64) {
+        let mut state = self.state.lock().expect("Fases de trabajo");
+        if state.stopped.is_none() && phase == state.completed.len() && done < total
+            && state.measured.is_none_or(|(last,n)| n == total && done >= last)
+        {
+            state.measured = Some((done, total));
+            state.layer_z = Some(z);
         }
     }
 
@@ -112,6 +126,7 @@ impl PhaseProgress {
             active_elapsed: elapsed.saturating_sub(completed),
             elapsed,
             measured: state.measured,
+            layer_z: state.layer_z,
         }
     }
 }
@@ -131,19 +146,20 @@ pub(crate) fn show_window(
     let mut cancel = false;
     egui::Window::new(title)
         .id(egui::Id::unique(id))
-        .anchor(anchor, offset)
+        .pivot(anchor)
+        .default_pos(anchor.pos_in_rect(&ctx.content_rect()) + offset)
+        .movable(true)
+        .constrain(true)
         .resizable(false)
         .collapsible(false)
         .show(ctx, |ui| {
-            ui.label(format!(
-                "Tiempo transcurrido: {:02}:{:02}:{:02}",
+            if !detail.is_empty() { ui.strong(detail); }
+            ui.monospace(format!(
+                "Tiempo transcurrido · {:02}:{:02}:{:02}",
                 elapsed / 3600,
                 (elapsed / 60) % 60,
                 elapsed % 60
             ));
-            if !detail.is_empty() {
-                ui.label(detail);
-            }
             ui.separator();
             ui.set_min_width(300.0);
             content(ui);
@@ -231,7 +247,7 @@ impl PhaseSnapshot {
                     );
                 }
                 if done.is_some() || active {
-                    ui.label(*label);
+                    if active { ui.strong(*label); } else { ui.label(*label); }
                 } else {
                     ui.weak(*label);
                 }
@@ -245,6 +261,10 @@ impl PhaseSnapshot {
                 && !cancelling
                 && let Some(value) = fraction
             {
+                if let (Some(z), Some((done, total))) = (self.layer_z, self.measured) {
+                    ui.strong(format!("Capa {} de {total}    ·    Z {z:.3} mm", done + 1));
+                    ui.small(format!("Capas completadas · {done} / {total}"));
+                }
                 ui.add(
                     egui::ProgressBar::new(value.clamp(0.0, 1.0))
                         .desired_width(ui.available_width())
@@ -258,6 +278,21 @@ impl PhaseSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_progress_is_scoped_to_its_phase() {
+        let p = PhaseProgress::new(&["Preparar", "Capas", "Validar"]);
+        p.layer(1, 0, 3, 5.);
+        assert!(p.snapshot().layer_z.is_none());
+        p.advance(1);
+        p.layer(1, 1, 3, 2.);
+        p.layer(1, 0, 3, 5.);
+        assert_eq!(p.snapshot().measured, Some((1, 3)));
+        assert_eq!(p.snapshot().layer_z, Some(2.));
+        p.advance(2);
+        assert!(p.snapshot().layer_z.is_none());
+        assert!(p.snapshot().measured.is_none());
+    }
 
     #[test]
     fn phases_only_advance_after_sequential_completion() {
@@ -332,3 +367,74 @@ mod tests {
         assert_eq!(p.snapshot().active_index(), Some(1));
     }
 }
+
+#[cfg(test)]
+mod movable_tests {
+    use super::*;
+    use egui::{Event, PointerButton, Pos2, Rect, vec2};
+    fn drag(id: &'static str, mut show: impl FnMut(&egui::Context, Rect), dy: f32) {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100., 760.));
+        let mut frame = |events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| show(ui.ctx(), screen)).drop_without_applying_deltas();
+            ctx.memory(|m| m.area_rect(egui::Id::unique(id))).unwrap()
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let start = frame(vec![]);
+        let p = start.center_top() + vec2(0., 15.);
+        let q = p + vec2(-110., dy);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![Event::PointerMoved(p)]);
+        frame(vec![button(p, true)]);
+        frame(vec![Event::PointerMoved(q)]);
+        frame(vec![button(q, false)]);
+        let end = frame(vec![]);
+        assert!(end.left() < start.left() - 60., "{id} {start:?} {end:?}");
+        assert!(screen.contains_rect(end));
+    }
+    #[test]
+    fn drag_progress_by_title() {
+        drag(
+            "drag_progress",
+            |ctx, _| {
+                show_window(
+                    ctx,
+                    "Calculando CAM",
+                    "drag_progress",
+                    1,
+                    "Prueba",
+                    false,
+                    egui::Align2::RIGHT_TOP,
+                    vec2(-16., 52.),
+                    |_| {},
+                );
+            },
+            90.,
+        );
+    }
+    #[test]
+    fn drag_simulator_by_header() {
+        let mut player = crate::nc_playback_ui::NcPlaybackUi::default();
+        player.set_simulator_panel_open(true);
+        let project = crate::project::Project::default();
+        drag(
+            "lagucam_simulation_controls",
+            |ctx, rect| {
+                player.idle_simulator_panel(ctx, rect, &project, false);
+            },
+            -90.,
+        );
+    }
+}
+

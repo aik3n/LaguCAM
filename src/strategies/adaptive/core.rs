@@ -668,6 +668,7 @@ pub(super) fn plan(
     clear: f64,
     bytes: usize,
     query: &mut dyn FnMut(f64, f64) -> R<Option<f64>>,
+    progress: &dyn Fn(usize, usize, f64),
     cancel: &AtomicBool,
 ) -> R<(PlannedToolpath, Stats)> {
     check(cancel)?;
@@ -746,6 +747,7 @@ pub(super) fn plan(
         } else {
             upper - k as f64 * dz
         };
+        progress(k - 1, levels as usize, g.z);
         let high = distance(
             w,
             g.stock
@@ -804,6 +806,7 @@ mod tests {
             5.,
             64 << 20,
             query,
+            &|_,_,_| {},
             &AtomicBool::new(false),
         )?;
         assert!(validate_planned_toolpath(&path).is_structurally_valid());
@@ -992,6 +995,7 @@ mod regressions {
                 5.,
                 64 << 20,
                 &mut |x, _| Ok(((x - 15.).abs() < 3.).then_some(2.)),
+                &|_,_,_| {},
                 &AtomicBool::new(false),
             )
             .unwrap();

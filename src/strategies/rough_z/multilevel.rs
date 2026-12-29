@@ -69,8 +69,101 @@ pub struct LayerMove {
     pub feed_mm_min: f64,
     pub stop_after: bool,
 }
+/// Solo del candidato elegido. No interviene en la seleccion ni en el material.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LevelLinks {
+    pub air: usize,
+    pub lateral: usize,
+    pub stock: usize,
+    pub model: usize,
+    pub excluded: usize,
+    pub changes: usize,
+    pub stationary: usize,
+    pub indirect: usize,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LayerQuality {
+    pub removed_mm3: Option<f64>,
+    pub links: LevelLinks,
+    pub protected: bool,
+    pub x: usize,
+    pub y: usize,
+    pub air: usize,
+    pub lateral: usize,
+    pub vertical: usize,
+    pub ramp: usize,
+    pub helix: usize,
+    pub recovery: usize,
+    pub recovery_mm: f64,
+    pub unloaded_mm: f64,
+    pub heavy_mm: f64,
+    pub reduced_mm: f64,
+    pub uncertified: usize,
+}
+impl LayerQuality {
+    fn entry(&mut self, kind: EntryKind) {
+        match kind {
+            EntryKind::Air => self.air += 1,
+            EntryKind::Lateral => self.lateral += 1,
+            EntryKind::Vertical => self.vertical += 1,
+            EntryKind::Ramp => self.ramp += 1,
+            EntryKind::Helix => self.helix += 1,
+        }
+    }
+    fn measure(plan: &ComplementedLevel, cancel: &AtomicBool) -> Result<Self, String> {
+        let mut q = Self::default();
+        for p in &plan.main.passes {
+            check_cancel(cancel)?;
+            if p.points[0][1] == p.points[1][1] {
+                q.x += 1;
+            } else {
+                q.y += 1;
+            }
+            if let Some(e) = &p.entry {
+                q.entry(e.kind);
+            }
+        }
+        for path in &plan.complementary {
+            check_cancel(cancel)?;
+            if let ComplementAccess::Entry(e) = &path.access {
+                q.entry(e.kind);
+            }
+            if matches!(path.kind, super::contours::ComplementKind::Recovery) {
+                q.recovery += 1;
+                for pair in path.points.windows(2) {
+                    check_cancel(cancel)?;
+                    q.recovery_mm += (pair[0][0] - pair[1][0]).hypot(pair[0][1] - pair[1][1]);
+                }
+            }
+        }
+        for pending in &plan.main.deferred {
+            if pending.reason == entries::DeferredReason::PassNotCertified {
+                q.uncertified += 1;
+            }
+        }
+        for block in &plan.feed.blocks {
+            for sample in &block.samples {
+                check_cancel(cancel)?;
+                let [a, b] = sample.points_mm;
+                let length = (a[0] - b[0]).hypot(a[1] - b[1]);
+                if sample.load_ratio == 0. {
+                    q.unloaded_mm += length;
+                }
+                if sample.load_ratio >= 0.95 {
+                    q.heavy_mm += length;
+                }
+                if sample.reduced {
+                    q.reduced_mm += length;
+                }
+            }
+        }
+        Ok(q)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerRecord {
+    pub quality: LayerQuality,
     /// Un inicio de pasada sin acceso, no el centro de la cavidad.
     pub pending_xy: Option<[f64; 2]>,
     pub z_mm: f64,
@@ -2496,6 +2589,7 @@ pub(crate) fn plan_sections(
     p: LayerParameters,
     limits: LayerLimits,
     projection_budget_bytes: usize,
+    progress: &dyn Fn(usize, usize, f64),
     cancel: &AtomicBool,
 ) -> Result<(String, LayeredPlan), String> {
     let (svg, plan) = measure_slice_probe(
@@ -2506,6 +2600,7 @@ pub(crate) fn plan_sections(
         limits,
         projection_budget_bytes,
         true,
+        progress,
         cancel,
     )?;
     Ok((svg, plan.ok_or("Falta trayectoria multinivel 2D")?))
@@ -2523,6 +2618,7 @@ fn measure_slice_probe(
     limits: LayerLimits,
     projection_budget_bytes: usize,
     planar_preview: bool,
+    progress: &dyn Fn(usize, usize, f64),
     cancel: &AtomicBool,
 ) -> Result<(String, Option<LayeredPlan>), String> {
     use std::{
@@ -2719,6 +2815,7 @@ fn measure_slice_probe(
         limits,
     };
     let mut planar_out = Execution {
+        level_links: None,
         start: None,
         position: None,
         moves: Vec::new(),
@@ -2764,6 +2861,7 @@ fn measure_slice_probe(
     );
     // Consumir las secciones: sus extremos se liberan al terminar cada nivel.
     for (i, (section, &z)) in sections.into_iter().zip(&targets).enumerate() {
+        progress(i, targets.len(), z);
         if planar_preview {
             let t = Instant::now();
             let added = upper_bands[i].len();
@@ -3010,6 +3108,7 @@ fn measure_slice_probe(
             push(
                 &mut planar_records,
                 LayerRecord {
+                    quality: LayerQuality::measure(&plan, cancel)?,
                     z_mm: z,
                     step_mm: step,
                     moves: begin..planar_out.moves.len(),
@@ -3266,6 +3365,7 @@ fn rough_z_slice_probe_intersection() {
 // Altura nominal de los centros para el limite axial. Los traslados
 // siguen usando exclusivamente las cotas conservadoras de celda completa.
 struct CutStock {
+    removed_mm3: f64,
     centers: Vec<f64>,
     max_depth: f64,
 }
@@ -3474,6 +3574,8 @@ impl Heights {
                             "Desbaste Z: material alto en {p:?}, cota {z:.3} supera la profundidad axial"
                         ));
                     }
+                    // Cada centro aporta solo el espesor nuevo, sin sumar solapes.
+                    cut.removed_mm3 += (cut.centers[k] - z) * self.step[0] * self.step[1];
                     cut.centers[k] = z;
                 }
                 if dist + half + 2.0 * c.guard <= r {
@@ -3687,7 +3789,214 @@ fn geometry_clear(
     }
     Ok(true)
 }
+// Un enlace a cota constante no puede retirar material nuevo. Se acepta
+// exclusivamente la huella ya cubierta o exterior al bruto nominal.
+fn outside_stock(a: XY, b: XY, r: f64, stock: Bounds) -> bool {
+    (0..2).any(|i| stock.min[i] - a[i].max(b[i]) >= r || a[i].min(b[i]) - stock.max[i] >= r)
+}
+
+// Un nodo solo es una propuesta. Validar siempre en el sentido del recorrido:
+// swept_link presupone que el disco inicial ya esta libre.
+fn detour(
+    moves: &[LayerMove],
+    a: XY,
+    b: XY,
+    z: f64,
+    r: f64,
+    stock: Bounds,
+    extra: f64,
+    cancel: &AtomicBool,
+    mut clear: impl FnMut(XY, XY) -> Result<bool, String>,
+) -> Result<Vec<XY>, String> {
+    let len = |p: XY, q: XY| (p[0] - q[0]).hypot(p[1] - q[1]);
+    let mut best = len(a, b) + extra;
+    let mut nodes = Vec::new();
+    let mut add = |p: XY| {
+        let cost = len(a, p) + len(p, b);
+        if p != a && p != b && cost < best && nodes.len() < 4096 {
+            nodes.push((cost, p));
+        }
+    };
+    add([a[0], b[1]]);
+    add([b[0], a[1]]);
+    for i in 0..2 {
+        for edge in [stock.min[i] - r, stock.max[i] + r] {
+            for mut p in [a, b] {
+                p[i] = edge;
+                add(p);
+            }
+        }
+    }
+    for m in moves.iter().rev().take(8192) {
+        check_cancel(cancel)?;
+        if m.kind != MoveKind::Cut {
+            continue;
+        }
+        if m.from_mm[2] != z || m.to_mm[2] != z {
+            break;
+        }
+        let (p, q) = (xy(m.from_mm), xy(m.to_mm));
+        add(p);
+        add(q);
+        for i in 0..2 {
+            if p[i] == q[i] {
+                let j = 1 - i;
+                for t in [
+                    a[j],
+                    b[j],
+                    a[j] - r,
+                    a[j] + r,
+                    b[j] - r,
+                    b[j] + r,
+                    (a[j] + b[j]) * 0.5,
+                ] {
+                    if t > p[j].min(q[j]) && t < p[j].max(q[j]) {
+                        let mut v = p;
+                        v[j] = t;
+                        add(v);
+                    }
+                }
+            }
+        }
+    }
+    nodes.sort_unstable_by(|x, y| {
+        x.0.total_cmp(&y.0)
+            .then(x.1[0].total_cmp(&y.1[0]))
+            .then(x.1[1].total_cmp(&y.1[1]))
+    });
+    nodes.dedup_by(|x, y| x.1 == y.1);
+    let mut route = Vec::new();
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    for &(cost, p) in nodes.iter().take(64) {
+        check_cancel(cancel)?;
+        if clear(a, p)? {
+            if clear(p, b)? {
+                best = cost;
+                route.push(p);
+                break;
+            }
+            starts.push(p);
+        } else {
+            ends.push(p);
+        }
+    }
+    let mut pairs = Vec::new();
+    for &p in &starts {
+        for &q in &ends {
+            let cost = len(a, p) + len(p, q) + len(q, b);
+            if cost < best {
+                pairs.push((cost, p, q));
+            }
+        }
+    }
+    pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
+    for &(_, p, q) in pairs.iter().take(64) {
+        check_cancel(cancel)?;
+        if clear(p, q)? && clear(q, b)? {
+            return Ok(vec![p, q]);
+        }
+    }
+    Ok(route)
+}
+
+fn swept_link(
+    moves: &[LayerMove],
+    a: XY,
+    b: XY,
+    z: f64,
+    r: f64,
+    stock: Bounds,
+    scale: f64,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    use super::material::on_saved_segment;
+    check_cancel(cancel)?;
+    if a == b || outside_stock(a, b, r, stock) {
+        return Ok(true);
+    }
+    let link = Capsule::new(a, b, r, scale)?;
+    let mut end_clear = outside_stock(b, b, r, stock);
+    let mut sweeps = Vec::new();
+    // Revisar las cadenas anteriores de este nivel. Solo se usa corte
+    // ejecutado, nunca la entrada siguiente ni el material de una previsión.
+    for mv in moves.iter().rev() {
+        check_cancel(cancel)?;
+        if mv.kind != MoveKind::Cut {
+            continue;
+        }
+        if mv.to_mm[2] != z || mv.from_mm[2] != z {
+            break;
+        }
+        let (p, q) = (xy(mv.from_mm), xy(mv.to_mm));
+        if on_saved_segment(b, p, q) {
+            end_clear = true;
+            if on_saved_segment(a, p, q) {
+                return Ok(true);
+            }
+        }
+        if (0..2).any(|i| {
+            p[i].min(q[i]) > a[i].max(b[i]) + 2. * r || p[i].max(q[i]) < a[i].min(b[i]) - 2. * r
+        }) {
+            continue;
+        }
+        if sweeps.len() >= 4096 || sweeps.try_reserve(1).is_err() {
+            return Ok(false);
+        }
+        sweeps.push(Capsule::new(p, q, r, scale)?);
+    }
+    if !end_clear || sweeps.is_empty() {
+        return Ok(false);
+    }
+    // Los discos de los extremos estan libres. Falta el rectangulo central
+    // completo. Cada subrectangulo debe estar fuera del bruto o totalmente
+    // contenido en un barrido. El centro solo no demuestra cobertura.
+    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    if len <= link.guard {
+        return Ok(false);
+    }
+    let u = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+    let mut stack = vec![(0., len, -r, r, 0u8)];
+    let mut left = 250_000usize;
+    while let Some((lo, hi, bot, top, depth)) = stack.pop() {
+        check_cancel(cancel)?;
+        let x = lo + (hi - lo) * 0.5;
+        let y = bot + (top - bot) * 0.5;
+        let c = [a[0] + x * u[0] - y * u[1], a[1] + x * u[1] + y * u[0]];
+        let half = (hi - lo).hypot(top - bot) * 0.5 + 4. * link.guard;
+        if outside_stock(c, c, half, stock) {
+            continue;
+        }
+        let mut covered = false;
+        for sweep in &sweeps {
+            if left == 0 {
+                return Ok(false);
+            }
+            left -= 1;
+            if sweep.distance(c)? + half + 2. * sweep.guard <= r {
+                covered = true;
+                break;
+            }
+        }
+        if covered {
+            continue;
+        }
+        if depth >= 18 {
+            return Ok(false);
+        }
+        if hi - lo > top - bot {
+            stack.push((lo, x, bot, top, depth + 1));
+            stack.push((x, hi, bot, top, depth + 1));
+        } else {
+            stack.push((lo, hi, bot, y, depth + 1));
+            stack.push((lo, hi, y, top, depth + 1));
+        }
+    }
+    Ok(true)
+}
+
 struct Execution {
+    level_links: Option<LevelLinks>,
     start: Option<XYZ>,
     position: Option<XYZ>,
     moves: Vec<LayerMove>,
@@ -3696,6 +4005,93 @@ struct Execution {
     cap: usize,
 }
 impl Execution {
+    // Solo sobre el plan definitivo. La comparacion de candidatos conserva
+    // los costes anteriores para no modificar el orden ni los cortes.
+    fn try_level_link(
+        &mut self,
+        limit: f64,
+        e: &EntryPath,
+        g: &LevelGeometry<'_>,
+        heights: &mut impl StockState,
+        z: f64,
+        p: LayerParameters,
+        budget: &mut Budget,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        let Some(old) = self.position else { return Ok(false) };
+        let Some(stats) = self.level_links.as_mut() else { return Ok(false) };
+        if old[2] != z {
+            stats.changes += 1;
+            return Ok(false);
+        }
+        if !matches!(e.kind, EntryKind::Air | EntryKind::Lateral)
+            || e.level_start != 1
+            || xy(e.points[0]) != xy(e.points[1])
+            || e.points[0][2] != p.entries.approach_z_mm
+            || !g.level.inputs.obstacles.is_empty()
+            || p.void_height_percent <= 0.
+        {
+            stats.excluded += 1;
+            return Ok(false);
+        }
+        let Some(grid) = g.planar.as_ref().and_then(|v| v.grid.as_ref()) else {
+            return Ok(false);
+        };
+        let a = xy(old);
+        let b = xy(e.points[1]);
+        let r = g.level.radius;
+        let mut via = Vec::new();
+        // Solo alturas superiores de celda completa, nunca centros nominales.
+        if !heights.clear(a,b,r,z,budget,cancel)?
+            && !swept_link(&self.moves,a,b,z,r,g.level.inputs.stock,heights.scale(),cancel)? {
+            let stock = g.level.inputs.stock;
+            let scale = heights.scale();
+            // El ultimo tramo necesita el disco de destino certificado por
+            // celdas, por un corte de esta capa o por el exterior del bruto.
+            if !outside_stock(b,b,r,stock) && !heights.clear(b,b,r,z,budget,cancel)? {
+                let mut known = false;
+                for m in self.moves.iter().rev() {
+                    check_cancel(cancel)?;
+                    if m.kind != MoveKind::Cut {continue;}
+                    if m.from_mm[2] != z || m.to_mm[2] != z {break;}
+                    if super::material::on_saved_segment(b,xy(m.from_mm),xy(m.to_mm)) {
+                        known = true;
+                        break;
+                    }
+                }
+                if !known {
+                    stats.stock += 1;
+                    return Ok(false);
+                }
+            }
+            via = detour(&self.moves, a, b, z, r, stock, limit, cancel, |u,v| {
+                Ok((heights.clear(u,v,r,z,budget,cancel)?
+                    || swept_link(&self.moves,u,v,z,r,stock,scale,cancel)?)
+                    && grid.free_transfer(u,v,r,g.level.inputs.allowance_mm,z,cancel)?)
+            })?;
+            if via.is_empty() {
+                stats.stock += 1;
+                return Ok(false);
+            }
+            stats.indirect += 1;
+        } else if !grid.free_transfer(a,b,r,g.level.inputs.allowance_mm,z,cancel)? {
+            stats.model += 1;
+            return Ok(false);
+        }
+        if a == b {stats.stationary += 1;}
+        match e.kind {
+            EntryKind::Air => stats.air += 1,
+            _ => stats.lateral += 1,
+        }
+        self.stop();
+        for point in via {
+            self.move_to(xyz(point,z),MoveKind::Traverse,p.complements.feed.void_mm_min,true,cancel)?;
+        }
+        self.move_to(e.points[1],MoveKind::Traverse,p.complements.feed.void_mm_min,true,cancel)?;
+        heights.mark(b,b,r,z,budget,cancel)?;
+        Ok(true)
+    }
+
     fn stop(&mut self) {
         if let Some(last) = self.moves.last_mut() {
             last.stop_after = true;
@@ -3868,6 +4264,18 @@ impl Execution {
             || e.stop_at.iter().any(|&i| i >= e.points.len())
         {
             return Err("Indice de entrada multinivel invalido".into());
+        }
+        // Cota inferior del tiempo original, expresada en mm al avance de vacío.
+        let void = p.complements.feed.void_mm_min;
+        let dz = (step * p.void_height_percent / 100.).min(p.entries.approach_z_mm - z);
+        let mut descent = dz.min(step + p.entries.boundary_resolution_mm);
+        let top = heights.top() + p.entries.boundary_resolution_mm - z;
+        if top > 0. {
+            descent = descent.min(top);
+        }
+        let limit = 2. * dz + (void / feed - 1.) * if void >= feed { descent } else { dz };
+        if self.try_level_link(limit, e, g, heights, z, p, budget, cancel)? {
+            return Ok(());
         }
         self.transfer(e, g, heights, z, step, p, budget, cancel)?;
         // Separar aproximación en aire de la penetración. La bajada final conserva
@@ -4204,6 +4612,7 @@ pub fn plan_layered(
         limits,
     };
     let mut out = Execution {
+        level_links: None,
         start: None,
         position: None,
         moves: Vec::new(),
@@ -4330,6 +4739,7 @@ pub fn plan_layered(
         push(
             &mut records,
             LayerRecord {
+                quality: LayerQuality::measure(&plan, cancel)?,
                 z_mm: z,
                 step_mm: step,
                 moves: begin..out.moves.len(),
@@ -4393,6 +4803,89 @@ pub fn plan_layered(
 mod tests {
     use super::super::{contours::FeedParameters, entries::EntryFallback, passes::PassAxis};
     use super::*;
+    #[test]
+    fn rough_z_detour_checks_every_leg_in_order() {
+        let stock = inputs(MaterialInput::Original).stock;
+        let c = AtomicBool::new(false);
+        let (a,b,u,v) = ([2.,2.],[6.,5.],[6.,2.],[2.,5.]);
+        let run = |edges: &[(XY,XY)], limit| {
+            detour(&[],a,b,-1.,1.,stock,limit,&c,|p,q| Ok(edges.contains(&(p,q))))
+        };
+        assert_eq!(run(&[(a,u),(u,b)],3.).unwrap(),vec![u]);
+        assert!(run(&[(a,u),(u,b)],2.).unwrap().is_empty());
+        assert_eq!(run(&[(a,u),(u,v),(v,b)],12.).unwrap(),vec![u,v]);
+        assert!(run(&[(a,u),(v,b)],12.).unwrap().is_empty());
+        assert!(run(&[(a,u),(u,v)],12.).unwrap().is_empty());
+        c.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(run(&[(a,u),(u,b)],3.).is_err());
+    }
+
+    #[test]
+    fn rough_z_level_link_exact_geometry_and_cancellation() {
+        let stock = inputs(MaterialInput::Original).stock;
+        let c = AtomicBool::new(false);
+        let link = |a, b, m: &[LayerMove]| swept_link(m, a, b, -1., 1., stock, 10., &c).unwrap();
+        assert!(link([-1., 0.], [-1., 5.], &[]));
+        assert!(!link([-1., 0.], [-0.999, 5.], &[]));
+        assert!(link([3., 2.], [3., 2.], &[]));
+        let cut = LayerMove {
+            from_mm: [1., 2., -1.],
+            to_mm: [6., 2., -1.],
+            kind: MoveKind::Cut,
+            feed_mm_min: 100.,
+            stop_after: false,
+        };
+        assert!(link([6., 2.], [3., 2.], &[cut]));
+        assert!(!link([6., 2.], [3., 2.001], &[cut]));
+        assert!(!link(
+            [6., 2.],
+            [3., 2.],
+            &[LayerMove {
+                kind: MoveKind::Traverse,
+                ..cut
+            }]
+        ));
+        assert!(!link(
+            [6., 2.],
+            [3., 2.],
+            &[LayerMove {
+                from_mm: [1., 2., 0.],
+                to_mm: [6., 2., 0.],
+                ..cut
+            }]
+        ));
+        assert!(
+            swept_link(
+                &[],
+                [0., 0.],
+                [0., 0.],
+                -1.,
+                1.,
+                stock,
+                10.,
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn rough_z_level_link_requires_whole_strip_not_just_endpoints() {
+        let stock = inputs(MaterialInput::Original).stock;
+        let c = AtomicBool::new(false);
+        let row = |y| LayerMove {
+            from_mm: [1., y, -1.],
+            to_mm: [7., y, -1.],
+            kind: MoveKind::Cut,
+            feed_mm_min: 100.,
+            stop_after: false,
+        };
+        let mut m = vec![row(2.), row(4.5)];
+        let covered =
+            |m: &[LayerMove]| swept_link(m, [4., 4.5], [4., 2.], -1., 1., stock, 10., &c).unwrap();
+        assert!(!covered(&m));
+        m.push(row(3.));
+        assert!(covered(&m));
+    }
     fn parameters() -> LayerParameters {
         LayerParameters {
             passes: PassParameters {
@@ -4596,6 +5089,7 @@ mod tests {
             assert!(!deep.covered(wider, &c).unwrap());
             let mut h = Heights::new(input, 0.25, 20000, &c).unwrap();
             h.cut = Some(CutStock {
+                removed_mm3: 0.,
                 centers: h.values.clone(),
                 max_depth: 1.,
             });
@@ -4606,6 +5100,10 @@ mod tests {
             };
             h.mark([1., 2.], [7., 2.], 1., -1., &mut budget, &c)
                 .unwrap();
+            let volume = h.cut.as_ref().unwrap().removed_mm3;
+            assert!(volume > 0.);
+            h.mark([1., 2.], [7., 2.], 1., -1., &mut budget, &c).unwrap();
+            assert_eq!(h.cut.as_ref().unwrap().removed_mm3, volume);
             domain.index_high(&h, -1., &c).unwrap();
             assert!(!domain.high_stock([2., 2.], [6., 2.], 0.8, &c).unwrap());
             assert!(domain.high_stock([2., 2.], [6., 4.], 0.8, &c).unwrap());
@@ -4633,7 +5131,7 @@ mod tests {
             }
             let mut p = parameters();
             p.complements.contour = true;
-            let result = plan_grid(&source, input, p, limits(), 1000, &c).unwrap();
+            let result = plan_grid(&source, input, p, limits(), 1000, &|_,_,_| {}, &c).unwrap();
             assert_eq!(result.layers.len(), 2);
             assert!(result.layers[0].main_passes > 0);
             assert_eq!(result.layers[1].main_passes, 0);
@@ -5019,6 +5517,7 @@ mod tests {
             l,
             TEST_PROJECTION_BYTES,
             false,
+            &|_, _, _| {},
             &c,
         )
         .unwrap();
@@ -5035,6 +5534,7 @@ mod tests {
                 planar_params,
                 l,
                 TEST_PROJECTION_BYTES,
+                &|_, _, _| {},
                 &c,
             )
             .unwrap();
@@ -5088,6 +5588,7 @@ mod tests {
             p,
             l,
             TEST_PROJECTION_BYTES,
+            &|_, _, _| {},
             &c,
         )
         .unwrap();
@@ -5102,6 +5603,7 @@ mod tests {
             p,
             l,
             TEST_PROJECTION_BYTES,
+            &|_, _, _| {},
             &c,
         )
         .unwrap();
@@ -5117,6 +5619,7 @@ mod tests {
             p,
             l,
             TEST_PROJECTION_BYTES,
+            &|_, _, _| {},
             &c,
         )
         .unwrap();
@@ -5134,6 +5637,7 @@ mod tests {
                 p,
                 l,
                 TEST_PROJECTION_BYTES,
+                &|_, _, _| {},
                 &c
             )
             .is_err()
@@ -5153,6 +5657,7 @@ mod tests {
             p,
             l,
             TEST_PROJECTION_BYTES,
+            &|_, _, _| {},
             &c,
         )
         .unwrap();

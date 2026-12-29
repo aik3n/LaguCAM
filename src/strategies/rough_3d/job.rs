@@ -89,7 +89,7 @@ pub(super) fn start(cam: &mut CamSession,index:usize,project:&mut Project,
     cam.prepare_geometry_cache(&provenance);
     let geometry_cache = cam.take_geometry_cache();
     let repaint = ctx.clone();
-    let job = CamJob::start("lagucam-rough-3d", &["Z-grid", "Desbaste 3D", "Validación neutral"],
+    let job = CamJob::start("lagucam-rough-3d", &["Preparar Z-grid", "Desbaste 3D", "Validar trayectoria"],
         usize::MAX,0,provenance,geometry_cache,
         move |provenance,cache,cancel,_progress,phases| {
             if !provenance.source_samples_current() { return Err("STL modificado".into()); }
@@ -121,7 +121,8 @@ pub(super) fn start(cam: &mut CamSession,index:usize,project:&mut Project,
             let setup = Setup {stock,workspace,obstacles:&obstacles,floor_z:stock.min[2],clearance_z,
                 cutter_length_mm,axial_mm:calc.parameters.max_axial_mm,pitch_mm:pitch,
                 ramp_angle_deg:calc.parameters.ramp_angle_deg,entry_feed_mm_min:calc.entry_feed_mm_min};
-            let output = rough_3d_xyz::plan(grid.grid(),spec,setup,limits,cancel,&mut |message| {
+            let output = rough_3d_xyz::plan(grid.grid(),spec,setup,limits,cancel,
+                &|done,total,z| phases.layer(1,done,total,z), &mut |message| {
                 eprintln!("{message}"); crate::diagnostics::record(message);
             })?;
             phases.advance(2);

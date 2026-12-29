@@ -440,6 +440,13 @@ impl Options {
         }
     }
 
+    pub fn set_show_cam_report(&mut self, show: bool) {
+        if self.settings.show_cam_report != show {
+            self.settings.show_cam_report = show;
+            self.save();
+        }
+    }
+
     pub fn show_cam_report(&self) -> bool {
         self.settings.show_cam_report
     }
@@ -598,7 +605,7 @@ impl Options {
                 }
                 OptionsTab::Cam => {
                 ui.heading("Calculo CAM");
-                if ui.checkbox(&mut self.settings.show_cam_report, "Mostrar resumen al finalizar el calculo CAM").changed() {
+                if ui.checkbox(&mut self.settings.show_cam_report, "Mostrar resultados al finalizar el cálculo CAM").changed() {
                     self.save();
                 }
                 ui.separator();

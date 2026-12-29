@@ -641,7 +641,7 @@ impl Grid {
 
 // Comparaciones exactas, sin epsilon de colinealidad. Para segmentos
 // oblicuos solo se certifican extremos exactos o la repeticion completa.
-fn on_saved_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+pub(super) fn on_saved_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
     p == a
         || p == b
         || (0..2).any(|i| {

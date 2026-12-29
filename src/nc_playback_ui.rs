@@ -1656,7 +1656,9 @@ impl NcPlaybackUi {
         egui::Area::new(egui::Id::unique("lagucam_simulation_controls"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
-            .fixed_pos(egui::pos2(viewport.center().x, viewport.bottom() - 8.0))
+            .default_pos(egui::pos2(viewport.center().x, viewport.bottom() - 8.0))
+            .constrain_to(viewport)
+            .movable(true)
             .show(ctx, |ui| {
                 egui::Frame::default()
                     .fill(ui.visuals().window_fill())
@@ -1666,7 +1668,7 @@ impl NcPlaybackUi {
                     .show(ui, |ui| {
                         ui.set_width(width);
                         ui.horizontal(|ui| {
-                            ui.strong(Self::simulator_title(project));
+                            ui.strong(Self::simulator_title(project)).on_hover_cursor(egui::CursorIcon::Grab);
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -2662,7 +2664,9 @@ impl NcPlaybackUi {
         egui::Area::new(egui::Id::unique("lagucam_simulation_controls"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
-            .fixed_pos(egui::pos2(viewport.center().x, viewport.bottom() - 8.0))
+            .default_pos(egui::pos2(viewport.center().x, viewport.bottom() - 8.0))
+            .constrain_to(viewport)
+            .movable(true)
             .show(ctx, |ui| {
                 egui::Frame::default()
                     .fill(ui.visuals().window_fill())
@@ -2672,7 +2676,7 @@ impl NcPlaybackUi {
                     .show(ui, |ui| {
                         ui.set_width(panel_width);
                         ui.horizontal(|ui| {
-                            ui.strong(Self::simulator_title(project));
+                            ui.strong(Self::simulator_title(project)).on_hover_cursor(egui::CursorIcon::Grab);
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {

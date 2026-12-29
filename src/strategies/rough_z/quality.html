@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LaguCAM · Calidad del desbaste Z</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f7;color:#172d40;font:14px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1440px;margin:auto;padding:24px 3vw 60px}header{background:#102a40;color:white}header>div{max-width:1440px;margin:auto;padding:22px 3vw;display:flex;align-items:center;gap:12px;flex-wrap:wrap}strong{font-weight:680}h1{font-size:clamp(22px,3vw,32px);line-height:1.15;margin:6px 0 9px}h2{font-size:18px;margin:0}small,.muted{color:#546a7a}header small{color:#b6d5e5}.brand{letter-spacing:2px;color:#72dbcc;font-size:12px;font-weight:700}.grow{flex:1}button,select{font:inherit;font-weight:600;cursor:pointer;background:white;border:1px solid #b9c9d2;border-radius:6px;padding:8px 13px;color:#163751}button:hover,select:hover{background:#e8f8f6}.primary{background:#83e3d3;border-color:transparent}.line{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.panel{background:white;border:1px solid #d5dfe6;border-radius:10px;padding:18px;margin-top:16px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.card{background:white;border:1px solid #d5dfe6;border-top:3px solid #087c79;border-radius:7px;padding:12px 14px}.card b{display:block;font-size:25px;line-height:1.5}.warn{color:#854000;background:#fff2db;border-left:4px solid #d68918;padding:11px 15px;margin-bottom:16px}.ok{background:#dcf4f0;border-left:4px solid #128980;padding:11px 15px;margin-bottom:16px}.chart{display:grid;gap:4px;margin:15px 0 4px}.plot{display:grid;grid-template-columns:76px 1fr 98px;gap:12px;align-items:center;font-size:12px;text-align:right}.bar{height:13px;border-radius:3px;background:#eef3f6;position:relative}.ink{background:#127e83;height:100%;border-radius:3px}.marker{position:absolute;height:19px;width:3px;background:#172d40;top:-3px}.wrap{overflow:auto;max-height:530px;margin-top:15px}table{border-collapse:separate;border-spacing:0;width:100%;white-space:nowrap;font-size:13px;text-align:right}td,th{padding:9px 11px;border-bottom:1px solid #e1e9ee}th{position:sticky;top:0;background:#e9f0f5;font-weight:600;z-index:2}th:first-child,td:first-child{position:sticky;left:0;background:#edf3f7;text-align:left;z-index:1}th:first-child{z-index:3}tr:hover td{background:#e6f7f6}.flag{color:#994100;font-weight:700;background:#fff3dc}.change{display:block;font-size:12px;color:#425b74}.bad{color:#aa4519}.good{color:#006e60}summary{cursor:pointer;font-weight:650}p{margin:7px 0}code{overflow-wrap:anywhere;white-space:pre-wrap}footer{margin-top:20px;font-size:12px;color:#4a6070}button[hidden]{display:none}@media(max-width:620px){main{padding:15px 10px}.panel{padding:12px}.plot{grid-template-columns:58px 1fr 75px;gap:6px}.cards{grid-template-columns:repeat(2,1fr)}.card b{font-size:21px}}@media print{button,select,input{display:none}.wrap{overflow:visible;max-height:none}body{background:white}table{font-size:10px}td,th{padding:4px}.panel{break-inside:avoid}}
+</style>
+<header><div><div class="grow"><div class="brand">LaguCAM &nbsp; / &nbsp; DESBASTE Z</div><h1 id="source"></h1><small id="config"></small></div>
+<input hidden id="file" type="file" accept=".html"><button class="primary" id="compare">Comparar con otro informe</button><button id="clear" hidden>Quitar referencia</button><button id="csv">Exportar CSV</button></div></header>
+<main>
+<div id="notice" role="status"></div><div class="cards" id="cards"></div>
+<section class="panel"><div class="line"><h2 class="grow">Reparto del tiempo estimado</h2><span id="axes"></span></div><div style="display:flex;overflow:hidden;height:16px;border-radius:4px;margin:14px 0" id="share"></div><div id="parts" class="line"></div></section>
+<section class="panel"><div class="line"><h2 class="grow">Distribución por capa</h2><select id="measure" aria-label="Métrica del gráfico"></select></div>
+<div class="chart" id="chart"></div><small id="legend"></small></section>
+<section class="panel"><div class="line"><h2 class="grow">Detalle del recorrido</h2><select id="group" aria-label="Grupo de métricas"></select><label><input id="all" type="checkbox"> Incluir capas protegidas</label></div>
+<div class="wrap"><table id="table"></table></div><p class="muted" id="hint"></p></section>
+<details class="panel"><summary>Condiciones y trazabilidad</summary><p id="run"></p><code id="params"></code></details>
+<details class="panel" open><summary>Cómo interpretar las cifras</summary>
+<p>El tiempo estimado suma longitud XYZ dividida por el avance de cada movimiento. Incluye la retirada final, sin aceleraciones ni duración de paradas. El tiempo de cálculo del programa se muestra por separado.</p>
+<p>Las retiradas evitadas incluyen las que volvían al mismo punto. Los enlaces laterales a nivel conservan su ataque horizontal. La serie 356 carecía de esta optimización y se muestra con cero retiradas evitadas.</p><p>Las entradas laterales pueden comenzar con un descenso en vacío. Las penetraciones suman hélices, rampas y entradas verticales en material. Las paradas son marcas explícitas del plan. La longitud de remate excluye su acceso.</p>
+<p>La carga se estima por el barrido nominal en XY a la cota de corte. El tramo sin carga indica muestras con retirada estimada nula. El tramo ≥95 % no demuestra ranurado sostenido ni mide fuerzas. El avance reducido puede coincidir con otras categorías.</p>
+<p>Los pendientes suman paralelas sin acceso, paralelas sin certificar y fallos de entrada complementarios. El residual es la suma de áreas sin resolver por nivel, no un volumen. La reserva se muestra aparte. La etiqueta de capa protegida indica que se omitió el corte. La retirada final puede quedar asignada al último nivel protegido.</p>
+<p>Para aceptar una mejora, revisa primero los pendientes y el residual de cada capa. Un área igual no garantiza que coincidan las zonas retiradas. Compara después tiempo, penetraciones, retiradas y remates.</p></details>
+<footer>Diagnóstico CAM nominal · Solo simulación · Sin verificación de colisiones ni certificación de máquina. El informe funciona localmente.</footer>
+</main>
+<script type="application/json" id="lagucam-data"><!--DATA--></script>
+<script>
+'use strict';
+const el=id=>document.getElementById(id), data=JSON.parse(el('lagucam-data').textContent);
+let ref=null;
+const labels={seconds:'Tiempo · s',cutS:'A nivel · s',entryS:'Entradas · s',liftSeconds:'Retiradas · s',transferS:'Traslados · s',mm:'Total · mm',cutMm:'A nivel · mm',entryMm:'Entradas · mm',liftMm:'Retiradas · mm',transferMm:'Traslados · mm',moves:'Movimientos',stops:'Paradas',lifts:'Retiradas',levelLinks:'Retiradas evitadas',indirect:'Indirectos',stationary:'Mismo punto',lateral:'Laterales',air:'En vacío',penetrations:'Penetraciones',helix:'Hélices',ramp:'Rampas',vertical:'Verticales',x:'Paralelas X',y:'Paralelas Y',contour:'Contornos',recovery:'Remates',recoveryMm:'Remates · mm',pending:'Pendientes',access:'Sin acceso',uncertified:'Sin certificar',failed:'Fallos compl.',residual:'Residual · mm²',reserve:'Reserva · mm²',unloaded:'Sin carga · mm',heavy:'Carga ≥95 % · mm',reduced:'Avance reducido · mm'};
+const groups={'Resumen':['seconds','x','y','contour','recovery','penetrations','lifts','pending','residual'],'Entradas y continuidad':['lateral','air','helix','ramp','vertical','lifts','levelLinks','indirect','stationary','stops','moves'],'Tiempo':['seconds','cutS','entryS','liftSeconds','transferS'],'Distancia y carga':['mm','cutMm','entryMm','liftMm','transferMm','recoveryMm','unloaded','heavy','reduced'],'Cobertura y acceso':['pending','access','uncertified','failed','residual','reserve']};
+const keys=Object.keys(labels),fmt=(v,n=2)=>Number(v).toLocaleString('es-ES',{maximumFractionDigits:n}),num=(v,k)=>fmt(v,['residual','reserve'].includes(k)?4:2);
+const total=(d,k)=>d.rows.reduce((a,r)=>a+r[k],0);
+const duration=v=>Math.floor(Math.round(v)/60)+' min '+String(Math.round(v)%60).padStart(2,'0')+' s';
+function change(a,b,k){if(!ref)return '';let d=a-b;if(Math.abs(d)<1e-8)return '<span class="change">=</span>';let cls=['pending','residual','uncertified','failed','access'].includes(k)?(d>0?'bad':'good'):'';return '<span class="change '+cls+'">'+(d>0?'+':'')+num(d,k)+'</span>'}
+el('source').textContent=data.source+'  ·  v'+data.version;
+el('config').textContent='Ø '+fmt(data.diameter)+' mm   /   '+(data.grid?'Z-grid '+fmt(data.grid,5)+' mm':'Secciones')+'   /   Paso '+fmt(data.params.max_step_percent)+' %   /   Profundidad '+fmt(data.params.max_axial_mm)+' mm   /   F '+fmt(data.feed)+' mm/min';
+el('params').textContent=JSON.stringify(data.params,null,2)+'\nFirma de condiciones (STL muestreado)  '+data.signature+'\nHuella XYZ, avance y paradas  '+data.motion;
+el('run').textContent='Cálculo hasta el plan · '+fmt(data.elapsed)+' s. Traslados intermedios · '+data.raised+'. Traslados con despeje global · '+data.global+'.';
+for(const k of keys)el('measure').add(new Option(labels[k],k));for(const g in groups)el('group').add(new Option(g,g));
+function draw(message=''){
+const pending=total(data,'pending'),active=data.rows.filter(r=>!r.protected);
+el('notice').className=message||pending||data.status!=='Fondo alcanzado'?'warn':'ok';
+el('notice').textContent=message||[data.status,active.length+' de '+data.rows.length+' capas con planificación',pending+' pendientes',ref?'Referencia v'+ref.version+' · Diferencias = actual menos referencia · '+(ref.motion===data.motion?'Trayectoria idéntica':'Trayectoria distinta'):''].filter(Boolean).join('   ·   ');
+el('clear').hidden=!ref;
+el('cards').innerHTML=['seconds','penetrations','lifts','recovery','unloaded','residual'].map(k=>{const v=total(data,k);return '<div class="card"><small>'+(k==='seconds'?'Tiempo estimado':labels[k])+'</small><b>'+(k==='seconds'?duration(v):num(v,k))+'</b>'+(ref?change(v,total(ref,k),k)+(k==='seconds'?'<small>Diferencia en segundos</small>':''):'')+'</div>'}).join('');
+const parts=['cutS','entryS','transferS','liftSeconds'],colors=['#087c79','#4267a4','#be7631','#7d588f'];
+const percent=k=>100*total(data,k)/Math.max(1e-12,total(data,'seconds'));
+el('share').innerHTML=parts.map((k,i)=>'<span style="background:'+colors[i]+';width:'+percent(k)+'%"></span>').join('');
+el('parts').innerHTML=parts.map((k,i)=>'<span style="border-left:4px solid '+colors[i]+';padding-left:7px;margin-right:15px">'+labels[k].split(' ·')[0]+' · '+duration(total(data,k))+' ('+fmt(percent(k),1)+' %)</span>').join('');
+el('axes').textContent='Paralelas en X  '+total(data,'x')+'   /   en Y  '+total(data,'y');
+const k=el('measure').value,rows=data.rows.filter((r,i)=>el('all').checked||!r.protected||r.moves||ref&&(ref.rows[i].moves||!ref.rows[i].protected));
+const max=rows.reduce((m,r)=>Math.max(m,r[k],ref?ref.rows[r.level-1][k]:0),1e-12);
+el('chart').innerHTML=rows.map(r=>{let b=ref&&ref.rows[r.level-1][k];return '<div class="plot"><span>Z '+fmt(r.z,3)+'</span><div class="bar"><div class="ink" style="width:'+100*r[k]/max+'%"></div>'+(ref?'<span class="marker" style="left:'+100*b/max+'%"></span>':'')+'</div><span>'+num(r[k],k)+(ref?' / '+num(b,k):'')+'</span></div>'}).join('');
+el('legend').textContent=labels[k]+(ref?' · Barra verde y primera cifra = actual. Marca oscura y segunda cifra = referencia.':' · Cotas Z en milímetros.');
+const cols=groups[el('group').value],location=el('group').value==='Cobertura y acceso';
+const cell=(k,a,b)=>'<td class="'+(k==='pending'&&a?'flag':'')+'">'+num(a,k)+change(a,b,k)+'</td>';
+el('table').innerHTML='<thead><tr><th>Nivel</th><th>Z · mm</th>'+cols.map(c=>'<th>'+labels[c]+'</th>').join('')+(location?'<th>Primer XY pendiente</th>':'')+'</tr></thead><tbody>'+rows.map(r=>'<tr><td>'+r.level+(r.protected?' · protegido':'')+'</td><td>'+fmt(r.z,4)+'</td>'+cols.map(c=>cell(c,r[c],ref&&ref.rows[r.level-1][c])).join('')+(location?'<td>'+(r.xy?r.xy.map(v=>fmt(v,3)).join(' / '):'—')+'</td>':'')+'</tr>').join('')+'<tr><th>Total</th><td></td>'+cols.map(c=>cell(c,total(data,c),ref&&total(ref,c))).join('')+(location?'<td></td>':'')+'</tr></tbody>';
+el('hint').textContent=ref?'Los cambios bajo cada cifra se calculan frente al informe elegido. Se resaltan los aumentos de residual o pendientes.':'Los totales incluyen todos los niveles. Selecciona «Cobertura y acceso» para localizar pendientes.';
+}
+function readReport(text){
+const part=text.match(/<script type="application\/json" id="lagucam-data">([\s\S]*?)<\/script>/);
+if(!part)throw Error('Selecciona un informe HTML de calidad Z de LaguCAM.');
+const b=JSON.parse(part[1]);
+if(['0.1.356','0.1.357'].includes(b.version)&&Array.isArray(b.rows))for(const r of b.rows)r.indirect=0;
+if(b.version==='0.1.356'&&Array.isArray(b.rows))for(const r of b.rows){r.levelLinks=0;r.stationary=0;}
+if(b.schema!==data.schema||b.signature!==data.signature||typeof b.version!=='string'||!Array.isArray(b.rows)||b.rows.length!==data.rows.length||!b.rows.every((r,i)=>r.level===i+1&&r.z===data.rows[i].z&&keys.every(k=>Number.isFinite(r[k]))))throw Error('Comparación descartada. Revisa el modelo, montaje, herramienta, material, estrategia, cotas y resolución.');
+return b;
+}
+el('compare').onclick=()=>el('file').click();
+el('file').onchange=async e=>{try{ref=readReport(await e.target.files[0].text());draw()}catch(error){ref=null;draw('No se pudo comparar. '+error.message)}e.target.value=''};
+el('clear').onclick=()=>{ref=null;draw()};
+for(const id of ['all','group','measure'])el(id).onchange=()=>draw();
+el('csv').onclick=()=>{
+const fields=['level','z',...keys], lines=[['Serie','Versión','Protegida','Nivel','Z · mm',...keys.map(k=>labels[k])].join(';')];
+for(const d of [data,ref].filter(Boolean))for(const r of d.rows)lines.push([d===data?'Actual':'Referencia',String(d.version).replace(/[^0-9.]/g,''),r.protected?'Sí':'No',...fields.map(k=>String(r[k]).replace('.',','))].join(';'));
+const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+lines.join('\r\n')],{type:'text/csv;charset=utf-8'}));a.download='LaguCAM_Z_'+data.version+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+draw();
+</script></html>

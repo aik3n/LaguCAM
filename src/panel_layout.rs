@@ -190,6 +190,7 @@ pub struct PanelLayout {
     edit_operation: Option<project_ui::OperationEditorRequest>,
     open_simulator: bool,
     report_operation: Option<usize>,
+    pub(crate) result_rows: Option<(usize, Vec<(&'static str, String)>)>,
     move_operation: Option<(usize, usize)>,
     operation_command: Option<project_ui::OperationCommand>,
 }
@@ -212,6 +213,7 @@ impl PanelLayout {
             edit_operation: None,
             open_simulator: false,
             report_operation: None,
+            result_rows: None,
             move_operation: None,
             operation_command: None,
         }
@@ -347,6 +349,24 @@ impl PanelLayout {
                             project_ui::operation_commands(ui, project, view.simulation_open)
                         {
                             self.operation_command = Some(command);
+                        }
+                        if let Some((index, rows)) = &self.result_rows
+                            && project.selection == crate::project::selection::Selection::Operation(*index)
+                        {
+                            ui.separator();
+                            ui.strong("Resultados");
+                            egui::Grid::new("operation_results").num_columns(2)
+                                .spacing([16., 5.]).show(ui, |ui| {
+                                    for (key, value) in rows {
+                                        ui.weak(*key);
+                                        ui.monospace(value);
+                                        ui.end_row();
+                                    }
+                                });
+                            ui.small("Tiempo CAM sin rápidos, pausas ni aceleraciones.");
+                            if ui.button("Ver detalles").clicked() {
+                                self.report_operation = Some(*index);
+                            }
                         }
                     }
                 });
@@ -853,6 +873,7 @@ mod tests {
             edit_operation: None,
             open_simulator: false,
             report_operation: None,
+            result_rows: None,
             move_operation: None,
             operation_command: None,
         };
@@ -911,6 +932,7 @@ mod tests {
             edit_operation: None,
             open_simulator: false,
             report_operation: None,
+            result_rows: None,
             move_operation: None,
             operation_command: None,
         };
@@ -952,6 +974,7 @@ mod tests {
             edit_operation: None,
             open_simulator: false,
             report_operation: None,
+            result_rows: None,
             move_operation: None,
             operation_command: None,
         };
@@ -975,6 +998,7 @@ mod tests {
             edit_operation: None,
             open_simulator: false,
             report_operation: None,
+            result_rows: None,
             move_operation: None,
             operation_command: None,
         };

@@ -332,6 +332,7 @@ pub(crate) fn plan_grid(
     p: LayerParameters,
     limits: LayerLimits,
     max_intervals: usize,
+    progress: &dyn Fn(usize, usize, f64),
     cancel: &AtomicBool,
 ) -> Result<LayeredPlan, String> {
     check_cancel(cancel)?;
@@ -449,6 +450,7 @@ pub(crate) fn plan_grid(
         centers.extend_from_slice(block);
     }
     context.cut = Some(CutStock {
+        removed_mm3: 0.,
         centers,
         max_depth: p.entries.max_axial_mm,
     });
@@ -476,6 +478,7 @@ pub(crate) fn plan_grid(
         limits,
     };
     let mut out = Execution {
+        level_links: Some(LevelLinks::default()),
         start: None,
         position: None,
         moves: Vec::new(),
@@ -489,6 +492,7 @@ pub(crate) fn plan_grid(
     let mut pending = 0;
     let mut status = LayerStatus::ReachedFloor;
     for (i, &z) in targets.iter().enumerate() {
+        progress(i, targets.len(), z);
         check_cancel(cancel)?;
         let level_started = Instant::now();
         let mut stock = inputs.stock;
@@ -544,6 +548,7 @@ pub(crate) fn plan_grid(
             push(
                 &mut records,
                 LayerRecord {
+                    quality: LayerQuality { protected: true, ..Default::default() },
                     z_mm: z,
                     step_mm: previous - z,
                     moves: out.moves.len()..out.moves.len(),
@@ -605,6 +610,7 @@ pub(crate) fn plan_grid(
                     values: copy(&context.values)?,
                     cut: match &context.cut {
                         Some(c) => Some(CutStock {
+                            removed_mm3: 0.,
                             centers: copy(&c.centers)?,
                             max_depth: c.max_depth,
                         }),
@@ -616,6 +622,7 @@ pub(crate) fn plan_grid(
                     scale: context.scale,
                 };
                 let mut preview = Execution {
+                    level_links: None,
                     start: out.start,
                     position: out.position,
                     moves: Vec::new(),
@@ -683,6 +690,8 @@ pub(crate) fn plan_grid(
         {
             status = LayerStatus::Incomplete;
         }
+        out.level_links = Some(LevelLinks::default());
+        let initial_volume = context.cut.as_ref().map(|c| c.removed_mm3);
         let begin = out.moves.len();
         let step = previous - z;
         execute(
@@ -719,6 +728,12 @@ pub(crate) fn plan_grid(
         push(
             &mut records,
             LayerRecord {
+                quality: LayerQuality {
+                    removed_mm3: context.cut.as_ref().zip(initial_volume)
+                        .map(|(c, initial)| c.removed_mm3 - initial),
+                    links: out.level_links.unwrap_or_default(),
+                    ..LayerQuality::measure(&plan, cancel)?
+                },
                 z_mm: z,
                 step_mm: step,
                 moves: begin..out.moves.len(),

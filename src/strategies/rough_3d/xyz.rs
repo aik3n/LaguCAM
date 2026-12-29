@@ -359,12 +359,12 @@ fn execute_ring(out:&mut Execution, m:&Envelope, v:&[Vertex], top:f64, z:f64,
 /// El radio viene de la misma especificacion que construye la envolvente.
 /// Solo bruto original, dominio XY completo, sin techo personalizado.
 pub(crate) fn plan(grid:&Grid,spec:compensation::Spec,s:Setup<'_>,limits:Limits,c:&AtomicBool,
-    report:&mut dyn FnMut(&str))->Result<Execution,String> {
+    progress:&dyn Fn(usize,usize,f64), report:&mut dyn FnMut(&str))->Result<Execution,String> {
     report("[ROUGH_3D PHASE] inicio compensacion modelo");
     let t=std::time::Instant::now();
     let model=compensation::from_grid(grid,spec,compensation::Limits{bytes:limits.stage_bytes,work:limits.compensation_work},c)?;
     report(&format!("[ROUGH_3D PHASE] fin compensacion modelo elapsed_s={:.3} work_bound={} bytes={}",t.elapsed().as_secs_f64(),model.work_bound,model.accounted_bytes));
-    execute_report(&model,spec.diameter_mm*0.5,s,limits,c,true,report)
+    execute_report(&model,spec.diameter_mm*0.5,s,limits,c,true,progress,report)
 }
 
 // Nucleo tambien ensayable con envolventes sinteticas. No exportar esta
@@ -376,10 +376,10 @@ fn execute(model:&Envelope,radius:f64,s:Setup<'_>,limits:Limits,c:&AtomicBool)->
 
 #[cfg(test)]
 fn execute_mode(model:&Envelope,radius:f64,s:Setup<'_>,limits:Limits,c:&AtomicBool,optimize:bool)->Result<Execution,String> {
-    execute_report(model,radius,s,limits,c,optimize,&mut |_| {})
+    execute_report(model,radius,s,limits,c,optimize,&|_,_,_| {},&mut |_| {})
 }
 fn execute_report(model:&Envelope,radius:f64,s:Setup<'_>,limits:Limits,c:&AtomicBool,optimize:bool,
-    report:&mut dyn FnMut(&str))->Result<Execution,String> {
+    progress:&dyn Fn(usize,usize,f64), report:&mut dyn FnMut(&str))->Result<Execution,String> {
     check(c)?;
     s.workspace.validate()?;
     let [w,h]=model.dimensions;
@@ -435,6 +435,7 @@ fn execute_report(model:&Envelope,radius:f64,s:Setup<'_>,limits:Limits,c:&Atomic
     let total_levels=zs.len();
     for (level,z) in zs.into_iter().enumerate() {
         check(c)?;
+        progress(level,total_levels,z);
         let level=level+1;
         let level_start=std::time::Instant::now();
         report(&format!("[ROUGH_3D LEVEL] {level}/{total_levels} z={z:.4} inicio axial"));
@@ -633,7 +634,7 @@ mod tests {
         fs::write(&temp.0,data).unwrap();
         let c=AtomicBool::new(false);
         let grid=GridSource::open(&temp.0,0.5,1024*1024,None,&c).unwrap();
-        let o=plan(grid.grid(),compensation::Spec{diameter_mm:4.,allowance_mm:0.,padding:[12;4]},setup(20.,&[]),L,&c,&mut |_| {}).unwrap();
+        let o=plan(grid.grid(),compensation::Spec{diameter_mm:4.,allowance_mm:0.,padding:[12;4]},setup(20.,&[]),L,&c,&|_,_,_| {},&mut |_| {}).unwrap();
         assert_eq!(o.stats.levels,3);
         assert!(o.stats.length_cut_mm>0. && o.stats.length_entry_mm>0.);
         assert!(o.stats.length_transfer_mm.is_finite() && o.stats.length_retract_mm>0.);

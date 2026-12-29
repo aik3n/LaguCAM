@@ -66,7 +66,325 @@ impl CamReportDetails {
     }
 }
 
+struct ReportFacts {
+    metrics: Option<crate::cam_metrics::Metrics>,
+    feed: Option<f64>,
+    grid: Option<f64>,
+    strategy: &'static str,
+    trajectory: Vec<(&'static str, String)>,
+    volume: Option<f64>,
+    warnings: Vec<String>,
+    valid: bool,
+    experimental: bool,
+    incomplete: bool,
+}
+
+impl ReportFacts {
+    fn capture(cam: &CamSession, index: usize, outcome: &crate::cam_results::CamResult) -> Self {
+        let mut f = Self {
+            metrics: cam.results().report_metrics(index),
+            feed: cam.results().conditions(index).and_then(|c| c.feed_mm_min),
+            grid: cam.geometry_step_mm(),
+            strategy: "",
+            trajectory: vec![],
+            volume: None,
+            warnings: vec![],
+            valid: outcome.is_simulation_eligible(),
+            experimental: outcome.is_experimental(),
+            incomplete: false,
+        };
+        let rows = &mut f.trajectory;
+        match &outcome.details {
+            StrategyResultDetails::RoughZ(d) => {
+                f.strategy = "Desbaste Z";
+                f.volume = d.removed_mm3;
+                f.incomplete = d.incomplete || d.pending_access.is_some();
+                rows.extend([
+                    ("Capas", d.levels.to_string()),
+                    ("Pasadas", d.main_passes.to_string()),
+                    ("Complementos", d.complements.to_string()),
+                ]);
+                if let Some((n, _)) = &d.pending_access {
+                    f.warnings.push(format!("{n} accesos pendientes"));
+                } else if d.incomplete {
+                    f.warnings.push("Cobertura incompleta".into());
+                }
+                if d.unresolved_mm2 > 0. {
+                    f.warnings.push(format!(
+                        "Área residual estimada acumulada · {:.2} mm²",
+                        d.unresolved_mm2
+                    ));
+                }
+            }
+            StrategyResultDetails::Rough3D(d) => {
+                f.strategy = "Desbaste 3D";
+                rows.extend([
+                    ("Capas", d.levels.to_string()),
+                    ("Anillos", d.loops.to_string()),
+                    ("Entradas en rampa", d.ramp_entries.to_string()),
+                    ("Entradas laterales", d.lateral_entries.to_string()),
+                    ("Enlaces locales", d.local_links.to_string()),
+                ]);
+                if d.uncovered_free > 0 {
+                    f.warnings
+                        .push(format!("{} centros libres sin cubrir", d.uncovered_free));
+                }
+            }
+            StrategyResultDetails::Adaptive(d) => {
+                f.strategy = "Desbaste adaptativo";
+                rows.extend([
+                    ("Capas", d.levels.to_string()),
+                    ("Frentes", d.fronts.to_string()),
+                    ("Limpiezas", d.cleanup.to_string()),
+                    ("Entradas", d.entries.to_string()),
+                ]);
+                if d.rest > 0. {
+                    f.warnings.push(format!(
+                        "Área residual accesible acumulada · {:.2} mm²",
+                        d.rest
+                    ));
+                }
+            }
+            StrategyResultDetails::Parallel(d) => {
+                f.strategy = "Paralelo";
+                rows.extend([
+                    ("Pasadas", d.lines_count.to_string()),
+                    ("Muestras por línea", d.samples_per_line.to_string()),
+                    ("Contactos", d.contacts.to_string()),
+                ]);
+            }
+        }
+        if let Some(m) = f.metrics {
+            rows.extend([
+                ("Movimientos", m.moves.to_string()),
+                ("Retiradas", m.retracts.to_string()),
+                ("Paradas solicitadas", m.stops.to_string()),
+            ]);
+        }
+        if let Some(issue) = outcome.validation.issues.first() {
+            f.warnings.push(issue.detail.clone());
+        }
+        f
+    }
+    fn section(ui: &mut egui::Ui, title: &str) {
+        ui.add_space(6.);
+        ui.label(
+            egui::RichText::new(title)
+                .strong()
+                .color(ui.visuals().hyperlink_color),
+        );
+        ui.separator();
+    }
+    fn pairs(ui: &mut egui::Ui, rows: &[(&str, String)]) {
+        for row in rows.chunks(2) {
+            ui.columns(2, |cols| {
+                for (col, (key, value)) in cols.iter_mut().zip(row) {
+                    col.horizontal(|ui| {
+                        ui.label(*key);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.monospace(value);
+                        });
+                    });
+                }
+            });
+        }
+    }
+    fn status(&self) -> &'static str {
+        if !self.valid {
+            "Revisar"
+        } else if self.incomplete {
+            "Incompleto"
+        } else if !self.warnings.is_empty() {
+            "Con avisos"
+        } else {
+            "Calculado"
+        }
+    }
+    fn show(&self, ui: &mut egui::Ui, operation: &str, validation: &str) {
+        use egui::{Color32, RichText};
+        let amber = if ui.visuals().dark_mode {
+            Color32::from_rgb(255, 195, 95)
+        } else {
+            Color32::from_rgb(150, 80, 0)
+        };
+        let status = self.status();
+        let color = if !self.valid {
+            ui.visuals().error_fg_color
+        } else if self.incomplete || !self.warnings.is_empty() {
+            amber
+        } else {
+            ui.visuals().strong_text_color()
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(operation);
+            ui.weak(self.strategy);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.colored_label(color, status);
+            });
+        });
+        if let Some(m) = self.metrics {
+            let total = m.lengths.iter().sum::<f64>();
+            let clock = m.minutes(self.feed).map_or_else(
+                || "—".into(),
+                |v| {
+                    let s = (60. * v).round() as u64;
+                    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+                },
+            );
+            let third = self.volume.map_or_else(
+                || ("Movimientos", m.moves.to_string()),
+                |v| ("Retirado estimado", format!("{:.2} cm³", v / 1000.)),
+            );
+            let cards = [
+                ("Tiempo estimado", clock),
+                (
+                    "Recorrido total",
+                    if total >= 1000. {
+                        format!("{:.2} m", total / 1000.)
+                    } else {
+                        format!("{total:.2} mm")
+                    },
+                ),
+                third,
+            ];
+            ui.add_space(5.);
+            ui.columns(3, |cols| {
+                for (col, (key, v)) in cols.iter_mut().zip(cards) {
+                    egui::Frame::default()
+                        .fill(col.visuals().faint_bg_color)
+                        .corner_radius(6)
+                        .inner_margin(8)
+                        .show(col, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.small(key);
+                            ui.label(RichText::new(v).size(18.).strong());
+                        });
+                }
+            });
+            Self::section(ui, "Recorridos");
+            let colors = [
+                Color32::from_rgb(49, 182, 156),
+                Color32::from_rgb(95, 154, 236),
+                Color32::from_rgb(234, 159, 61),
+                Color32::from_rgb(166, 127, 226),
+                Color32::from_rgb(154, 165, 181),
+            ];
+            let (bar, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.), egui::Sense::hover());
+            let mut left = bar.left();
+            egui::Grid::new("distances")
+                .num_columns(3)
+                .spacing([20., 2.])
+                .show(ui, |ui| {
+                    for (i, key) in [
+                        "Corte",
+                        "Aproximación",
+                        "Retirada",
+                        "Traslado controlado",
+                        "Rápidos",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let mm = m.lengths[i];
+                        let ratio = if total > 0. { mm / total } else { 0. };
+                        let right = left + bar.width() * ratio as f32;
+                        if right > left {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(left, bar.top()),
+                                    egui::pos2(right, bar.bottom()),
+                                ),
+                                0.,
+                                colors[i],
+                            );
+                        }
+                        left = right;
+                        ui.horizontal(|ui| {
+                            let (dot, _) =
+                                ui.allocate_exact_size(egui::vec2(9., 9.), egui::Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 4., colors[i]);
+                            ui.label(*key);
+                        });
+                        ui.monospace(format!("{mm:>10.1} mm"));
+                        ui.monospace(format!("{:>5.1} %", 100. * ratio));
+                        ui.end_row();
+                    }
+                });
+        }
+        Self::section(ui, "Trayectoria");
+        Self::pairs(ui, &self.trajectory);
+        Self::section(ui, "Cálculo");
+        let mut rows = vec![(
+            "Motor",
+            if self.grid.is_some() {
+                "Z-grid".into()
+            } else {
+                "Continuo".into()
+            },
+        )];
+        if let Some(h) = self.grid {
+            rows.push(("Resolución", format!("{h} mm")));
+        }
+        if let Some(v) = self.feed {
+            rows.push(("Avance nominal", format!("{v} mm/min")));
+        }
+        if let Some(m) = self.metrics {
+            rows.push(("Tiempo de cálculo", format!("{:.2} s", m.seconds)));
+        }
+        Self::pairs(ui, &rows);
+        Self::section(ui, "Validación");
+        ui.label(validation.split(" Detalle:").next().unwrap_or(validation));
+        for w in &self.warnings {
+            ui.colored_label(amber, w);
+        }
+        if self.experimental {
+            ui.label("Solo simulación · Exportación NC deshabilitada");
+        }
+        ui.small("Tiempo CAM sin rápidos, aceleraciones ni pausas.");
+    }
+}
+
+#[test]
+fn report_renders_incomplete_coverage_separately() {
+    let ctx = egui::Context::default();
+    let mut facts = ReportFacts {
+        metrics: Some(crate::cam_metrics::Metrics::default()),
+        feed: Some(1000.),
+        grid: Some(0.025),
+        strategy: "Desbaste Z",
+        trajectory: vec![("Capas", "20".into())],
+        volume: Some(195640.),
+        warnings: vec!["19 accesos pendientes".into()],
+        valid: true,
+        experimental: true,
+        incomplete: true,
+    };
+    assert_eq!(facts.status(), "Incompleto");
+    facts.valid = false;
+    assert_eq!(facts.status(), "Revisar");
+    facts.valid = true;
+    for _ in 0..3 {
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600., 750.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                facts.show(ui, "desbaste", "CORRECTA estructuralmente");
+                assert!(ui.min_rect().width() < 610., "{:?}", ui.min_rect());
+            },
+        );
+        assert!(!out.shapes.is_empty()); out.drop_without_applying_deltas();
+    }
+}
+
+
 struct NamedCamReport {
+    facts: ReportFacts,
     summary: String,
     operation: String,
     validation: String,
@@ -176,6 +494,7 @@ impl CamPanel {
             self.last_reports.push(NamedCamReport {
                 operation: project.operations.items[index].name.clone(),
                 summary: cam.results().summary(index, cam.geometry_step_mm()),
+                facts: ReportFacts::capture(cam, index, outcome),
                 validation: validation_label(&outcome.validation).to_string(),
                 report: CamReportDetails::Rough(message.clone()),
             });
@@ -210,6 +529,7 @@ impl CamPanel {
             self.last_reports.push(NamedCamReport {
                 operation,
                 summary: cam.results().summary(index, cam.geometry_step_mm()),
+                facts: ReportFacts::capture(cam, index, outcome),
                 validation: format!("{}{}", validation_label(&outcome.validation), first_issue),
                 report: CamReportDetails::Parallel(report),
             });
@@ -271,6 +591,7 @@ impl CamPanel {
         self.operation_report = Some(NamedCamReport {
             operation: operation.name.clone(),
             summary: cam.results().summary(index, cam.geometry_step_mm()),
+                facts: ReportFacts::capture(cam, index, outcome),
             validation: format!("{}{}", validation_label(&outcome.validation), first_issue),
             report,
         });
@@ -294,10 +615,10 @@ impl CamPanel {
         let mut copied = self.report_copied;
         let modal =
             egui::Modal::new(egui::Id::unique("lagucam_cam_calculation_report")).show(ctx, |ui| {
-                ui.set_width(460.0);
+                ui.set_width((ctx.content_rect().width() - 52.).clamp(300., 570.));
                 let mut close = false;
                 ui.horizontal(|ui| {
-                    ui.heading("Resumen de cálculo CAM");
+                    ui.heading("Resultados de mecanizado");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         close =
                             crate::icons::button(ui, crate::icons::CLOSE, true, "Cerrar").clicked();
@@ -305,19 +626,15 @@ impl CamPanel {
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(420.0)
+                    .max_height((ctx.content_rect().height() - 152.).clamp(140., 670.))
                     .show(ui, |ui| {
                         for (i, entry) in entries.iter().enumerate() {
                             ui.push_id(i, |ui| {
-                                ui.strong(entry.operation.as_str());
-                                ui.label(entry.summary.as_str());
-                                let r = match &entry.report {
-                                    CamReportDetails::Parallel(r) => r,
-                                    CamReportDetails::Rough(text) => {
-                                        ui.label(text);
-                                        ui.label(entry.validation.as_str());
-                                        return;
-                                    }
+                                entry.facts.show(ui,&entry.operation,&entry.validation);
+                                ui.collapsing("Detalles técnicos", |ui| {
+                                let CamReportDetails::Parallel(r) = &entry.report else {
+                                    ui.label(entry.report.full_text());
+                                    return;
                                 };
                                 let t = &r.timings;
                                 let resolution = r.geometry_step_mm.map_or_else(
@@ -361,9 +678,7 @@ impl CamPanel {
                                             ui.end_row();
                                         }
                                     });
-                                ui.label(entry.validation.as_str());
-                                ui.collapsing("Detalles técnicos", |ui| {
-                                    ui.monospace(entry.full_text());
+                                    ui.monospace(r.full_text());
                                 });
                             });
                             if i + 1 < entries.len() {

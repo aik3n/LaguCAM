@@ -40,11 +40,11 @@ use std::{
 // La resolucion se fija como en el laboratorio; nunca se degrada para caber en memoria.
 // Si cambian las constantes que afectan a la trayectoria, revisar CALCULATION_VERSION.
 const BOUNDARY_MM: f64 = 0.01;
-const PHASES: &[&str] = &["Planificacion multinivel Z", "Validacion neutral Z"];
+const PHASES: &[&str] = &["Preparar geometría", "Planificar capas", "Validar trayectoria"];
 const RESIDUAL_PHASES: &[&str] = &[
     "Material CAM previo",
-    "Planificacion multinivel Z",
-    "Validacion neutral Z",
+    "Preparar geometría", "Planificar capas",
+    "Validar trayectoria",
 ];
 const MIB: usize = 1024 * 1024;
 // Reserva presupuestaria base para planificacion y conversion, escalada por
@@ -54,6 +54,7 @@ const MIN_ENGINE_BYTES: usize = 32 * MIB;
 
 #[derive(Debug)]
 pub(crate) struct RoughZResultDetails {
+    pub(crate) removed_mm3: Option<f64>,
     pub(crate) unresolved_mm2: f64,
     pub(crate) incomplete: bool,
     pub(crate) pending_access: Option<(usize, String)>,
@@ -312,6 +313,8 @@ fn finish(
     // una segunda copia de la trayectoria. El simulador recibe NC interpretado.
     use super::rough_z_geometry::multilevel::LayerStatus;
     let details = RoughZResultDetails {
+        removed_mm3: plan.layers.iter().filter_map(|l| l.quality.removed_mm3)
+            .reduce(|a,b| a+b).filter(|v| v.is_finite()),
         pending_access: match plan.status {
             LayerStatus::AccessResidual { pending, .. } => {
                 let mut locations = plan
@@ -368,6 +371,8 @@ fn finish(
 std::thread_local! {
     static Z_REPORT: std::cell::RefCell<Option<std::io::BufWriter<std::fs::File>>> = const {std::cell::RefCell::new(None)};
 }
+#[path = "quality.rs"]
+mod quality;
 struct ZReport;
 impl ZReport {
     fn start() -> Self {
@@ -526,13 +531,15 @@ pub(super) fn start(
     let job = CamJob::start(
         "lagucam-rough-z",
         if residual { RESIDUAL_PHASES } else { PHASES },
-        // No hay unidades de avance medidas por el nucleo en esta revision.
+        // El total de capas se conoce al preparar la geometría.
         usize::MAX,
         0,
         provenance,
         geometry_cache,
         move |provenance, cache, cancel, _progress, phases| {
-            let _report = ZReport::start();
+            let development = cfg!(debug_assertions);
+            let _report = development.then(ZReport::start);
+            let started_quality = std::time::Instant::now();
             let result: Result<CamResult, String> = (|| {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Calculo Z cancelado".into());
@@ -561,6 +568,11 @@ pub(super) fn start(
                     None => None,
                 };
                 let input = physical.level_inputs_with_material(material.as_ref())?;
+                let layer_phase = if residual { 2 } else { 1 };
+                let progress = |done: usize, total: usize, z: f64| {
+                    if done == 0 { phases.advance(layer_phase); }
+                    phases.layer(layer_phase, done, total, z);
+                };
                 // Dominio geometrico seleccionado; planificador y ejecutor Z comunes.
                 let (svg, plan) = with_trace_sink(z_report_line, || {
                     if let Some(step) = grid_step {
@@ -592,7 +604,7 @@ pub(super) fn start(
                             source.grid().bytes(), started.elapsed().as_secs_f64(),
                         ));
                         let source = Arc::new(source);
-                        let plan = plan_grid(&source, input, params, limits, grid_interval_cap, cancel)?;
+                        let plan = plan_grid(&source, input, params, limits, grid_interval_cap, &progress, cancel)?;
                         source.check_source()?;
                         let source = Arc::try_unwrap(source)
                             .map_err(|_| "Referencia geometrica Z-grid retenida")?;
@@ -610,6 +622,7 @@ pub(super) fn start(
                             params,
                             limits,
                             projection_budget_bytes,
+                            &progress,
                             cancel,
                         )
                     }
@@ -659,7 +672,11 @@ pub(super) fn start(
                     .iter()
                     .map(|l| l.residual.unresolved_estimate_mm2)
                     .sum();
-                phases.advance(if material.is_some() { 2 } else { 1 });
+                phases.advance(layer_phase + 1);
+                let metrics = development.then(|| quality::measure(
+                    &plan, &physical, grid_step, material.as_ref().map(|m| m.upper_z()),
+                    started_quality.elapsed().as_secs_f64(), cancel,
+                ));
                 let outcome = finish(
                     plan,
                     physical.floor_z,
@@ -678,6 +695,15 @@ pub(super) fn start(
                     },
                     outcome.linked.moves.len()
                 ));
+                if let Some(metrics) = metrics && !cancel.load(Ordering::Relaxed) {
+                    match metrics.and_then(quality::save) {
+                        Ok(path) => z_report_line(&format!("QUALITY {}", path.display())),
+                        Err(e) => {
+                            z_report_line(&format!("QUALITY_ERROR {e}"));
+                            crate::diagnostics::record(format!("Informe de calidad Z: {e}"));
+                        }
+                    }
+                }
                 Ok(outcome)
             })();
             match &result {
@@ -888,6 +914,7 @@ mod tests {
             start_mm: Some(points[0]),
             moves,
             layers: vec![LayerRecord {
+                quality: Default::default(),
                 z_mm: 0.0,
                 step_mm: 1.0,
                 moves: 0..3,
@@ -1119,10 +1146,14 @@ mod tests {
         );
         assert!(cam.results().simulation_result(index).is_some());
         assert!(cam.results().nc_result(index).is_none());
+        let rows = cam.results().result_rows(index).unwrap();
+        assert!(rows.iter().any(|(k, v)| *k == "Retirado estimado" && v.ends_with("cm³")));
+        assert!(rows.iter().any(|(k, _)| *k == "Capas"));
         run(&mut cam, &mut project);
         cam.cancel_current_calculation();
         wait(&mut cam, &mut project);
         assert!(cam.results().get(&index).is_none());
+        assert!(cam.results().result_rows(index).is_none());
         assert_eq!(
             project.operations.items[index].status,
             OperationStatus::NotCalculated

@@ -205,6 +205,7 @@ mod tests {
             })
             .collect();
         let level = |z_mm, moves| LayerRecord {
+            quality: Default::default(),
             z_mm,
             step_mm: 1.0,
             moves,

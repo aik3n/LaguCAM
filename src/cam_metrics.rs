@@ -3,11 +3,11 @@ use cam_libre_visor::toolpath_links::{PlannedMoveKind as K, PlannedToolpath};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Metrics {
-    seconds: f64,
-    lengths: [f64; 5],
-    moves: usize,
-    retracts: usize,
-    stops: usize,
+    pub(crate) seconds: f64,
+    pub(crate) lengths: [f64; 5],
+    pub(crate) moves: usize,
+    pub(crate) retracts: usize,
+    pub(crate) stops: usize,
     fixed_minutes: f64,
     nominal_mm: f64,
 }
@@ -46,7 +46,7 @@ impl Metrics {
         }
         Some(s)
     }
-    fn minutes(&self, feed: Option<f64>) -> Option<f64> {
+    pub(crate) fn minutes(&self, feed: Option<f64>) -> Option<f64> {
         let t = self.fixed_minutes
             + if self.nominal_mm == 0. {
                 0.
@@ -55,6 +55,23 @@ impl Metrics {
             };
         (t.is_finite() && t >= 0.).then_some(t)
     }
+    pub(crate) fn rows(&self, feed: Option<f64>) -> Vec<(&'static str, String)> {
+        let duration = self.minutes(feed).map_or_else(|| "—".into(), |m| {
+            let t = (m * 60.).round() as u64;
+            format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+        });
+        let length = |mm: f64| if mm >= 1000. {format!("{:.2} m", mm / 1000.)}
+            else {format!("{mm:.1} mm")};
+        vec![
+            ("Tiempo estimado", duration),
+            ("Recorrido total", length(self.lengths.iter().sum())),
+            ("Corte", length(self.lengths[0])),
+            ("Movimientos", self.moves.to_string()),
+            ("Retiradas", self.retracts.to_string()),
+            ("Cálculo", format!("{:.2} s", self.seconds)),
+        ]
+    }
+
     pub fn summary(&self, feed: Option<f64>, grid: Option<f64>) -> String {
         let engine = grid.map_or_else(
             || "BVH / continuo".to_owned(),
@@ -109,6 +126,9 @@ mod tests {
         let m = Metrics::measure(&path, 0.2, &AtomicBool::new(false)).unwrap();
         assert_eq!(m.lengths, [5.; 5]);
         assert_eq!((m.moves, m.stops, m.retracts), (5, 1, 1));
+        assert_eq!(m.rows(None)[0].1, "—");
+        assert_eq!(m.rows(Some(15.))[0].1, "00:02:00");
+        assert_eq!(m.rows(Some(15.))[1].1, "25.0 mm");
         assert_eq!(m.minutes(None), None);
         assert_eq!(m.minutes(Some(15.)), Some(2.));
         assert_eq!(m.minutes(Some(30.)), Some(1.5));

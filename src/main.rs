@@ -214,6 +214,7 @@ struct App {
     pending_cam_command: Option<project_ui::OperationCommand>,
     batch_calculation: Option<cam_batch::BatchCalculation>,
     cam_progress_started: Option<Instant>,
+    cam_failure: Option<String>,
     project_path: Option<PathBuf>,
     recent_projects: recent_projects::RecentProjects,
     current_stl_path: Option<PathBuf>,
@@ -322,6 +323,7 @@ impl App {
             pending_cam_command: None,
             batch_calculation: None,
             cam_progress_started: None,
+            cam_failure: None,
             project_path: None,
             recent_projects: recent_projects::RecentProjects::load(),
             current_stl_path: None,
@@ -1503,6 +1505,9 @@ impl App {
                 batch.total, batch.calculated, batch.reused, batch.skipped
             );
         }
+        if !batch.errors.is_empty() {
+            self.cam_failure = Some(self.message.clone());
+        }
         if let Some(index) = batch.simulate_operation
             && batch.errors.is_empty()
         {
@@ -1619,6 +1624,19 @@ impl App {
         self.nc_playback_ui
             .show_simulation_progress(ctx, &self.project, cam_active);
         if !cam_active {
+            if let Some(message) = &self.cam_failure {
+                let mut open = true;
+                let mut dismiss = false;
+                egui::Window::new("Error de cálculo CAM").open(&mut open)
+                    .pivot(egui::Align2::RIGHT_TOP)
+                    .default_pos(ctx.content_rect().right_top() + egui::vec2(-16., 52.))
+                    .collapsible(false).show(ctx, |ui| {
+                        ui.set_max_width(360.);
+                        ui.label(message);
+                        dismiss = ui.button("Cerrar").clicked();
+                    });
+                if !open || dismiss { self.cam_failure = None; }
+            }
             return;
         }
         let elapsed = self
@@ -1640,6 +1658,13 @@ impl App {
                     batch.total
                 )
             });
+        let name = self.project.operations.items.iter().enumerate()
+            .find(|(i, _)| self.cam.is_calculating(*i)).map(|(_, op)| op.name.as_str());
+        let detail = match name {
+            Some(name) if detail.is_empty() => name.to_owned(),
+            Some(name) => format!("{detail} · {name}"),
+            None => detail,
+        };
         let cancel = crate::task_progress::show_window(
             ctx,
             "Calculando CAM",
@@ -1655,7 +1680,7 @@ impl App {
                     phases.show(ui, if contacts { fraction } else { None }, cancelling);
                     if contacts && let Some(eta) = self.cam.calculation_eta_seconds() {
                         ui.weak(format!(
-                            "ETA contactos: {:02}:{:02}:{:02}",
+                            "Tiempo restante para contactos · {:02}:{:02}:{:02}",
                             eta / 3600,
                             (eta / 60) % 60,
                             eta % 60
@@ -1666,6 +1691,12 @@ impl App {
                         ui.spinner();
                         ui.label("Preparando siguiente operación…");
                     });
+                }
+                let mut show = self.options.show_cam_report();
+                if ui.checkbox(&mut show, "Mostrar resultados al finalizar")
+                    .on_hover_text("Abre el informe al completar el cálculo. Puedes consultarlo después en Propiedades.")
+                    .changed() {
+                    self.options.set_show_cam_report(show);
                 }
             },
         );
@@ -2521,6 +2552,8 @@ impl eframe::App for App {
         let _frame_span = diagnostics::Span::slow("UI frame");
         self.poll(ui.ctx());
         self.cam.sync_tools(&mut self.project, &self.tool_library);
+        let was_running = self.cam.calculation_running();
+        if was_running { self.cam_failure = None; }
         let published = self.cam.poll(&mut self.project, &self.tool_library);
         if let Some(index) = published {
             self.cam_panel.result_published(
@@ -2531,6 +2564,10 @@ impl eframe::App for App {
             );
         } else if self.cam.calculation_running() {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
+        if was_running && !self.cam.calculation_running() && published.is_none()
+            && self.batch_calculation.is_none() && self.cam.calculation_message().starts_with("ERROR") {
+            self.cam_failure = Some(self.cam.calculation_message().to_owned());
         }
         self.resume_pending_cam_command(published);
         self.continue_batch_calculation(ui.ctx());
@@ -2555,6 +2592,11 @@ impl eframe::App for App {
         let before_transform = self.project.model_transform;
         let before_clearance = self.project.clearance_mm;
         let simulation_open = self.nc_playback_ui.material_calculation_running();
+        self.panels.result_rows = match self.project.selection {
+            project::selection::Selection::Operation(i) if !self.cam.is_calculating(i) =>
+                self.cam.results().result_rows(i).map(|rows| (i, rows)),
+            _ => None,
+        };
         let open_docked = self.panels.show_docked(
             ui,
             &mut self.project,

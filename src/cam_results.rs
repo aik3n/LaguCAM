@@ -123,12 +123,43 @@ impl CamResults {
             Arc::make_mut(entry).metrics = metrics;
         }
     }
+    pub(crate) fn report_metrics(&self, index: usize) -> Option<crate::cam_metrics::Metrics> {
+        self.entries.get(&index)?.metrics
+    }
+
+    pub(crate) fn result_rows(&self, index: usize) -> Option<Vec<(&'static str, String)>> {
+        let entry = self.entries.get(&index)?;
+        let mut rows = entry.metrics?.rows(entry.conditions.feed_mm_min);
+        match &entry.outcome.details {
+            StrategyResultDetails::RoughZ(d) => {
+                rows.push(("Capas", d.levels.to_string()));
+                if let Some(mm3) = d.removed_mm3 {
+                    rows.push(("Retirado estimado", format!("{:.2} cm³", mm3 / 1000.)));
+                }
+                if let Some((count, _)) = &d.pending_access {
+                    rows.push(("Accesos pendientes", count.to_string()));
+                } else if d.incomplete {
+                    rows.push(("Cobertura", "Incompleta".into()));
+                }
+            }
+            StrategyResultDetails::Adaptive(d) => rows.push(("Capas", d.levels.to_string())),
+            StrategyResultDetails::Rough3D(d) => rows.push(("Capas", d.levels.to_string())),
+            _ => {}
+        }
+        Some(rows)
+    }
+
     pub(crate) fn summary(&self, index: usize, grid: Option<f64>) -> String {
         let Some(entry) = self.entries.get(&index) else {
             return String::new();
         };
         entry.metrics.map_or_else(String::new, |m| {
-            m.summary(entry.conditions.feed_mm_min, grid)
+            let mut text = m.summary(entry.conditions.feed_mm_min, grid);
+            if let StrategyResultDetails::RoughZ(d) = &entry.outcome.details
+                && let Some(mm3) = d.removed_mm3 {
+                text.push_str(&format!("\nMaterial retirado estimado por Z-grid · {:.2} cm³", mm3 / 1000.));
+            }
+            text
         })
     }
     pub(crate) fn conditions(&self, index: usize) -> Option<CuttingConditions> {

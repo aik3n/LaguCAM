@@ -70,7 +70,7 @@ pub(super) fn start(
     let repaint = ctx.clone();
     let job = CamJob::start(
         "lagucam-adaptive",
-        &["Geometría y desbaste adaptativo", "Validación neutral"],
+        &["Preparar geometría", "Desbaste adaptativo", "Validar trayectoria"],
         usize::MAX,
         0,
         provenance,
@@ -104,6 +104,10 @@ pub(super) fn start(
                     p.clearance_z,
                     bytes,
                     query,
+                    &|done, total, z| {
+                        if done == 0 { phases.advance(1); }
+                        phases.layer(1, done, total, z);
+                    },
                     cancel,
                 )
             };
@@ -157,7 +161,7 @@ pub(super) fn start(
                 bvh.release_read_cache();
                 (output, CachedSource::Bvh(bvh, report))
             };
-            phases.advance(1);
+            phases.advance(2);
             let validation =
                 cam_libre_visor::toolpath_validation::validate_planned_toolpath_cancelable(
                     &linked,
