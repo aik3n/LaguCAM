@@ -97,6 +97,11 @@ pub struct LayerQuality {
     pub recovery_mm: f64,
     pub unloaded_mm: f64,
     pub heavy_mm: f64,
+    // Diagnóstico de área nueva por distancia, sin intervenir en el avance.
+    pub over_nominal_mm: f64,
+    pub over_trigger_mm: f64,
+    pub over_at_feed_mm: f64,
+    pub over_parallel_mm: f64,
     pub reduced_mm: f64,
     pub uncertified: usize,
 }
@@ -110,7 +115,7 @@ impl LayerQuality {
             EntryKind::Helix => self.helix += 1,
         }
     }
-    fn measure(plan: &ComplementedLevel, cancel: &AtomicBool) -> Result<Self, String> {
+    fn measure(plan: &ComplementedLevel, target: f64, cancel: &AtomicBool) -> Result<Self, String> {
         let mut q = Self::default();
         for p in &plan.main.passes {
             check_cancel(cancel)?;
@@ -141,11 +146,24 @@ impl LayerQuality {
                 q.uncertified += 1;
             }
         }
-        for block in &plan.feed.blocks {
+        for (index, block) in plan.feed.blocks.iter().enumerate() {
+            let start = plan.main.passes.get(index).map(|p| p.points[0]);
+            let mut parallel = false;
             for sample in &block.samples {
                 check_cancel(cancel)?;
                 let [a, b] = sample.points_mm;
                 let length = (a[0] - b[0]).hypot(a[1] - b[1]);
+                if cfg!(debug_assertions) {
+                    parallel |= start == Some(a);
+                    if sample.load_ratio > target {
+                        q.over_nominal_mm += length;
+                        if parallel { q.over_parallel_mm += length; }
+                        if !sample.reduced { q.over_at_feed_mm += length; }
+                    }
+                    if sample.load_ratio > target + 0.05 {
+                        q.over_trigger_mm += length;
+                    }
+                }
                 if sample.load_ratio == 0. {
                     q.unloaded_mm += length;
                 }
@@ -3108,7 +3126,7 @@ fn measure_slice_probe(
             push(
                 &mut planar_records,
                 LayerRecord {
-                    quality: LayerQuality::measure(&plan, cancel)?,
+                    quality: LayerQuality::measure(&plan, p.passes.max_step_percent / 100., cancel)?,
                     z_mm: z,
                     step_mm: step,
                     moves: begin..planar_out.moves.len(),
@@ -4739,7 +4757,7 @@ pub fn plan_layered(
         push(
             &mut records,
             LayerRecord {
-                quality: LayerQuality::measure(&plan, cancel)?,
+                quality: LayerQuality::measure(&plan, p.passes.max_step_percent / 100., cancel)?,
                 z_mm: z,
                 step_mm: step,
                 moves: begin..out.moves.len(),

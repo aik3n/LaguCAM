@@ -732,7 +732,7 @@ pub(crate) fn plan_grid(
                     removed_mm3: context.cut.as_ref().zip(initial_volume)
                         .map(|(c, initial)| c.removed_mm3 - initial),
                     links: out.level_links.unwrap_or_default(),
-                    ..LayerQuality::measure(&plan, cancel)?
+                    ..LayerQuality::measure(&plan, p.passes.max_step_percent / 100., cancel)?
                 },
                 z_mm: z,
                 step_mm: step,

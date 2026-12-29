@@ -13,6 +13,9 @@
 <div class="chart" id="chart"></div><small id="legend"></small></section>
 <section class="panel"><div class="line"><h2 class="grow">Detalle del recorrido</h2><select id="group" aria-label="Grupo de métricas"></select><label><input id="all" type="checkbox"> Incluir capas protegidas</label></div>
 <div class="wrap"><table id="table"></table></div><p class="muted" id="hint"></p></section>
+<details class="panel"><summary>Carga radial equivalente por capa</summary>
+<p id="radialNote"></p><div class="wrap"><table id="radialTable"></table></div>
+<p>Estimación del planificador por área nueva dividida por diámetro y longitud. La rejilla puede introducir picos. Las columnas se solapan y se refieren al informe actual. Las rectas excluyen entradas y enlaces. Solo se evalúa el avance a nivel.</p></details>
 <details class="panel"><summary>Condiciones y trazabilidad</summary><p id="run"></p><code id="params"></code></details>
 <details class="panel" open><summary>Cómo interpretar las cifras</summary>
 <p>El tiempo estimado suma longitud XYZ dividida por el avance de cada movimiento. Incluye la retirada final, sin aceleraciones ni duración de paradas. El tiempo de cálculo del programa se muestra por separado.</p>
@@ -33,6 +36,11 @@ const keys=Object.keys(labels),fmt=(v,n=2)=>Number(v).toLocaleString('es-ES',{ma
 const total=(d,k)=>d.rows.reduce((a,r)=>a+r[k],0);
 const duration=v=>Math.floor(Math.round(v)/60)+' min '+String(Math.round(v)%60).padStart(2,'0')+' s';
 function change(a,b,k){if(!ref)return '';let d=a-b;if(Math.abs(d)<1e-8)return '<span class="change">=</span>';let cls=['pending','residual','uncertified','failed','access'].includes(k)?(d>0?'bad':'good'):'';return '<span class="change '+cls+'">'+(d>0?'+':'')+num(d,k)+'</span>'}
+const lim=data.params.max_step_percent;
+el('radialNote').textContent='Nominal '+fmt(lim)+' % · Umbral de reducción '+fmt(lim+5)+' % · Recorridos en mm';
+const radialKeys=['overNominal','overParallel','overAtFeed','overTrigger','heavy'];
+const radialRow=(name,values)=>'<tr><td>'+name+'</td>'+values.map(v=>'<td>'+fmt(v)+'</td>').join('')+'</tr>';
+el('radialTable').innerHTML='<thead><tr><th>Capa</th><th>Sobre nominal</th><th>Rectas sobre nominal</th><th>Sobre nominal sin reducir</th><th>Sobre umbral</th><th>≥95 %</th></tr></thead><tbody>'+data.rows.map(r=>radialRow(r.level,radialKeys.map(k=>r[k]))).join('')+radialRow('Total',radialKeys.map(k=>total(data,k)))+'</tbody>';
 el('source').textContent=data.source+'  ·  v'+data.version;
 el('config').textContent='Ø '+fmt(data.diameter)+' mm   /   '+(data.grid?'Z-grid '+fmt(data.grid,5)+' mm':'Secciones')+'   /   Paso '+fmt(data.params.max_step_percent)+' %   /   Profundidad '+fmt(data.params.max_axial_mm)+' mm   /   F '+fmt(data.feed)+' mm/min';
 el('params').textContent=JSON.stringify(data.params,null,2)+'\nFirma de condiciones (STL muestreado)  '+data.signature+'\nHuella XYZ, avance y paradas  '+data.motion;

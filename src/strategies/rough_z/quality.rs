@@ -111,7 +111,10 @@ pub(super) fn measure(
             "seconds":t.seconds.iter().sum::<f64>(),"liftSeconds":t.seconds[0],"transferS":t.seconds[1],"entryS":t.seconds[2],"cutS":t.seconds[3],
             "unloaded":q.unloaded_mm,"heavy":q.heavy_mm,"reduced":q.reduced_mm
         });
-        let links = json!({"indirect":q.links.indirect,"stationary":q.links.stationary,"levelLinks":q.links.air+q.links.lateral,"linkAir":q.links.air,"linkLateral":q.links.lateral,
+        let links = json!({
+            "overNominal":q.over_nominal_mm, "overTrigger":q.over_trigger_mm,
+            "overAtFeed":q.over_at_feed_mm, "overParallel":q.over_parallel_mm,
+            "indirect":q.links.indirect,"stationary":q.links.stationary,"levelLinks":q.links.air+q.links.lateral,"linkAir":q.links.air,"linkLateral":q.links.lateral,
             "keptStock":q.links.stock,"keptModel":q.links.model,"keptOther":q.links.excluded,"layerChange":q.links.changes,
             });
         if let (Value::Object(target),Value::Object(extra)) = (&mut row,links) {
