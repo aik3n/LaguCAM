@@ -558,10 +558,12 @@ pub(super) fn choose_entry(
     budget: &mut Budget,
     cancel: &AtomicBool,
 ) -> Result<Option<EntryPath>, String> {
-    choose_entry_impl(p, heading(p)?, false, domain, s, budget, cancel)
+    // Evitar que el muestreo radial repetido agote los candidatos de la capa.
+    // Al llegar a la mitad del presupuesto se mantienen eje y barridos previos.
+    let radial = budget.candidates < s.limits.max_candidates / 2;
+    choose_entry_impl(p, heading(p)?, radial, domain, s, budget, cancel)
 }
-/// Los contornos no son axiales. Conservar la politica de entrada de las
-/// cadenas principales y ampliar solo la busqueda complementaria.
+/// Usar la misma busqueda lateral para paralelas y complementos.
 pub(super) fn choose_complement_entry(
     p: [XY; 2],
     domain: &mut impl Domain,
@@ -621,12 +623,8 @@ fn choose_entry_impl(
             return Ok(Some(finish_entry(path, end, s)?));
         }
     }
-    if s.params.prefer_lateral
-        && matches!(
-            s.params.fallback,
-            EntryFallback::Ramp { .. } | EntryFallback::Helix { .. }
-        )
-    {
+    // La busqueda lateral no depende del permiso de penetracion.
+    if s.params.prefer_lateral {
         for start in domain
             .nearby(end, s.params.max_lateral_mm, cancel)?
             .into_iter()
@@ -1833,6 +1831,12 @@ mod tests {
         }
     }
     impl Domain for Oracle {
+        fn nearby(&self, _: XY, _: f64, _: &AtomicBool) -> Result<Vec<XY>, String> {
+            Ok(self.position.into_iter().collect())
+        }
+        fn nominal_clear(&self, p: XY, _: &AtomicBool) -> Result<bool, String> {
+            Ok(self.position == Some(p))
+        }
         fn classify(
             &mut self,
             a: XY,
@@ -1983,6 +1987,32 @@ mod tests {
         assert_eq!(directional_degree(&nodes, 1, 1.0), 2);
     }
 
+    #[test]
+    fn rough_z_entries_swept_access_independent_of_fallback() {
+        let p = [[8., 3.], [15., 3.]];
+        for fallback in [EntryFallback::None, EntryFallback::Vertical] {
+            let mut o = Oracle::new();
+            o.position = Some([7.21, 4.93]);
+            let path = choose(p, settings(fallback, true), &mut o).unwrap();
+            assert_eq!(path.kind, EntryKind::Lateral);
+            assert_eq!(xy(path.points[0]), o.position.unwrap());
+            assert!(o.commits.is_empty());
+            o.position = Some([11., 4.93]);
+            o.obstruct = true;
+            let blocked = choose(p, settings(fallback, true), &mut o);
+            assert!(!blocked.is_some_and(|e| e.kind == EntryKind::Lateral));
+        }
+    }
+    #[test]
+    fn rough_z_entries_oblique_access_respects_preference() {
+        let mut o = Oracle::new();
+        let p = [[1., 3.], [1., 8.]];
+        assert!(choose(p, settings(EntryFallback::None, false), &mut o).is_none());
+        let path = choose(p, settings(EntryFallback::None, true), &mut o).unwrap();
+        assert_eq!(path.kind, EntryKind::Lateral);
+        assert!(path.points[0][0] < -1.);
+        assert_eq!(path.points.last(), Some(&[1., 3., 4.]));
+    }
     #[test]
     fn rough_z_entries_lateral_preferred_and_free_start() {
         let mut o = Oracle::new();
