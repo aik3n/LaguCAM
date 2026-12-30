@@ -448,6 +448,17 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_preview_is_not_a_complete_cam_material_predecessor() {
+        let mut f = Fixture::new();
+        f.publish(0, 5., NcExportPolicy::SimulationPreview);
+        let r = f.results.get(&0).unwrap();
+        assert!(r.is_simulation_eligible());
+        assert!(!r.is_nc_eligible());
+        assert!(f.results.material_input(0).is_none());
+        assert!(f.capture(1).is_err());
+    }
+
+    #[test]
     fn ordered_geometry_identity_tracks_reorder_replacement_and_removal() {
         let mut f = Fixture::new();
         f.publish(0, 7.0, NcExportPolicy::Allowed);

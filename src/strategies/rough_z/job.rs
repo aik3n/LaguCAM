@@ -58,6 +58,8 @@ pub(crate) struct RoughZResultDetails {
     pub(crate) unresolved_mm2: f64,
     pub(crate) incomplete: bool,
     pub(crate) pending_access: Option<(usize, String)>,
+    pub(crate) blocked_slot: Option<[f64; 3]>,
+    pub(crate) slot_report: Option<std::path::PathBuf>,
     pub(crate) levels: usize,
     pub(crate) main_passes: usize,
     pub(crate) complements: usize,
@@ -316,7 +318,7 @@ fn finish(
         removed_mm3: plan.layers.iter().filter_map(|l| l.quality.removed_mm3)
             .reduce(|a,b| a+b).filter(|v| v.is_finite()),
         pending_access: match plan.status {
-            LayerStatus::AccessResidual { pending, .. } => {
+            LayerStatus::AccessResidual { pending, .. } | LayerStatus::SlotBlocked { pending, .. } if pending != 0 => {
                 let mut locations = plan
                     .layers
                     .iter()
@@ -340,6 +342,11 @@ fn finish(
             }
             _ => None,
         },
+        blocked_slot: match plan.status {
+            LayerStatus::SlotBlocked { z_mm, pt, .. } => Some([pt[0], pt[1], z_mm]),
+            _ => None,
+        },
+        slot_report: None,
         unresolved_mm2: plan
             .layers
             .iter()
@@ -347,7 +354,7 @@ fn finish(
             .sum(),
         incomplete: matches!(
             plan.status,
-            LayerStatus::Incomplete | LayerStatus::AccessResidual { .. }
+            LayerStatus::Incomplete | LayerStatus::AccessResidual { .. } | LayerStatus::SlotBlocked { .. }
         ),
         levels: plan.layers.len(),
         main_passes: plan.layers.iter().map(|l| l.main_passes).sum(),
@@ -362,7 +369,11 @@ fn finish(
         linked,
         validation,
         conditions,
-        export_policy: NcExportPolicy::SimulationOnly,
+        export_policy: if matches!(plan.status, LayerStatus::SlotBlocked { .. }) {
+            NcExportPolicy::SimulationPreview
+        } else {
+            NcExportPolicy::SimulationOnly
+        },
         details: StrategyResultDetails::RoughZ(details),
     })
 }
@@ -574,6 +585,7 @@ pub(super) fn start(
                     phases.layer(layer_phase, done, total, z);
                 };
                 // Dominio geometrico seleccionado; planificador y ejecutor Z comunes.
+                let mut slot_report = None;
                 let (svg, plan) = with_trace_sink(z_report_line, || {
                     if let Some(step) = grid_step {
                         use crate::cam_geometry_cache::{
@@ -604,8 +616,29 @@ pub(super) fn start(
                             source.grid().bytes(), started.elapsed().as_secs_f64(),
                         ));
                         let source = Arc::new(source);
-                        let plan = plan_grid(&source, input, params, limits, grid_interval_cap, &progress, cancel)?;
+                        let mut slot_preview = None;
+                        let planned = plan_grid(&source, input, params, limits, grid_interval_cap, &progress, &mut slot_preview, cancel);
                         source.check_source()?;
+                        if let Some(preview) = slot_preview {
+                            if cancel.load(Ordering::Relaxed) { return Err("Calculo Z cancelado".into()); }
+                            if !provenance.source_samples_current() { return Err("El STL cambio durante el calculo Z".into()); }
+                            // Diagnostico disponible tambien en release y si falla la primera capa.
+                            match quality::save_slot_preview(&preview, cancel) {
+                                Ok(path) => {
+                                    z_report_line(&format!("SLOT_VIEW {}", path.display()));
+                                    crate::diagnostics::record(format!("Ranurado Z: {}", path.display()));
+                                    slot_report = Some(path);
+                                }
+                                Err(e) => {
+                                    z_report_line(&format!("SLOT_VIEW_ERROR {e}"));
+                                    crate::diagnostics::record(format!("No se pudo guardar diagnostico de ranurado: {e}"));
+                                }
+                            }
+                        }
+                        let plan = planned.map_err(|e| match &slot_report {
+                            Some(path) => format!("{e}. Diagnóstico: {}", path.display()),
+                            None => e,
+                        })?;
                         let source = Arc::try_unwrap(source)
                             .map_err(|_| "Referencia geometrica Z-grid retenida")?;
                         *cache = Some(GeometryCache {
@@ -677,7 +710,7 @@ pub(super) fn start(
                     &plan, &physical, grid_step, material.as_ref().map(|m| m.upper_z()),
                     started_quality.elapsed().as_secs_f64(), cancel,
                 ));
-                let outcome = finish(
+                let mut outcome = finish(
                     plan,
                     physical.floor_z,
                     physical.clearance_z,
@@ -687,13 +720,17 @@ pub(super) fn start(
                 if !provenance.source_samples_current() {
                     return Err("El STL cambio durante el calculo Z".into());
                 }
+                if let StrategyResultDetails::RoughZ(details) = &mut outcome.details {
+                    details.slot_report = slot_report;
+                }
                 z_report_line(&format!(
-                    "[CAM Z TRACE] PLANAR_PUBLISH levels={} moves={} residual_sum_mm2={residual:.6} policy=SimulationOnly collision_check=none axial_certification=none",
+                    "[CAM Z TRACE] PLANAR_PUBLISH levels={} moves={} residual_sum_mm2={residual:.6} policy={:?} collision_check=none axial_certification=none",
                     match &outcome.details {
                         StrategyResultDetails::RoughZ(d) => d.levels,
                         _ => 0,
                     },
-                    outcome.linked.moves.len()
+                    outcome.linked.moves.len(),
+                    outcome.export_policy,
                 ));
                 if let Some(metrics) = metrics && !cancel.load(Ordering::Relaxed) {
                     match metrics.and_then(quality::save) {
@@ -707,6 +744,7 @@ pub(super) fn start(
                 Ok(outcome)
             })();
             match &result {
+                Ok(outcome) if outcome.is_partial_preview() => z_report_line("RESULT PARTIAL: ranurado sostenido; solo diagnostico"),
                 Ok(_) => z_report_line("RESULT OK"),
                 Err(e) => z_report_line(&format!("RESULT ERROR: {e}")),
             }
@@ -985,6 +1023,21 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rough_z_job_slot_prefix_is_a_diagnostic_preview() {
+        let token = AtomicBool::new(false);
+        let result = finish(
+            nominal(LayerStatus::SlotBlocked { z_mm: -1., pt: [2., 3.], pending: 0 }),
+            -1., 10., conditions(), &token,
+        ).unwrap();
+        assert!(result.is_simulation_eligible());
+        assert!(!result.is_nc_eligible());
+        assert!(result.is_partial_preview());
+        assert_eq!(result.linked.reference_z, 0.);
+        assert!(matches!(result.details, StrategyResultDetails::RoughZ(ref d)
+            if d.incomplete && d.blocked_slot == Some([2., 3., -1.])));
     }
 
     // El mismo resultado publicado alimenta el post y la simulación individual.

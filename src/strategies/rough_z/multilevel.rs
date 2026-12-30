@@ -204,6 +204,13 @@ pub enum LayerStatus {
         first_z: f64,
         pending: usize,
     },
+    /// Vista diagnostica del prefijo aceptado antes de agotar candidatos por ranurado.
+    /// Nunca incluye el candidato rechazado; no alcanza el fondo solicitado.
+    SlotBlocked {
+        z_mm: f64,
+        pt: [f64; 2],
+        pending: usize,
+    },
     /// Se ha ejecutado solo el prefijo certificado, con retirada final.
     Blocked {
         z_mm: f64,
@@ -5149,7 +5156,7 @@ mod tests {
             }
             let mut p = parameters();
             p.complements.contour = true;
-            let result = plan_grid(&source, input, p, limits(), 1000, &|_,_,_| {}, &c).unwrap();
+            let result = plan_grid(&source, input, p, limits(), 1000, &|_,_,_| {}, &mut None, &c).unwrap();
             assert_eq!(result.layers.len(), 2);
             assert!(result.layers[0].main_passes > 0);
             assert_eq!(result.layers[1].main_passes, 0);

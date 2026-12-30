@@ -109,6 +109,13 @@ impl ReportFacts {
                 } else if d.incomplete {
                     f.warnings.push("Cobertura incompleta".into());
                 }
+                if let Some([x, y, z]) = d.blocked_slot {
+                    f.warnings.push(format!("Cálculo parcial: ranurado sostenido en X{x:.3} Y{y:.3} Z{z:.3} mm (modelo)"));
+                    f.warnings.push(match &d.slot_report {
+                        Some(path) => format!("Vista de la capa rechazada: {}", path.display()),
+                        None => "No se pudo guardar la vista de ranurado; ver Diagnóstico".into(),
+                    });
+                }
                 if d.unresolved_mm2 > 0. {
                     f.warnings.push(format!(
                         "Área residual estimada acumulada · {:.2} mm²",
@@ -430,12 +437,13 @@ fn rough_summary(outcome: &crate::cam_results::CamResult, first_issue: &str) -> 
     if let StrategyResultDetails::RoughZ(details) = &outcome.details {
         let message = format!(
             "Desbaste Z · {} · residuo estimado acumulado {:.2} mm² · {} niveles, {} pasadas, {} complementos, {} movimientos; traslados locales {}, globales {}. Z final={:.3}, despeje Z={:.3}. Validacion: {}. Solo simulacion.{}",
-            match &details.pending_access {
-                Some((count, samples)) => format!(
+            match (details.blocked_slot, &details.pending_access) {
+                (Some([x, y, z]), _) => format!("parcial · ranurado sostenido en X{x:.3} Y{y:.3} Z{z:.3} mm (modelo)"),
+                (None, Some((count, samples))) => format!(
                     "incompleto · material sin acceso con la entrada elegida · {count} intentos pendientes · ejemplos en mm ({samples})"
                 ),
-                None if details.incomplete => "incompleto".into(),
-                None => "cota final alcanzada".into(),
+                (None, None) if details.incomplete => "incompleto".into(),
+                (None, None) => "cota final alcanzada".into(),
             },
             details.unresolved_mm2,
             details.levels,

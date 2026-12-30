@@ -34,6 +34,8 @@ pub(crate) struct CamResult {
 pub(crate) enum NcExportPolicy {
     Allowed,
     SimulationOnly,
+    /// Prefijo diagnostico valido solo para ver/simular; no es una operacion completa.
+    SimulationPreview,
 }
 
 /// Finalidad explicita del consumidor NC. Simular no concede permiso de exportar.
@@ -49,7 +51,11 @@ impl CamResult {
     }
 
     pub(crate) fn is_experimental(&self) -> bool {
-        self.export_policy == NcExportPolicy::SimulationOnly
+        self.export_policy != NcExportPolicy::Allowed
+    }
+
+    pub(crate) fn is_partial_preview(&self) -> bool {
+        self.export_policy == NcExportPolicy::SimulationPreview
     }
 
     pub(crate) fn is_nc_eligible(&self) -> bool {
@@ -133,6 +139,9 @@ impl CamResults {
         match &entry.outcome.details {
             StrategyResultDetails::RoughZ(d) => {
                 rows.push(("Capas", d.levels.to_string()));
+                if let Some([_, _, z]) = d.blocked_slot {
+                    rows.push(("Cálculo", format!("Parcial · ranurado en Z={z:.3} mm")));
+                }
                 if let Some(mm3) = d.removed_mm3 {
                     rows.push(("Retirado estimado", format!("{:.2} cm³", mm3 / 1000.)));
                 }
@@ -189,8 +198,7 @@ impl CamResults {
         index: usize,
     ) -> Option<(u64, Arc<CamResult>, &CamProvenance)> {
         let entry = self.entries.get(&index)?;
-        let valid = entry.outcome.validation.is_structurally_valid()
-            && entry.outcome.validation.cutting_moves != 0;
+        let valid = entry.outcome.is_simulation_eligible() && !entry.outcome.is_partial_preview();
         valid.then(|| {
             (
                 entry.geometry_id,

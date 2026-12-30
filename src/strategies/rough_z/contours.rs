@@ -3247,23 +3247,83 @@ fn shorten_transfers<T>(
     Ok(())
 }
 
+/// Diagnostico pasivo del primer incumplimiento en el barrido real.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SlotHit {
+    pub(crate) point: XY,
+    pub(crate) block: usize,
+    pub(crate) sample: usize,
+    pub(crate) window_mm: f64,
+    pub(crate) mean_ratio: f64,
+}
+
+/// Mascara nominal del modelo a la cota, sin expandir por el radio.
+/// Se transfiere solo cuando se agotan los candidatos; no interviene en el CAM.
+pub(crate) struct SlotMask {
+    pub(crate) origin: XY,
+    pub(crate) step: XY,
+    pub(crate) dims: [usize; 2],
+    pub(crate) protected: Vec<bool>,
+}
+
+/// Candidato rechazado. No se convierte en movimientos neutros ni en material.
+pub(crate) struct SlotPreview {
+    pub(crate) z_mm: f64,
+    pub(crate) diameter_mm: f64,
+    pub(crate) candidate: usize,
+    pub(crate) hit: SlotHit,
+    pub(crate) schedule: FeedSchedule,
+    pub(crate) mask: Option<SlotMask>,
+}
+impl SlotPreview {
+    /// Reconstruye la misma ventana geometrica, recortando la primera muestra.
+    /// No une entradas independientes ni modifica ninguna decision del detector.
+    pub(crate) fn window_segments(&self, cancel: &AtomicBool) -> Result<Vec<[XY; 2]>, String> {
+        let mut remaining = self.hit.window_mm;
+        let mut segments = Vec::new();
+        for bi in (0..=self.hit.block).rev() {
+            let block = &self.schedule.blocks[bi];
+            let end = if bi == self.hit.block { self.hit.sample + 1 } else { block.samples.len() };
+            for sample in block.samples[..end].iter().rev() {
+                check_cancel(cancel)?;
+                let [a, b] = sample.points_mm;
+                let len = length(a, b);
+                if len == 0. { continue; }
+                let take = remaining.min(len);
+                let start = if take == len { a } else {
+                    std::array::from_fn(|i| b[i] + (a[i] - b[i]) * take / len)
+                };
+                segments.try_reserve(1).map_err(|_| "Sin memoria para diagnostico de ranurado")?;
+                segments.push([start, b]);
+                remaining -= take;
+                if remaining <= 1e-8 {
+                    segments.reverse();
+                    return Ok(segments);
+                }
+            }
+            if block.entry_feed_mm_min.is_some() { break; }
+        }
+        Err("Ventana diagnostica de ranurado incoherente".into())
+    }
+}
+
 // El limite abarca enlaces y cambios de bloque. Solo una nueva entrada
 // independiente interrumpe la ventana. Saturar el ruido superior al 100 %.
 fn sustained_slot(
     blocks: &[FeedBlock],
     diameter: f64,
     cancel: &AtomicBool,
-) -> Result<Option<XY>, String> {
+) -> Result<Option<SlotHit>, String> {
     let mut window = std::collections::VecDeque::<(f64, f64)>::new();
     let (mut width, mut area) = (0., 0.);
     let limit = 2. * diameter;
-    for block in blocks {
+    for (bi, block) in blocks.iter().enumerate() {
         if block.entry_feed_mm_min.is_some() {
             window.clear();
             width = 0.;
             area = 0.;
         }
-        for sample in &block.samples {
+        for (si, sample) in block.samples.iter().enumerate() {
             check_cancel(cancel)?;
             let dl = length(sample.points_mm[0], sample.points_mm[1]);
             let ratio = sample.load_ratio.min(1.);
@@ -3286,7 +3346,13 @@ fn sustained_slot(
                 }
             }
             if width >= limit - 1e-9 && area >= 0.95 * limit {
-                return Ok(Some(sample.points_mm[1]));
+                return Ok(Some(SlotHit {
+                    point: sample.points_mm[1],
+                    block: bi,
+                    sample: si,
+                    window_mm: width,
+                    mean_ratio: area / limit,
+                }));
             }
         }
     }
@@ -3453,6 +3519,7 @@ impl LevelGeometry<'_> {
             entry_limits,
             params,
             limits,
+            None,
             cancel,
             |_, plan| Ok(lab_rank(plan, entry_params.max_axial_mm, cancel)?[3]),
         )
@@ -3471,11 +3538,17 @@ impl LevelGeometry<'_> {
         entry_limits: EntryLimits,
         params: ComplementParameters,
         limits: ComplementLimits,
+        mut slot_preview: Option<&mut Option<SlotPreview>>,
         cancel: &AtomicBool,
         mut estimate: impl FnMut(&mut Self, &ComplementedLevel) -> Result<f64, String>,
     ) -> Result<ComplementedLevel, String> {
         validate(params, limits, pass_params.max_step_percent)?;
         let mut best: Option<(ComplementedLevel, [f64; 4])> = None;
+        // El indicador de salida se entrega exclusivamente al agotar candidatos
+        // por ranurado. Otros errores y cancelacion siguen propagandose.
+        if let Some(output) = slot_preview.as_deref_mut() { *output = None; }
+        let capture_rejected = slot_preview.is_some();
+        let mut rejected = None;
         let mut graphs = CandidateGraphs::default();
         // Intentos acotados, sin compartir material confirmado entre ellos.
         // El presupuesto de cada candidato es el existente; nunca se ignoran
@@ -3611,6 +3684,7 @@ impl LevelGeometry<'_> {
                     params,
                     limits,
                     false,
+                    capture_rejected.then_some(&mut rejected),
                     cancel,
                 )? {
                     let mut minutes = f64::INFINITY;
@@ -3741,6 +3815,7 @@ impl LevelGeometry<'_> {
                     params,
                     limits,
                     false,
+                    None,
                     cancel,
                 )?
                 && estimate(self, &confirmed)? + 1e-7 < estimate(self, base)?
@@ -3761,12 +3836,14 @@ impl LevelGeometry<'_> {
                 best = Some((confirmed, rank));
             }
         }
-        let (plan, _) = best.ok_or_else(|| {
-            format!(
+        let Some((plan, _)) = best else {
+            if let Some(output) = slot_preview { *output = rejected; }
+            return Err(format!(
                 "No hay una trayectoria sin ranurado sostenido en Z={:.3} mm",
                 self.level.inputs.z_mm
-            )
-        })?;
+            ));
+        };
+        drop(rejected);
         let plan = if grid
             && params.contour
             && plan.main.deferred.is_empty()
@@ -3950,6 +4027,7 @@ impl LevelGeometry<'_> {
             params,
             limits,
             true,
+            None,
             cancel,
         )
     }
@@ -3967,8 +4045,11 @@ impl LevelGeometry<'_> {
         params: ComplementParameters,
         limits: ComplementLimits,
         preserve_order: bool,
+        mut slot_preview: Option<&mut Option<SlotPreview>>,
         cancel: &AtomicBool,
     ) -> Result<Option<ComplementedLevel>, String> {
+        // Como maximo se conserva el barrido de un candidato rechazado.
+        if let Some(output) = slot_preview.as_deref_mut() { *output = None; }
         let grid = self.planar.as_ref().is_some_and(|p| p.uses_grid());
         let trace = TracePhase::start(
             "selected_feed_replay",
@@ -4045,9 +4126,20 @@ impl LevelGeometry<'_> {
         }
         plan.rounding_replay_previews = rounding_previews;
         capture.schedule.replay_queries = budget.queries;
-        if let Some(pt) = sustained_slot(&capture.schedule.blocks, 2. * radius, cancel)? {
+        if let Some(hit) = sustained_slot(&capture.schedule.blocks, 2. * radius, cancel)? {
+            let pt = hit.point;
             *slot = Some(pt);
             trace_line(format_args!("SLOT_REJECT z={z} pt={pt:?}"));
+            if let Some(output) = slot_preview {
+                *output = Some(SlotPreview {
+                    z_mm: z,
+                    diameter_mm: 2. * radius,
+                    candidate: plan.selected_lab_candidate + 1,
+                    hit,
+                    schedule: capture.schedule,
+                    mask: None,
+                });
+            }
             return Ok(None);
         }
         plan.feed = capture.schedule;
@@ -4579,7 +4671,7 @@ mod tests {
                 })
                 .collect(),
         };
-        let check = |v: &[FeedBlock]| sustained_slot(v, 6., &c).unwrap();
+        let check = |v: &[FeedBlock]| sustained_slot(v, 6., &c).unwrap().map(|hit| hit.point);
         assert_eq!(
             check(&[block(0., 1., true), block(6., 1., false)]),
             Some([12., 0.])
@@ -4595,6 +4687,29 @@ mod tests {
             Some([17.625, 0.]) // 31 de 32 muestras, primera ventana que alcanza el 95 %
         );
     }
+    #[test]
+    fn rough_z_slot_preview_preserves_the_trimmed_window() {
+        let c = AtomicBool::new(false);
+        let mut schedule = FeedSchedule::new(FeedParameters::default());
+        for i in 0..2 {
+            schedule.blocks.push(FeedBlock {
+                entry_feed_mm_min: (i == 0).then_some(100.),
+                samples: vec![FeedSample {
+                    points_mm: [[7. * i as f64, 0.], [7. * (i + 1) as f64, 0.]],
+                    load_ratio: 1., feed_mm_min: 100., reduced: false,
+                }],
+            });
+        }
+        let hit = sustained_slot(&schedule.blocks, 6., &c).unwrap().unwrap();
+        assert_eq!((hit.block, hit.sample, hit.point), (1, 0, [14., 0.]));
+        assert!((hit.mean_ratio - 1.).abs() < 1e-9);
+        let preview = SlotPreview { z_mm: 2., diameter_mm: 6., candidate: 1, hit, schedule, mask: None };
+        let window = preview.window_segments(&c).unwrap();
+        assert_eq!(window, vec![[[2., 0.], [7., 0.]], [[7., 0.], [14., 0.]]]);
+        c.store(true, Ordering::Relaxed);
+        assert!(preview.window_segments(&c).is_err());
+    }
+
     #[test]
     fn rough_z_transfers_relocate_whole_independent_chains_only() {
         let cancel = AtomicBool::new(false);

@@ -1,6 +1,7 @@
 //! Adaptador de dominio geometrico Z-grid para el planificador multinivel Z.
 //! El material nominal, las pasadas y el ejecutor XYZ siguen siendo propios de Z.
 use super::*;
+use super::super::contours::{SlotMask, SlotPreview};
 use cam_libre_visor::cam_geometry::zgrid::{
     GridSource,
     protection::{Limits as QueryLimits, Protection},
@@ -333,8 +334,10 @@ pub(crate) fn plan_grid(
     limits: LayerLimits,
     max_intervals: usize,
     progress: &dyn Fn(usize, usize, f64),
+    slot_preview: &mut Option<SlotPreview>,
     cancel: &AtomicBool,
 ) -> Result<LayeredPlan, String> {
+    *slot_preview = None;
     check_cancel(cancel)?;
     source.check_source()?;
     let started = Instant::now();
@@ -579,7 +582,8 @@ pub(crate) fn plan_grid(
             solver: None,
             planar: Some(planar),
         };
-        let plan = geometry.plan_with_cost(
+        let mut rejected = None;
+        let planned = geometry.plan_with_cost(
             p.passes,
             limits.passes,
             p.material,
@@ -592,6 +596,7 @@ pub(crate) fn plan_grid(
             limits.entries,
             p.complements,
             limits.complements,
+            Some(&mut rejected),
             cancel,
             |g, plan| {
                 // Ejecutar contra una copia independiente. Conservar posicion,
@@ -663,7 +668,32 @@ pub(crate) fn plan_grid(
                 ));
                 Ok(minutes)
             },
-        )?;
+        );
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(error) => {
+                // Solo la salida tipada de agotamiento por ranurado permite
+                // conservar el prefijo. No capturar otros errores por su texto.
+                let Some(mut rejection) = rejected else { return Err(error); };
+                check_cancel(cancel)?;
+                if let Some(domain) = geometry.planar.as_mut().and_then(|v| v.grid.as_mut())
+                    && let Some((origin, step, dims)) = domain.layout
+                {
+                    rejection.mask = Some(SlotMask {
+                        origin, step, dims,
+                        protected: std::mem::take(&mut domain.protected),
+                    });
+                }
+                let pt = rejection.hit.point;
+                *slot_preview = Some(rejection);
+                if out.moves.is_empty() { return Err(error); }
+                status = LayerStatus::SlotBlocked { z_mm: z, pt, pending };
+                trace_line(format_args!("ZGRID_PARTIAL_STOP z={z} pt={pt:?} completed={i}"));
+                // No ejecutar este candidato, no barrer su material, no descender.
+                // La retirada final del prefijo se realiza en la ruta comun.
+                break;
+            }
+        };
         let planning_s = level_started.elapsed().as_secs_f64();
         if !plan.main.deferred.is_empty() || plan.counts.entry_not_found != 0 {
             if matches!(
@@ -765,7 +795,9 @@ pub(crate) fn plan_grid(
             last.moves.end = out.moves.len();
         }
     }
-    if let Some(first_z) = first_missing {
+    if let Some(first_z) = first_missing
+        && !matches!(status, LayerStatus::SlotBlocked { .. })
+    {
         if out.moves.is_empty() {
             return Err(format!(
                 "Sin acceso en Z={first_z:.3}. Revise las dimensiones de entrada"

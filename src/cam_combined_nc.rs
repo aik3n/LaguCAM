@@ -243,6 +243,7 @@ impl NcBatchExportUi {
         let mut identities: Vec<(usize, ToolSignature, Option<u32>)> = Vec::new();
         let mut conditions = Vec::new();
         let mut clearances = Vec::new();
+        let mut ended_at_preview = false;
 
         for (index, operation) in project
             .operations
@@ -253,6 +254,9 @@ impl NcBatchExportUi {
         {
             if !operation.active {
                 continue;
+            }
+            if ended_at_preview {
+                return Err(format!("'{}': la operación anterior solo tiene una vista parcial de diagnóstico", operation.name));
             }
             if operation.status != OperationStatus::Ready {
                 return Err(format!(
@@ -289,6 +293,7 @@ impl NcBatchExportUi {
             let (linked, cutting) = results.result_for(index, purpose).ok_or_else(|| {
                 format!("'{}': trayectoria CAM invalida o sin corte", operation.name)
             })?;
+            ended_at_preview = results.get(&index).is_some_and(|r| r.is_partial_preview());
             let first = linked.moves.first().ok_or("Trayectoria sin inicio")?;
             let last = linked.moves.last().ok_or("Trayectoria sin fin")?;
             if first.kind != PlannedMoveKind::Approach

@@ -1,5 +1,6 @@
 //! Diagnostico pasivo del recorrido elegido. Fallar al guardar no invalida el CAM.
 use super::super::rough_z_geometry::multilevel::{LayerMove, LayerStatus, MoveKind};
+use super::super::rough_z_geometry::contours::SlotPreview;
 use super::{AtomicBool, LayeredPlan, Ordering, RoughZPhysicalInputs};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -130,6 +131,7 @@ pub(super) fn measure(
         LayerStatus::Incomplete => "Material pendiente",
         LayerStatus::ReachedFloor => "Fondo alcanzado",
         LayerStatus::Blocked { .. } => "Bloqueado",
+        LayerStatus::SlotBlocked { .. } => "Vista parcial por ranurado sostenido",
     };
     Ok(
         json!({"schema":"LaguCAM-Z-1","version":env!("CARGO_PKG_VERSION"),"status":status,
@@ -165,6 +167,106 @@ pub(super) fn save(data: Value) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
     if let Err(e) = write!(file, "{head}{body}{tail}").and_then(|_| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(e.to_string());
+    }
+    Ok(path)
+}
+
+/// Informe independiente del NC y de la simulacion. Guarda el ultimo candidato
+/// rechazado y la ventana real del detector, no una trayectoria reconstruida.
+pub(super) fn save_slot_preview(preview: &SlotPreview, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    let check = || -> std::io::Result<()> {
+        if cancel.load(Ordering::Relaxed) { Err(std::io::Error::other("Cancelado")) } else { Ok(()) }
+    };
+    let window = preview.window_segments(cancel)?;
+    let [x, y] = preview.hit.point;
+    let mut lo = [x, y];
+    let mut hi = lo;
+    if let Some(mask) = &preview.mask {
+        lo = mask.origin;
+        hi = std::array::from_fn(|i| lo[i] + mask.dims[i] as f64 * mask.step[i]);
+    }
+    for block in &preview.schedule.blocks {
+        for sample in &block.samples {
+            check().map_err(|e| e.to_string())?;
+            for point in sample.points_mm {
+                for i in 0..2 { lo[i] = lo[i].min(point[i]); hi[i] = hi[i].max(point[i]); }
+            }
+        }
+    }
+    let margin = preview.diameter_mm.max(1.);
+    let view = format!("{} {} {} {}", lo[0]-margin, -hi[1]-margin, hi[0]-lo[0]+2.*margin, hi[1]-lo[1]+2.*margin);
+    let mut near_lo = [x, y];
+    let mut near_hi = near_lo;
+    for segment in &window {
+        for point in segment {
+            for i in 0..2 { near_lo[i] = near_lo[i].min(point[i]); near_hi[i] = near_hi[i].max(point[i]); }
+        }
+    }
+    let m = 2. * margin;
+    let zoom = format!("{} {} {} {}", near_lo[0]-m, -near_hi[1]-m, near_hi[0]-near_lo[0]+2.*m, near_hi[1]-near_lo[1]+2.*m);
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        .ok_or("Sin directorio personal")?;
+    let dir = PathBuf::from(home).join("Desktop").join("LaguCAM_informes_Z");
+    let path = dir.join(format!("Ranurado_Z_{}_{}.html", env!("CARGO_PKG_VERSION"), uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut file = std::io::BufWriter::new(std::fs::File::create_new(&path).map_err(|e| e.to_string())?);
+    let written = (|| -> std::io::Result<()> {
+        file.write_all(r#"<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LaguCAM · Ranurado sostenido</title>
+<style>body{font:15px system-ui,sans-serif;background:#f8fafc;color:#182230;margin:16px}h1{font-size:23px;margin:0 0 8px}p{margin:8px 0}button{font:inherit;padding:6px 12px;margin:4px 8px 6px 0}svg{display:block;width:100%;height:min(75vh,800px);background:#fff;border:1px solid #cbd5e1}.legend span{display:inline-block;margin:4px 20px 4px 0}.swatch{display:inline-block;width:14px;height:5px;margin-right:5px;vertical-align:middle}</style>
+<h1>Desbaste Z · Candidato rechazado</h1>"#.as_bytes())?;
+        write!(file, "<p><b>Z={:.3} mm · candidato {} · fresa Ø{:.3} mm</b></p><p>Punto de detección: X{:.3} Y{:.3} (coordenadas modelo). Ventana {:.3} mm · carga estimada {:.2}%.</p>",
+            preview.z_mm, preview.candidate, preview.diameter_mm, x, y, preview.hit.window_mm, 100.*preview.hit.mean_ratio)?;
+        file.write_all(r#"<p>Vista diagnóstica del último candidato rechazado. La capa no se ejecuta ni se incorpora al material CAM. La máscara gris es una representación nominal muestreada del modelo protegido, sin expansión por el radio; no certifica espacio libre ni seguridad. X crece a la derecha e Y hacia arriba.</p>
+<div class="legend"><span><i class="swatch" style="background:#94a3b8"></i>Modelo protegido</span><span><i class="swatch" style="background:#d97706"></i>Recorrido XY rechazado</span><span><i class="swatch" style="background:#dc2626"></i>Ventana de ranurado</span></div>"#.as_bytes())?;
+        write!(file, r#"<button data-view="{view}">Vista general</button><button data-view="{zoom}">Ampliar ranurado</button><svg id="plot" xmlns="http://www.w3.org/2000/svg" viewBox="{view}"><g transform="scale(1,-1)">"#)?;
+        if let Some(mask) = &preview.mask {
+            let [nx, ny] = mask.dims;
+            if nx.checked_mul(ny) != Some(mask.protected.len()) || nx == 0 || ny == 0 {
+                return Err(std::io::Error::other("Mascara diagnostica incoherente"));
+            }
+            // Submuestreo exclusivamente grafico para limitar el HTML.
+            let stride = ((mask.protected.len() as f64 / 350_000.).sqrt().ceil() as usize).max(1);
+            file.write_all(b"<g fill='#94a3b8' fill-opacity='.55'>")?;
+            for j in (0..ny).step_by(stride) {
+                check()?;
+                let mut i = 0;
+                while i < nx {
+                    if !mask.protected[j * nx + i] { i = i.saturating_add(stride); continue; }
+                    let start = i;
+                    while i < nx && mask.protected[j * nx + i] { i = i.saturating_add(stride); }
+                    write!(file, "<rect x='{}' y='{}' width='{}' height='{}'/>",
+                        mask.origin[0]+start as f64*mask.step[0], mask.origin[1]+j as f64*mask.step[1],
+                        (i.min(nx)-start) as f64*mask.step[0], (j.saturating_add(stride).min(ny)-j) as f64*mask.step[1])?;
+                }
+            }
+            file.write_all(b"</g>")?;
+        }
+        file.write_all(b"<g fill='none' stroke='#d97706' stroke-width='1' stroke-opacity='.8'>")?;
+        for block in &preview.schedule.blocks {
+            check()?;
+            // Cada muestra conserva sus dos extremos; nunca unir cadenas por aire.
+            file.write_all(b"<path vector-effect='non-scaling-stroke' d='")?;
+            for sample in &block.samples {
+                check()?;
+                let [a,b] = sample.points_mm;
+                write!(file, "M{:.6},{:.6}L{:.6},{:.6}", a[0], a[1], b[0], b[1])?;
+            }
+            file.write_all(b"'/>")?;
+        }
+        file.write_all(b"</g><path fill='none' stroke='#dc2626' stroke-width='3' stroke-linecap='round' vector-effect='non-scaling-stroke' d='")?;
+        for [a,b] in window {
+            check()?;
+            write!(file,"M{:.6},{:.6}L{:.6},{:.6}",a[0],a[1],b[0],b[1])?;
+        }
+        write!(file,"'/><circle cx='{x}' cy='{y}' r='{}' fill='none' stroke='#dc2626' stroke-width='2' vector-effect='non-scaling-stroke'/>",preview.diameter_mm/2.)?;
+        file.write_all(br#"</g></svg><script>const plot=document.getElementById('plot');document.querySelectorAll('button[data-view]').forEach(b=>b.onclick=()=>plot.setAttribute('viewBox',b.dataset.view));</script></html>"#)?;
+        check()?;
+        file.flush()
+    })();
+    if let Err(e) = written {
         drop(file);
         let _ = std::fs::remove_file(&path);
         return Err(e.to_string());

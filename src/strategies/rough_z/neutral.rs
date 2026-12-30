@@ -14,8 +14,8 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
     Ok(())
 }
 
-/// Convierte la ruta 2D experimental que alcanza el fondo, incluso si queda
-/// residual nominal. Rechaza bloqueos, discontinuidades y resultados sin corte.
+/// Convierte la ruta 2D experimental, incluido el prefijo de diagnostico por ranurado.
+/// Rechaza otros bloqueos, discontinuidades y resultados sin corte.
 /// El adaptador CAM impone SimulationOnly; no certifica seguridad de maquina.
 /// floor_z y clearance_z proceden de las entradas fisicas ya resueltas.
 /// pass_index identifica el nivel (no una pasada individual del raster).
@@ -42,6 +42,16 @@ pub(super) fn convert_layered_plan(
                 return Err("Registro de accesos pendientes incoherente".into());
             }
         }
+        LayerStatus::SlotBlocked { z_mm, pt, pending } => {
+            if !z_mm.is_finite() || z_mm < floor_z || !pt.into_iter().all(f64::is_finite)
+                || plan.layers.last().is_none_or(|layer| layer.z_mm <= z_mm)
+                || plan.layers.iter().try_fold(0usize, |sum, layer| {
+                    sum.checked_add(layer.deferred)?.checked_add(layer.entry_not_found)
+                }) != Some(pending)
+            {
+                return Err("Registro de prefijo por ranurado incoherente".into());
+            }
+        }
         LayerStatus::Blocked { z_mm } => {
             if let Some(layer) = plan.layers.iter().find(|layer| layer.z_mm == z_mm) {
                 return Err(format!(
@@ -64,8 +74,13 @@ pub(super) fn convert_layered_plan(
     if plan.start_mm != Some(first.from_mm) || first.from_mm[2] != clearance_z {
         return Err("Inicio multinivel incompatible con despeje global".into());
     }
-    if plan.layers.last().is_none_or(|layer| layer.z_mm != floor_z) {
+    let partial = matches!(plan.status, LayerStatus::SlotBlocked { .. });
+    let last_z = plan.layers.last().ok_or("Desbaste Z sin niveles")?.z_mm;
+    if !partial && last_z != floor_z {
         return Err("El desbaste Z no alcanza la cota final solicitada".into());
+    }
+    if partial && plan.moves.last().is_none_or(|m| m.kind != MoveKind::Lift || m.to_mm[2] != clearance_z) {
+        return Err("Prefijo Z sin retirada final al despeje".into());
     }
     let mut moves = Vec::new();
     moves
@@ -81,7 +96,7 @@ pub(super) fn convert_layered_plan(
             || !layer.step_mm.is_finite()
             || layer.step_mm <= 0.0
             || ((layer.deferred != 0 || layer.entry_not_found != 0)
-                && !matches!(plan.status, LayerStatus::AccessResidual { .. }))
+                && !matches!(plan.status, LayerStatus::AccessResidual { .. } | LayerStatus::SlotBlocked { .. }))
             || layer.moves.start != cursor
             || layer.moves.end < cursor
             || layer.moves.end > plan.moves.len()
@@ -126,7 +141,7 @@ pub(super) fn convert_layered_plan(
     }
     let path = PlannedToolpath {
         moves,
-        reference_z: floor_z,
+        reference_z: if partial { last_z } else { floor_z },
         approach_z: clearance_z,
         clearance_z,
     };
@@ -322,6 +337,28 @@ mod tests {
         source.layers[0].deferred = 0;
         source.status = LayerStatus::Blocked { z_mm: 2.0 };
         assert!(convert_layered_plan(&source, 1.0, 10.0, &c).is_err());
+    }
+
+    #[test]
+    fn rough_z_neutral_accepts_only_the_retracted_slot_prefix() {
+        let mut source = fixture();
+        source.layers.truncate(1);
+        source.moves.truncate(3);
+        let end = source.moves[2].to_mm;
+        source.moves.push(movement(end, [end[0], end[1], 10.], MoveKind::Lift, 2500., true));
+        source.layers[0].moves.end = 4;
+        source.status = LayerStatus::SlotBlocked { z_mm: 1., pt: [2., 0.], pending: 0 };
+        let (path, report) = convert(&source).unwrap();
+        assert_eq!(path.moves.len(), 4);
+        assert_eq!(path.reference_z, 2.);
+        assert!(report.is_structurally_valid());
+        source.status = LayerStatus::SlotBlocked { z_mm: 2., pt: [2., 0.], pending: 0 };
+        assert!(convert(&source).is_err());
+        source.status = LayerStatus::SlotBlocked { z_mm: 1., pt: [2., 0.], pending: 1 };
+        assert!(convert(&source).is_err());
+        source.status = LayerStatus::SlotBlocked { z_mm: 1., pt: [2., 0.], pending: 0 };
+        source.moves[3].to_mm[2] = 9.;
+        assert!(convert(&source).is_err());
     }
 
     #[test]
